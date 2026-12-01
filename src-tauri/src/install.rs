@@ -32,7 +32,53 @@ pub struct InstalledVersion {
 
 pub async fn fetch_manifest(client: &reqwest::Client, use_mirror: bool) -> Result<VersionManifest> {
     // 版本清单是版本页和安装的入口，用竞速请求避免偶发卡死
-    download::get_json_race(client, MANIFEST_URL, use_mirror, None).await
+    match download::get_bytes_race(client, MANIFEST_URL, use_mirror, None, 3, 250).await {
+        Ok(bytes) => {
+            // 镜像偶尔会返回 200 + 半截 / HTML 内容，解析失败同样退回缓存，
+            // 不能因为一个坏响应把整个版本页打成「资源获取失败」
+            let parsed = serde_json::from_slice::<VersionManifest>(&bytes)
+                .context("解析版本清单失败");
+            match parsed {
+                Ok(manifest) => {
+                    save_manifest_cache(&bytes);
+                    Ok(manifest)
+                }
+                Err(error) => load_manifest_cache().ok_or(error),
+            }
+        }
+        Err(error) => {
+            // 官方与镜像同时不可用时，用上次成功获取的清单兜底
+            match load_manifest_cache() {
+                Some(manifest) => Ok(manifest),
+                None => Err(error),
+            }
+        }
+    }
+}
+
+fn manifest_cache_path() -> PathBuf {
+    crate::config::data_dir()
+        .join("cache")
+        .join("version_manifest.json")
+}
+
+fn save_manifest_cache(bytes: &[u8]) {
+    let path = manifest_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // 先写临时文件再改名，避免进程退出时留下半个 JSON
+    let tmp = path.with_extension("json.part");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        // Windows 上 rename 不能覆盖已有文件，先删旧缓存
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_manifest_cache() -> Option<VersionManifest> {
+    let bytes = std::fs::read(manifest_cache_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// 仅返回正式版版本号，供筛选下拉框在 CurseForge 接口不可用时兜底。
@@ -148,6 +194,20 @@ pub fn is_referenced(cfg: &Config, target: &str, excluded: &[String]) -> bool {
             })
             .unwrap_or(false)
     })
+}
+
+/// 继承链里在导入前不存在的父版本，即本次导入新建的依赖。
+/// 删除实例时只清理这些，避免把用户自己装的原版 / 加载器一起删掉。
+pub fn owned_parents(
+    chain: &[String],
+    existing: &HashSet<String>,
+    instance_id: &str,
+) -> Vec<String> {
+    chain
+        .iter()
+        .filter(|id| id.as_str() != instance_id && !existing.contains(*id))
+        .cloned()
+        .collect()
 }
 
 fn rule_matches(rule: &Rule) -> bool {
@@ -569,11 +629,31 @@ mod tests {
     use super::{
         alternate_installer_mirror, cernet_installer_mirror, clean_partial_loader_dir,
         context_from, failure_message, loader_version_from_id, official_installer_url,
+        owned_parents,
     };
     use crate::models::VersionDetail;
+    use std::collections::HashSet;
 
     fn parse(value: serde_json::Value) -> VersionDetail {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// 只把导入时新建的父版本算作自己的依赖；原本已装的版本不能跟着实例一起删
+    #[test]
+    fn owned_parents_skip_preexisting_versions() {
+        let chain = vec![
+            "我的整合包".to_string(),
+            "1.20.1-forge-47.4.20".to_string(),
+            "1.20.1".to_string(),
+        ];
+        let existing: HashSet<String> = ["1.20.1".to_string()].into_iter().collect();
+        assert_eq!(
+            owned_parents(&chain, &existing, "我的整合包"),
+            vec!["1.20.1-forge-47.4.20".to_string()]
+        );
+
+        let all_existing: HashSet<String> = chain.iter().cloned().collect();
+        assert!(owned_parents(&chain, &all_existing, "我的整合包").is_empty());
     }
 
     /// 自包含整合包没有继承链：真实数据的 assets 是 `5`，
@@ -1231,7 +1311,9 @@ mod tests {
 
         assert!(super::is_supported_loader("forge"));
         assert!(super::is_supported_loader("vanilla"));
-        assert!(!super::is_supported_loader("cleanroom"));
+        // Cleanroom 从 B2 起可一键安装，不再是「暂不支持」
+        assert!(super::is_supported_loader("cleanroom"));
+        assert!(!super::is_supported_loader("liteloader"));
         assert!(!super::is_supported_loader("unknown"));
         assert_eq!(super::loader_display_name("cleanroom"), "Cleanroom");
         assert_eq!(super::loader_display_name("vanilla"), "原版");
@@ -1835,7 +1917,11 @@ pub(crate) fn loader_of_profile(
 
 /// 启动器能自动安装的加载器；其余的只识别、不安装，导入时给出提示。
 pub fn is_supported_loader(loader: &str) -> bool {
-    loader.is_empty() || matches!(loader, "vanilla" | "forge" | "neoforge" | "fabric" | "quilt")
+    loader.is_empty()
+        || matches!(
+            loader,
+            "vanilla" | "forge" | "neoforge" | "fabric" | "quilt" | "cleanroom"
+        )
 }
 
 /// 加载器在界面上的名字：`vanilla` → 原版，`cleanroom` → Cleanroom。
@@ -1911,6 +1997,9 @@ pub async fn loader_versions(
     game_version: &str,
     loader: &str,
 ) -> Result<Vec<LoaderVersion>> {
+    if loader == "cleanroom" {
+        return crate::profile::cleanroom_versions(client).await;
+    }
     if loader == "fabric" || loader == "quilt" {
         let url = loader_list_url(loader, game_version)
             .ok_or_else(|| anyhow!("不支持的加载器：{loader}"))?;
@@ -3027,12 +3116,16 @@ pub async fn loader_options(
         ("quilt", "Quilt", true),
         ("forge", "Forge", true),
         ("neoforge", "NeoForge", true),
+        // Cleanroom 只支持 1.12.2，其他版本列出但禁用
+        ("cleanroom", "Cleanroom", game_version == "1.12.2"),
         ("optifine", "OptiFine", false),
     ];
     let mut result = Vec::new();
     for (loader, label, supported) in loaders {
         let found = installed.iter().find(|(name, _)| name == loader);
-        let note = if !supported {
+        let note = if loader == "cleanroom" && game_version != "1.12.2" {
+            "仅支持 1.12.2"
+        } else if !supported {
             "暂未支持"
         } else if found.is_some() {
             "已安装"
@@ -3075,6 +3168,19 @@ pub async fn install_loader(
     progress: Arc<ProgressState>,
 ) -> Result<InstalledVersion> {
     let use_mirror = cfg.use_mirror();
+    // Cleanroom 是自包含清单，装它不走「先装原版」这一步
+    if loader == "cleanroom" {
+        let version = match requested.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(version) => version.to_string(),
+            None => crate::profile::cleanroom_versions(client)
+                .await?
+                .into_iter()
+                .find(|entry| entry.recommended)
+                .map(|entry| entry.version)
+                .ok_or_else(|| anyhow!("没有可用的 Cleanroom 版本"))?,
+        };
+        return crate::profile::install_cleanroom(app, client, cfg, &version, progress).await;
+    }
     if !is_installed(cfg, game_version) {
         progress.set_message(format!("正在安装原版 {game_version}…"));
         install_version(app, client, cfg, game_version, progress.clone()).await?;
@@ -3370,8 +3476,8 @@ pub async fn update_loader(
     finish_loader_install(cfg, &game_version, version_id)
 }
 
-/// 现有的版本目录 id 集合。
-fn version_ids(cfg: &Config) -> HashSet<String> {
+/// 现有的版本目录 id 集合；导入前用它记录哪些父版本原本就存在。
+pub fn version_ids(cfg: &Config) -> HashSet<String> {
     let dir = cfg.game_root().join("versions");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return HashSet::new();

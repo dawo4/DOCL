@@ -30,7 +30,14 @@ export function kindLabel(kind: string): string {
   }
 }
 
-const SUPPORTED_LOADERS = new Set(["vanilla", "forge", "neoforge", "fabric", "quilt"]);
+const SUPPORTED_LOADERS = new Set([
+  "vanilla",
+  "forge",
+  "neoforge",
+  "fabric",
+  "quilt",
+  "cleanroom",
+]);
 
 /// 启动器能自动安装的加载器；其余的只识别、不安装
 export function isSupportedLoader(loader?: string | null): boolean {

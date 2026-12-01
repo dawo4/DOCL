@@ -178,6 +178,12 @@ pub fn category(url: &str) -> Category {
     Category::Other
 }
 
+/// BMCLAPI 的备用域名；非 BMCLAPI 地址返回 None。
+fn bmclapi_alternate(url: &str) -> Option<String> {
+    url.strip_prefix("https://bmclapi2.bangbang93.com/")
+        .map(|rest| format!("https://bmclapi.bangbang93.com/{rest}"))
+}
+
 /// CERNET 静态镜像地址：BMCLAPI 的 maven 目录在它上面不带 `/maven/` 前缀。
 fn cernet_url(url: &str) -> Option<String> {
     let rest = url
@@ -211,7 +217,11 @@ fn candidates_with(mode: Mode, url: &str, use_mirror: bool) -> Vec<String> {
     }
     let rewritten = mirror::rewrite(url);
     if rewritten != official {
-        mirrors.push(rewritten);
+        mirrors.push(rewritten.clone());
+        // BMCLAPI 有两个域名：一个偶发 5xx / 超时时，另一个往往还能通
+        if let Some(alternate) = bmclapi_alternate(&rewritten) {
+            mirrors.push(alternate);
+        }
     }
     // 去重，同时排掉和官方地址相同的项
     let mut seen = std::collections::HashSet::new();
@@ -286,6 +296,26 @@ mod tests {
         );
         assert!(list[0].contains("bmclapi"));
         assert!(list.last().unwrap().starts_with("https://maven.minecraftforge.net/"));
+    }
+
+    /// 版本清单这类元数据要有 BMCLAPI 备用域名，主域名挂掉时不至于整页失败
+    #[test]
+    fn metadata_candidates_include_bmclapi_alternate() {
+        let list = candidates_with(
+            Mode::Auto,
+            "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json",
+            true,
+        );
+        assert_eq!(
+            list[0],
+            "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json"
+        );
+        assert!(list
+            .iter()
+            .any(|item| item == "https://bmclapi.bangbang93.com/mc/game/version_manifest_v2.json"));
+        assert!(list
+            .iter()
+            .any(|item| item.starts_with("https://launchermeta.mojang.com/")));
     }
 
     #[test]

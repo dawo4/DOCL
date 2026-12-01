@@ -1,0 +1,25 @@
+name: 体验优化
+description: 对已有功能的小幅改进，例如交互、文案、布局、速度
+labels: [enhancement]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，确认没有相同的建议。
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 需要优化的地方
+      description: 现在是怎样的，具体哪里不顺手？
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望效果
+      description: 你希望改成怎样的？有参考的启动器或截图可以贴上来。
+    validations:
+      required: true

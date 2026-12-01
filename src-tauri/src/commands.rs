@@ -25,6 +25,7 @@ use crate::modpack;
 use crate::news;
 use crate::pclimport;
 use crate::ping::{self, ServerPingResult};
+use crate::profile;
 use crate::repair;
 use crate::server;
 use crate::saves;
@@ -546,6 +547,63 @@ pub async fn install_loader(
 }
 
 #[tauri::command]
+pub async fn install_profile_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    version_id: Option<String>,
+    job_id: Option<String>,
+) -> CmdResult<InstalledVersion> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "准备安装自定义版本…");
+    download::reset_failed_batch(&progress.job);
+
+    let result = async {
+        let detail = profile::read_version_json(std::path::Path::new(&path))?;
+        let id = version_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| detail.id.clone());
+        let loader = install::loader_of_profile(detail.main_class.as_deref(), |prefix| {
+            detail
+                .libraries
+                .iter()
+                .any(|lib| lib.name.to_ascii_lowercase().starts_with(prefix))
+        });
+        // 游戏版本留空，由 context_from 按 clientVersion / 库坐标 / assets 推断
+        let meta = crate::models::DoclMeta {
+            game_version: String::new(),
+            loader,
+            source: Some("profile".into()),
+        };
+        profile::install_profile(
+            &app,
+            &state.client,
+            &cfg,
+            &id,
+            &detail,
+            &meta,
+            progress.clone(),
+        )
+        .await
+    }
+    .await;
+
+    finish_job(&state, &app, &progress);
+
+    match result {
+        Ok(version) => {
+            let mut current = cfg;
+            current.selected_version = Some(version.id.clone());
+            let _ = config::save(&current);
+            *state.config.lock().unwrap() = current;
+            Ok(version)
+        }
+        Err(e) => Err(err(e)),
+    }
+}
+
+#[tauri::command]
 pub async fn reinstall_loader(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -652,20 +710,16 @@ fn remove_version_files(cfg: &Config, version_id: &str) {
 pub fn delete_version(state: State<'_, AppState>, version_id: String) -> CmdResult<Vec<String>> {
     let cfg = state.config.lock().unwrap().clone();
 
-    let was_modpack = instance::get(&cfg, &version_id).category == "modpack";
-    let chain: Vec<String> = if was_modpack {
-        install::resolve_detail(&cfg, &version_id)
-            .map(|merged| merged.chain)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let stored = instance::get(&cfg, &version_id);
+    // 旧数据没有 owned_deps，无法判断父版本是不是导入时装的：
+    // 宁可不清理，避免把用户自己装的原版 / 加载器一起删掉
+    let parents = stored.owned_deps.clone().unwrap_or_default();
 
     remove_version_files(&cfg, &version_id);
     let mut removed = vec![version_id.clone()];
 
-    // PCL 式体验：删整合包时把继承的原版 / 加载器一起带走，留一个孤儿都会占磁盘
-    for parent in &chain {
+    // PCL 式体验：删整合包时把本次导入新建的原版 / 加载器一起带走，留一个孤儿都会占磁盘
+    for parent in &parents {
         if parent == &version_id || removed.contains(parent) {
             continue;
         }
@@ -1264,6 +1318,75 @@ pub async fn mod_update_install(
 #[tauri::command]
 pub fn modpack_inspect(path: String) -> CmdResult<modpack::PackPreview> {
     modpack::inspect(&path).map_err(err)
+}
+
+#[tauri::command]
+pub async fn mmc_inspect(path: String) -> CmdResult<crate::mmcimport::MmcPreview> {
+    // 目录形态要遍历整个实例，放到阻塞线程池，避免大实例卡住界面
+    tokio::task::spawn_blocking(move || crate::mmcimport::inspect(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn support_state() -> crate::support::SupportPrompt {
+    crate::support::prompt()
+}
+
+#[tauri::command]
+pub fn support_dismiss() -> crate::support::SupportPrompt {
+    crate::support::dismiss()
+}
+
+#[tauri::command]
+pub fn support_confirm() -> crate::support::SupportPrompt {
+    crate::support::confirm()
+}
+
+#[tauri::command]
+pub async fn sponsors_list(
+    state: State<'_, AppState>,
+) -> CmdResult<crate::support::SponsorsView> {
+    Ok(crate::support::sponsors(&state.client).await)
+}
+
+#[tauri::command]
+pub async fn mmc_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    instance_id: Option<String>,
+    instance_name: Option<String>,
+    job_id: Option<String>,
+) -> CmdResult<crate::mmcimport::MmcImportOutcome> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "准备导入 Prism 实例…");
+    download::reset_failed_batch(&progress.job);
+
+    let result = crate::mmcimport::import(
+        &app,
+        &state.client,
+        &cfg,
+        &path,
+        instance_id.as_deref(),
+        instance_name.as_deref(),
+        progress.clone(),
+    )
+    .await;
+
+    finish_job(&state, &app, &progress);
+
+    match result {
+        Ok(outcome) => {
+            let mut current = cfg;
+            current.selected_version = Some(outcome.instance_id.clone());
+            let _ = config::save(&current);
+            *state.config.lock().unwrap() = current;
+            Ok(outcome)
+        }
+        Err(error) => Err(err(error)),
+    }
 }
 
 #[tauri::command]
@@ -2445,7 +2568,8 @@ pub async fn upload_account_skin(
     model: String,
 ) -> CmdResult<AccountView> {
     let mut account = find_account(&account_id)?;
-    skins::upload_skin(&state.client, &account, &png_base64, &model)
+    // 上传成功会返回刷新后的账号（含轮换后的令牌），一并落盘
+    account = skins::upload_skin(&state.client, &account, &png_base64, &model)
         .await
         .map_err(err)?;
     let path = skins::save_local(&account_id, &png_base64).map_err(err)?;
@@ -2589,7 +2713,8 @@ pub async fn skin_library_apply(
     let data_url = skins::to_data_url(&bytes, "image/png");
     let mut account = find_account(&account_id)?;
     if upload {
-        skins::upload_skin(&state.client, &account, &data_url, &entry.model)
+        // 上传成功会返回刷新后的账号（含轮换后的令牌），继续用它保存本地皮肤
+        account = skins::upload_skin(&state.client, &account, &data_url, &entry.model)
             .await
             .map_err(err)?;
     }

@@ -928,6 +928,67 @@ export interface PackPreview {
   loader_supported: boolean;
 }
 
+/// Prism / MultiMC 实例的一个组件
+export interface MmcComponentView {
+  uid: string;
+  version: string;
+  /// vanilla / forge / neoforge / fabric / quilt / cleanroom / liteloader / 其他
+  loader: string;
+  /// bundle = 包内自带补丁；missing = 需要联网获取
+  source: string;
+  /// 启动器能否自动安装
+  supported: boolean;
+}
+
+export interface MmcPreview {
+  name: string;
+  game_version: string;
+  loader: string;
+  loader_version: string | null;
+  components: MmcComponentView[];
+  /// .minecraft 下的文件数（不含 libraries/ 与 versions/）
+  file_count: number;
+  warnings: string[];
+  suggested_id: string;
+  memory_mb: number | null;
+  java_path: string | null;
+  /// 实例自带 Java 且参数可用时，instance.cfg 里的自定义 JVM 参数
+  java_args: string | null;
+  icon_key: string | null;
+}
+
+export interface MmcImportOutcome {
+  instance_id: string;
+  display_name: string;
+  installed_files: number;
+  warnings: string[];
+}
+
+export interface SupportPromptView {
+  /// 本次是否该弹支持提示
+  show: boolean;
+  /// 累计启动次数
+  launches: number;
+  /// 下一次提示的启动次数
+  next_at: number;
+  /// 用户点过「我这就去」后为 true，不再提示
+  supported: boolean;
+}
+
+/// 赞助墙的一条记录
+export interface SponsorItem {
+  name: string;
+  message: string;
+  date: string;
+}
+
+export interface SponsorsView {
+  items: SponsorItem[];
+  /// remote / cache / none
+  source: string;
+  updated: string;
+}
+
 export interface ModpackImportOptions {
   instance_name?: string | null;
   instance_id?: string | null;
@@ -1125,7 +1186,7 @@ export interface DroppedItem {
   path: string;
   file_name: string;
   size: number;
-  kind: "mods" | "resourcepacks" | "shaderpacks" | "datapacks" | "saves" | "schematics" | "modpack" | "unknown";
+  kind: "mods" | "resourcepacks" | "shaderpacks" | "datapacks" | "saves" | "schematics" | "modpack" | "mmcinstance" | "unknown";
   label: string;
   detail: string;
 }
@@ -1239,6 +1300,9 @@ export const api = {
     invoke<LoaderVersion[]>("loader_versions", { versionId, loader }),
   installLoader: (versionId: string, loader: string, loaderVersion?: string, jobId?: string) =>
     invoke<InstalledVersion>("install_loader", { versionId, loader, loaderVersion, jobId }),
+  /// 安装外部传入的 version.json（Cleanroom 安装包等），B1 只提供命令，界面入口后续接
+  installProfileArchive: (path: string, versionId?: string, jobId?: string) =>
+    invoke<InstalledVersion>("install_profile_archive", { path, versionId, jobId }),
   reinstallLoader: (versionId: string, jobId?: string) =>
     invoke<InstalledVersion>("reinstall_loader", { versionId, jobId }),
   updateLoader: (versionId: string, loaderVersion?: string, jobId?: string) =>
@@ -1377,6 +1441,12 @@ export const api = {
   crashRuleRollback: () => invoke<number>("crash_rule_rollback"),
   crashShare: (versionId: string) =>
     invoke<string>("crash_share", { versionId }),
+  /// 启动次数统计与赞助提示状态
+  supportState: () => invoke<SupportPromptView>("support_state"),
+  supportDismiss: () => invoke<SupportPromptView>("support_dismiss"),
+  supportConfirm: () => invoke<SupportPromptView>("support_confirm"),
+  /// 远程赞助墙名单；远端不可用时后端返回本地缓存或空列表
+  sponsorsList: () => invoke<SponsorsView>("sponsors_list"),
   modUpdates: (versionId: string) =>
     invoke<ModUpdateReport>("mod_updates", { versionId }),
   modUpdateInstall: (
@@ -1394,6 +1464,14 @@ export const api = {
       sha1,
     }),
   modpackInspect: (path: string) => invoke<PackPreview>("modpack_inspect", { path }),
+  mmcInspect: (path: string) => invoke<MmcPreview>("mmc_inspect", { path }),
+  mmcImport: (
+    path: string,
+    instanceId?: string | null,
+    instanceName?: string | null,
+    jobId?: string
+  ) =>
+    invoke<MmcImportOutcome>("mmc_import", { path, instanceId, instanceName, jobId }),
   modpackDownload: (url: string, fileName: string, jobId?: string) =>
     invoke<string>("modpack_download", { url, fileName, jobId }),
   modpackTempRemove: (path: string) => invoke<void>("modpack_temp_remove", { path }),

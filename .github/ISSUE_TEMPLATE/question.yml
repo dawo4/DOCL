@@ -1,0 +1,25 @@
+name: 使用问题
+description: 不确定是不是 Bug，或需要操作上的帮助
+labels: [question]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，没有找到答案。
+          required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: 你的问题
+      description: 说清楚你想做什么、卡在哪一步。
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: 已经尝试过
+      description: 试过哪些设置或操作？有报错截图可以贴在下面。
+    validations:
+      required: false

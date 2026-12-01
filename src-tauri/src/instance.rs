@@ -34,6 +34,9 @@ pub struct InstanceMeta {
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: Option<bool>,
+    /// 导入整合包 / Prism 实例时由启动器新建的父版本；删除实例时只清理这些，
+    /// None 表示旧数据，继续沿用继承链清理逻辑
+    pub owned_deps: Option<Vec<String>>,
 }
 
 fn load_map() -> HashMap<String, InstanceMeta> {

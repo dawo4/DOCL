@@ -1,0 +1,36 @@
+name: 其他问题
+description: 不是游戏崩溃，也不是下载 / 登录相关的 Bug
+labels: [bug]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，确认没有相同问题。
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 哪个页面、什么操作、出现的具体表现。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重现步骤
+      value: |
+        1. 打开 xxx 页面
+        2. 点击 xxx
+        3. 出现 xxx
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境信息
+      description: DOCL 版本、Windows 版本；有截图或日志可以直接拖进来。
+      placeholder: DOCL 1.7.6 · Windows 11 23H2
+    validations:
+      required: true

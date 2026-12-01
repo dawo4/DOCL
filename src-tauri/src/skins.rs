@@ -539,43 +539,70 @@ pub async fn load_skin(client: &reqwest::Client, account: &Account) -> LoadedSki
     }
 }
 
+/// 上传皮肤到 Mojang，成功后返回刷新过的账号（新令牌要由调用方落盘，
+/// 否则轮换后的 refresh_token 会丢失，下次刷新可能失效）。
 pub async fn upload_skin(
     client: &reqwest::Client,
     account: &Account,
     raw_base64: &str,
     model: &str,
-) -> Result<()> {
+) -> Result<Account> {
     if account.kind != "microsoft" {
         bail!("只有微软账号可以上传官方皮肤");
     }
     let bytes = decode_and_normalize(raw_base64)?;
-    let refreshed = auth::refresh(client, account)
+    let mut refreshed = auth::refresh(client, account)
         .await
         .context("刷新微软登录凭据失败")?;
-    let part = reqwest::multipart::Part::bytes(bytes)
+    // 刷新可能轮换 refresh_token：先落盘，避免后续上传失败时新令牌丢失
+    auth::persist(&refreshed).context("保存刷新后的登录凭据失败")?;
+    let mut response =
+        put_skin(client, &refreshed.access_token, &bytes, model).await?;
+    // 本地记录的过期时间可能有偏差，或令牌刚被吊销：强制换一次再试
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        refreshed = auth::refresh_forced(client, &refreshed)
+            .await
+            .context("登录凭据已失效，请重新登录微软账号")?;
+        auth::persist(&refreshed).context("保存刷新后的登录凭据失败")?;
+        response = put_skin(client, &refreshed.access_token, &bytes, model).await?;
+    }
+    let status = response.status();
+    if status.is_success() {
+        return Ok(refreshed);
+    }
+    let text = response.text().await.unwrap_or_default();
+    let detail: String = text.trim().chars().take(300).collect();
+    let base = match status.as_u16() {
+        401 => "登录凭据已失效，请重新登录微软账号".to_string(),
+        403 => "Mojang 拒绝上传（账号可能未拥有 Java 版或令牌权限不足）".to_string(),
+        429 => "上传过于频繁，请稍后再试".to_string(),
+        _ => format!("上传失败（{status}）"),
+    };
+    if detail.is_empty() {
+        bail!(base)
+    }
+    bail!("{base}：{detail}")
+}
+
+async fn put_skin(
+    client: &reqwest::Client,
+    token: &str,
+    bytes: &[u8],
+    model: &str,
+) -> Result<reqwest::Response> {
+    let part = reqwest::multipart::Part::bytes(bytes.to_vec())
         .file_name("skin.png")
         .mime_str("image/png")?;
     let form = reqwest::multipart::Form::new()
         .text("variant", model.to_string())
         .part("file", part);
-    let response = client
+    client
         .put("https://api.minecraftservices.com/minecraft/profile/skins")
-        .bearer_auth(&refreshed.access_token)
+        .bearer_auth(token)
         .multipart(form)
         .send()
-        .await?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    let text = response.text().await.unwrap_or_default();
-    let message = match status.as_u16() {
-        401 => "登录凭据已失效，请重新登录微软账号".to_string(),
-        403 => "Mojang 拒绝上传（账号可能未拥有 Java 版或令牌权限不足）".to_string(),
-        429 => "上传过于频繁，请稍后再试".to_string(),
-        _ => format!("上传失败（{status}）：{text}"),
-    };
-    bail!(message)
+        .await
+        .context("无法连接 Mojang 皮肤服务，请检查网络或代理")
 }
 
 pub fn export_bytes(account: &Account, target: &str) -> Result<()> {

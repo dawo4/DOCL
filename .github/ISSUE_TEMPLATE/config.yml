@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 先搜索已有 Issue
+    url: https://github.com/dawo4/DOCL/issues?q=is%3Aissue
+    about: 很多问题已经有结论了，先搜一下能省时间。
+  - name: 查看更新记录
+    url: https://github.com/dawo4/DOCL/releases
+    about: 新版本可能已经修复了这个问题，发版说明里会写。

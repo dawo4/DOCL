@@ -672,9 +672,9 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 | A2 | 未知加载器提示 | 已完成 |
 | A3 | Java 25 路径 | 代码侧已完成（A3-1 ~ A3-4）；A3-5 真机确认待手动 |
 | A4 | 发布检查 | 待实施 |
-| B1 | 自定义 profile 底座 | 计划已细化（B1-1 ~ B1-6），待实施 |
-| B2 | Cleanroom | 计划已细化（B2-1 ~ B2-5），待实施 |
-| B3 | Prism / MMC 导入 | 计划已细化（B3-1 ~ B3-5），待实施 |
+| B1 | 自定义 profile 底座 | 代码侧已完成（B1-1 ~ B1-5）；B1-6 手动验收待执行 |
+| B2 | Cleanroom | 代码侧已完成（B2-1 ~ B2-4）；B2-5 手动验收待执行 |
+| B3 | Prism / MMC 导入 | 代码侧已完成（B3-1 ~ B3-4）；B3-5 手动验收待执行 |
 | B4 | LiteLoader | 待评估（B3 完成后做两个实测再定） |
 | B5 | 发布检查 | 待实施 |
 
@@ -695,3 +695,6 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 | 2026-11-27 | 新增「更新加载器」：实例详情页可为 Forge / NeoForge / Fabric / Quilt 实例切换加载器版本（默认推荐版）。实现方式：先按目标版本安装，再把新清单与补丁 jar 接管到原实例目录（改写清单 id），mods / 存档 / 配置都不搬动；整合包实例与非标准目录拒绝更新。新增 `install::update_loader`、`update_loader` 命令、`InstanceInfo.loader_version` 与实例页更新弹窗 |
 | 2026-11-28 | 加载器更新功能审查：修复 ①`check_existing_loader` 用 `contains` 比对版本，47.4.2 会命中 47.4.28 导致静默复用旧实例（改为精确比对，并支持清单里的游戏版本前缀）；②更新后页面仍显示旧版本号、重装会按旧版本降级（改为从清单库坐标读真实版本，`InstanceInfo.loader_version` 同源）；③更新过的实例再重装会落到新目录并孤立原实例（补接管回原 id）。另：先换补丁 jar 再写清单，避免游戏运行时锁文件留下半套状态；切换实例自动关闭更新弹窗；整合包/自包含/非标准目录拒绝更新 |
 | 2026-11-28 | 1.7.6 发布内容：皮肤编辑器正确补全 64×32 皮肤四肢并保留帽子（兼容 RGB / 索引色 PNG）；陶瓦联机状态轮询不再堆叠、复用其他启动器的陶瓦实例、进入房间页不再自动下载启动、断线可一键重新加入；安装器下载改为多源并发竞速，并支持 PCL 等自包含清单原地更新 / 重装加载器；实例图标缩略图兼容 16 位 PNG |
+| 2026-11-29 | B1 代码侧完成：新增 `profile.rs` 自包含 profile 安装（清单校验、父版本、client jar、库 + natives、assets、日志配置）；`DoclMeta` 增加 `source`；新增 `install_profile_archive` 命令 |
+| 2026-11-29 | B2 代码侧完成：Cleanroom 版本列表走 GitHub releases.atom；安装走官方 installer + B1 profile；`is_supported_loader` / `loader_options` / `loader_versions` / `install_loader` 与整合包 `ensure_pack_loader` 接入；前端识别 `NEED_JAVA` 弹窗。相关旧断言按「行为变更」同步更新（Cleanroom 由不支持改为支持） |
+| 2026-11-29 | B3 代码侧完成：拖入识别 `mmcinstance`；新增 `mmcimport.rs`（预览 + 导入）；Forge / NeoForge / Fabric / Quilt 只取组件版本走 DOCL 安装器，Cleanroom 仅包内自带补丁时走 installer，LiteLoader 跳过；新增 `mmc_inspect` / `mmc_import` 命令与 `DropImportDialog` 入口 |

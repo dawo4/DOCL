@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, type DroppedItem, type PackPreview } from "../api";
+import { api, type DroppedItem, type MmcPreview, type PackPreview } from "../api";
 import { loaderLabel } from "../utils";
 import AppIcon from "./AppIcon.vue";
 import WoodButton from "./WoodButton.vue";
@@ -12,6 +12,8 @@ import {
   enqueueJob,
   importModpack,
   notify,
+  refreshConfig,
+  refreshInstalled,
   refreshInstanceMetas,
   selectedVersion,
   store,
@@ -28,6 +30,7 @@ const ICONS: Record<string, string> = {
   saves: "cube",
   schematics: "layers",
   modpack: "package",
+  mmcinstance: "package",
 };
 
 const kindOptions = [
@@ -58,8 +61,13 @@ const target = ref(
 const overrides = ref<Record<string, string>>({});
 const busy = ref(false);
 
-const content = computed(() => props.items.filter((item) => item.kind !== "modpack"));
+const content = computed(() =>
+  props.items.filter((item) => item.kind !== "modpack" && item.kind !== "mmcinstance")
+);
 const packs = computed(() => props.items.filter((item) => item.kind === "modpack"));
+const mmcInstances = computed(() =>
+  props.items.filter((item) => item.kind === "mmcinstance")
+);
 const unknown = computed(() => content.value.filter((item) => item.kind === "unknown"));
 
 /// 拖入的整合包要判断是客户端包还是服务端包，服务端包直接解压到服务端目录
@@ -129,6 +137,51 @@ watch(
     }
   },
   { immediate: true }
+);
+
+/// Prism / MultiMC 实例：组件表与文件数来自后端预览
+const mmcMeta = ref<Record<string, MmcPreview | null>>({});
+
+watch(
+  mmcInstances,
+  async (list) => {
+    for (const instance of list) {
+      if (mmcMeta.value[instance.path] !== undefined) continue;
+      try {
+        const preview = await api.mmcInspect(instance.path);
+        mmcMeta.value = { ...mmcMeta.value, [instance.path]: preview };
+      } catch {
+        mmcMeta.value = { ...mmcMeta.value, [instance.path]: null };
+      }
+    }
+  },
+  { immediate: true }
+);
+
+const mmcNames = ref<Record<string, string>>({});
+
+watch(
+  mmcMeta,
+  (map) => {
+    for (const instance of mmcInstances.value) {
+      if (mmcNames.value[instance.path] !== undefined) continue;
+      const preview = map[instance.path];
+      if (!preview) continue;
+      mmcNames.value = { ...mmcNames.value, [instance.path]: preview.name };
+    }
+  },
+  { immediate: true }
+);
+
+function mmcOf(item: DroppedItem): MmcPreview | null {
+  return mmcMeta.value[item.path] ?? null;
+}
+
+/// 有组件装不了时按钮改成「仅导入文件」
+const mmcHasUnsupported = computed(() =>
+  mmcInstances.value.some((item) =>
+    mmcMeta.value[item.path]?.components.some((component) => !component.supported)
+  )
 );
 
 /// 未识别的条目要等用户选好分类才能导入
@@ -214,6 +267,60 @@ async function importPacks() {
   }
 }
 
+/// Prism / MultiMC 实例：作为新实例导入，加载器在后台按组件自动安装
+async function importMmc() {
+  if (!mmcInstances.value.length || busy.value) return;
+  busy.value = true;
+  try {
+    let last: string | null = null;
+    for (const instance of mmcInstances.value) {
+      const preview = mmcOf(instance);
+      const name = mmcNames.value[instance.path]?.trim() || "";
+      const result = await enqueueJob({
+        title: `导入 Prism 实例 · ${name || instance.file_name}`,
+        stage: "install",
+        message: `准备导入 ${name || instance.file_name}…`,
+        errorPrefix: "导入实例失败",
+        key: `mmc-import:${instance.path}`,
+        run: async (jobId, job) => {
+          let outcome;
+          try {
+            outcome = await api.mmcImport(
+              instance.path,
+              preview?.suggested_id ?? null,
+              name || null,
+              jobId
+            );
+          } catch (err) {
+            // 缺 Java 时弹一键安装，装完让用户重新拖入
+            const required = String(err).match(/NEED_JAVA:(\d+)/)?.[1];
+            if (required) {
+              store.javaPrompt = {
+                kind: "missing",
+                message: `导入该实例需要 Java ${required}，安装完成后请重新拖入导入`,
+                required: Number(required),
+              };
+              throw new Error(`需要 Java ${required}，请先安装后重试`);
+            }
+            throw err;
+          }
+          await refreshInstalled();
+          await refreshConfig();
+          await refreshInstanceMetas();
+          store.contentRevision += 1;
+          job.notes = outcome.warnings;
+          notify(`已导入 ${outcome.display_name}（${outcome.installed_files} 个文件）`);
+          return outcome;
+        },
+      });
+      if (result) last = result.instance_id;
+    }
+    if (last) emit("done");
+  } finally {
+    busy.value = false;
+  }
+}
+
 /// 服务端整合包：解压到 docl-servers，之后在联机页开服
 async function importServerPacks() {
   if (!serverPacks.value.length || busy.value) return;
@@ -263,7 +370,7 @@ async function importServerPacks() {
         v-for="item in items"
         :key="item.path"
         class="drop-item"
-        :class="{ 'drop-item--pack': item.kind === 'modpack' }"
+        :class="{ 'drop-item--pack': item.kind === 'modpack' || item.kind === 'mmcinstance' }"
       >
         <span class="drop-item__icon">
           <AppIcon :name="ICONS[item.kind] ?? 'package'" :size="16" />
@@ -285,6 +392,24 @@ async function importServerPacks() {
               placeholder="整合包名称"
             />
           </div>
+          <template v-if="item.kind === 'mmcinstance'">
+            <span v-if="mmcOf(item)" class="drop-item__meta">
+              {{ mmcOf(item)?.game_version }} · {{ loaderLabel(mmcOf(item)?.loader ?? "") }}
+              · {{ mmcOf(item)?.components.length }} 个组件 · {{ mmcOf(item)?.file_count }} 个文件
+            </span>
+            <span
+              v-for="(warning, index) in mmcOf(item)?.warnings ?? []"
+              :key="index"
+              class="warn-line"
+            >{{ warning }}</span>
+            <div v-if="mmcOf(item)" class="pack-name">
+              <WoodInput
+                v-model="mmcNames[item.path]"
+                :disabled="busy"
+                placeholder="实例名称"
+              />
+            </div>
+          </template>
         </div>
         <span v-if="isServerPack(item)" class="tag tag--grass">服务端</span>
         <div v-if="item.kind === 'unknown'" class="drop-item__override">
@@ -319,7 +444,7 @@ async function importServerPacks() {
       />
     </div>
 
-    <p class="supported">可拖入：模组、资源包、光影、数据包、存档、投影文件、整合包（.zip / .mrpack / .jar）</p>
+    <p class="supported">可拖入：模组、资源包、光影、数据包、存档、投影文件、整合包（.zip / .mrpack / .jar）、Prism / MultiMC 实例</p>
 
     <template #footer>
       <span class="footnote">
@@ -328,11 +453,21 @@ async function importServerPacks() {
             ? "服务端包会解压到服务端目录，装好可在联机页开服"
             : clientPacks.length
               ? "客户端整合包将创建新实例"
-              : ""
+              : mmcInstances.length
+                ? "Prism / MultiMC 实例将创建新实例"
+                : ""
         }}
       </span>
       <div class="actions">
         <WoodButton variant="ghost" :disabled="busy" @click="emit('close')">取消</WoodButton>
+        <WoodButton
+          v-if="mmcInstances.length"
+          variant="soft"
+          :disabled="busy"
+          @click="importMmc"
+        >
+          {{ busy ? "导入中…" : `${mmcHasUnsupported ? "仅导入文件" : "导入为实例"} (${mmcInstances.length})` }}
+        </WoodButton>
         <WoodButton
           v-if="clientPacks.length"
           variant="soft"
@@ -433,6 +568,12 @@ async function importServerPacks() {
 .drop-item__meta {
   font-size: var(--text-sm);
   color: var(--muted);
+}
+
+.warn-line {
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  line-height: 1.5;
 }
 
 .drop-item__override {

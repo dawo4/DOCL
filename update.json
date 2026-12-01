@@ -1,6 +1,6 @@
 {
-  "version": "1.7.6",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.6/DOCL_1.7.6_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.6/DOCL_1.7.6_portable.zip",
-  "notes": "新增实例「更新加载器」：Forge / NeoForge / Fabric / Quilt 实例可直接切换加载器版本，默认推荐版，mods、存档与配置原位保留；PCL 等启动器合并出的自包含版本也能原地更新，重装加载器同步改为从清单读取真实版本。修复 64×32 旧版皮肤：四肢按面正确镜像补全，头部外置皮肤层不再丢失，RGB / 索引色 PNG 皮肤也能正确识别，皮肤编辑器套用默认皮肤与收藏皮肤时同样补全。整合包地图导入：带内置资源包的冒险地图不再被误判成资源包，错放进 mods / 资源包目录的地图 zip 自动搬回 saves（旧实例更新时自愈），套三层目录的地图能正常解压，同名地图不再互相覆盖。陶瓦联机：状态轮询不再堆叠请求，自动复用 HMCL / PCL 已启动的陶瓦实例，进入房间页不再自动下载并启动组件，断线后可一键重新加入。下载：Forge / NeoForge 安装器改为多源并发竞速（CERNET 镜像 + BMCLAPI + 官方源），失败时按来源列出原因；实例图标缩略图兼容 16 位 PNG。"
+  "version": "1.7.7",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.7/DOCL_1.7.7_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.7/DOCL_1.7.7_portable.zip",
+  "notes": "新增 Prism / MultiMC 实例导入：拖入实例压缩包或文件夹即可创建实例，自动安装 Forge / NeoForge / Fabric / Quilt，包内自带 Cleanroom 补丁时也能安装，mods、配置、存档与内存设置原位保留。整合包与 Prism 导入会记录本次新建的依赖，删除实例时不再误删你原有的原版 / 加载器。崩溃分析：Oculus / Embeddium / Rubidium 用户不再被误报 OptiFine 与 Sodium 冲突，只有实际存在冲突模组时才提示。中文路径：启动前检测系统编码无法表示的字符并给出可操作提示，避免 Java 把路径变成 ?。下载：版本清单改为多源竞速并缓存上次成功结果，BMCLAPI 增加备用域名，单个源失败不再导致版本页报错，错误最多列三个源。皮肤：上传失败会保留刷新后的登录令牌，并显示 Mojang 返回原因，减少重新登录。局域网：房间扫描支持多网卡与 VPN 环境，定期重新加入组播。其它：设置新增关于页、爱发电入口与赞助墙，启动 20 次后温和提示支持（可顺延）；新增 PCL 风格问题反馈表单。"
 }

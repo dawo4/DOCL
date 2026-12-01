@@ -1,0 +1,59 @@
+name: 下载或登录失败
+description: 安装游戏 / 加载器 / 整合包、下载资源，或登录账号时失败、卡住
+labels: [bug]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，确认没有相同问题。
+          required: true
+        - label: 我已在「设置 → 下载」里切换过官方 / 镜像源后重试。
+          required: false
+  - type: dropdown
+    id: scene
+    attributes:
+      label: 出问题的环节
+      options:
+        - 安装原版游戏
+        - 安装 Forge / NeoForge / Fabric / Quilt / Cleanroom
+        - 导入整合包
+        - 下载 Mod / 资源包 / 光影
+        - 登录微软账号
+        - 登录第三方皮肤站
+        - 其他下载问题
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 尽量把界面上的错误提示原文贴出来。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重现步骤
+      value: |
+        1. 打开 xxx 页面
+        2. 点击 xxx
+        3. 报错 / 卡在 xxx
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与附件
+      description: 错误提示截图、下载中心里的任务报错，或 DOCL 日志目录里的对应日志。
+      placeholder: 先点击文本框，再把截图 / 日志拖进来
+    validations:
+      required: true
+  - type: input
+    id: launcher_version
+    attributes:
+      label: DOCL 版本
+      placeholder: 例如 1.7.6
+    validations:
+      required: false

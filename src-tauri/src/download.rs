@@ -307,7 +307,7 @@ pub async fn get_bytes(
                         Err(err) => last_err = Some(err.into()),
                     }
                 }
-                Ok(resp) => last_err = Some(anyhow!("HTTP {}", resp.status())),
+                Ok(resp) => last_err = Some(anyhow!("HTTP {}：{candidate}", resp.status())),
                 Err(err) => last_err = Some(err.into()),
             }
             // 首次失败稍等再重试
@@ -356,9 +356,13 @@ async fn get_bytes_once(client: &reqwest::Client, url: String) -> Result<Vec<u8>
         .await
         .with_context(|| format!("请求失败：{url}"))?;
     if !resp.status().is_success() {
-        bail!("HTTP {}", resp.status());
+        bail!("HTTP {}：{url}", resp.status());
     }
-    Ok(resp.bytes().await.context("读取响应失败")?.to_vec())
+    Ok(resp
+        .bytes()
+        .await
+        .with_context(|| format!("读取响应失败：{url}"))?
+        .to_vec())
 }
 
 /// 竞速请求：先发一路，超过 `spawn_delay_ms` 没回再补下一路（轮流走镜像/官方），
@@ -377,7 +381,7 @@ pub async fn get_bytes_race(
 
     let mut pending = FuturesUnordered::new();
     let mut started = 0usize;
-    let mut last_err: Option<anyhow::Error> = None;
+    let mut errors: Vec<String> = Vec::new();
 
     loop {
         if started < lanes {
@@ -395,25 +399,30 @@ pub async fn get_bytes_race(
             result = pending.next() => {
                 match result {
                     Some(Ok(bytes)) => return Ok(bytes),
-                    Some(Err(err)) => last_err = Some(err),
+                    Some(Err(err)) => {
+                        // 同一个地址可能被多个竞速通道重复请求，错误文本去重后再展示
+                        let text = format!("{err:#}");
+                        if !errors.contains(&text) {
+                            errors.push(text);
+                        }
+                    }
                     None => {}
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(spawn_delay_ms)), if can_spawn => {}
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("网络请求失败：{url}")))
-}
-
-/// 竞速获取并解析 JSON。
-pub async fn get_json_race<T: serde::de::DeserializeOwned>(
-    client: &reqwest::Client,
-    url: &str,
-    use_mirror: bool,
-    progress: Option<&Arc<ProgressState>>,
-) -> Result<T> {
-    let bytes = get_bytes_race(client, url, use_mirror, progress, 3, 250).await?;
-    serde_json::from_slice(&bytes).context("解析 JSON 失败")
+    if errors.is_empty() {
+        Err(anyhow!("网络请求失败：{url}"))
+    } else {
+        // 错误会原样显示在提示条里，最多列三条，其余只报数量
+        let shown: Vec<&str> = errors.iter().take(3).map(String::as_str).collect();
+        let mut text = shown.join("；");
+        if errors.len() > shown.len() {
+            text.push_str(&format!("；等 {} 个源", errors.len()));
+        }
+        Err(anyhow!("所有下载源均失败（{} 个）：{text}", errors.len()))
+    }
 }
 
 /* ---------- 全局限速 ---------- */

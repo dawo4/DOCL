@@ -21,6 +21,7 @@ import {
   type PreflightIssue,
   type ProgressSnapshot,
   type SystemMemory,
+  type SponsorItem,
   type UpdateInfo,
   type VersionSummary,
 } from "./api";
@@ -150,6 +151,8 @@ export const store = reactive({
   },
   /// 打开设置页时要定位的分类（打开后被设置页消费并清空）
   settingsFocus: null as string | null,
+  /// 启动次数达到节点时出现的支持提示；点「下次一定」后顺延到下一个节点
+  supportPrompt: null as null | { launches: number; nextAt: number },
 });
 
 export const selectedVersion = computed<InstalledVersion | null>(() => {
@@ -256,6 +259,51 @@ export function openCommunity(
 ) {
   store.communityContext = { kind, instanceId, gameVersion, loader, installKind, query };
   store.page = "download";
+}
+
+/// 支持提示：顺延到下一个启动次数节点
+export async function dismissSupportPrompt() {
+  store.supportPrompt = null;
+  try {
+    await api.supportDismiss();
+  } catch {
+    // 写失败只是下次还会提示，不影响使用
+  }
+}
+
+/// 支持提示：用户点了「我这就去」，此后不再提示
+export async function confirmSupportPrompt() {
+  store.supportPrompt = null;
+  try {
+    await api.supportConfirm();
+  } catch {
+    // 同上：失败只影响下次是否再提示
+  }
+}
+
+/// 远程赞助墙名单：一次会话只成功拉取一次；失败后 60 秒内不再重试，
+/// 避免每次切到关于页都等 jsDelivr + raw 两轮 10 秒超时
+let sponsorsCache: SponsorItem[] | null = null;
+const SPONSORS_RETRY_MS = 60_000;
+let sponsorsFailedAt = 0;
+
+export async function fetchSponsors(): Promise<SponsorItem[]> {
+  if (sponsorsCache !== null) return sponsorsCache;
+  if (sponsorsFailedAt && Date.now() - sponsorsFailedAt < SPONSORS_RETRY_MS) return [];
+  try {
+    const view = await api.sponsorsList();
+    if (view.items.length || view.source === "remote") {
+      sponsorsCache = view.items;
+      sponsorsFailedAt = 0;
+      return sponsorsCache;
+    }
+    // 远端拿不到（退回本地缓存或空）时做一次短时间负缓存
+    sponsorsFailedAt = Date.now();
+  } catch {
+    // 远端不可用时由调用方使用内置名单
+    sponsorsFailedAt = Date.now();
+  }
+  return [];
 }
 
 export async function refreshAccounts() {
@@ -794,7 +842,23 @@ export function installLoader(
     errorPrefix: "安装失败",
     key: `loader:${versionId}:${loader}`,
     run: async (jobId) => {
-      await api.installLoader(versionId, loader, loaderVersion, jobId);
+      try {
+        await api.installLoader(versionId, loader, loaderVersion, jobId);
+      } catch (err) {
+        // Cleanroom 等自包含加载器缺 Java 时后端返回 NEED_JAVA:<大版本>，
+        // 交给统一的 Java 弹窗，不自动重试安装（避免连着两次大下载）
+        const match = String(err).match(/NEED_JAVA:(\d+)/);
+        if (match) {
+          store.javaPrompt = {
+            kind: "missing",
+            message: `安装 ${loader} 需要 Java ${match[1]}，安装完成后请重新点击安装`,
+            required: Number(match[1]),
+          };
+          // 任务照实标记为失败：什么都没装，不能显示成「安装完成」
+          throw new Error(`需要 Java ${match[1]}，请先安装后重试`);
+        }
+        throw err;
+      }
       await refreshInstalled();
       await refreshConfig();
     },
@@ -1530,6 +1594,18 @@ export async function initApp() {
       store.defaultSkin = value;
     }),
   ]);
+
+  // 启动次数统计在 Rust 侧完成，这里只问一次「该不该提示」
+  void api
+    .supportState()
+    .then((state) => {
+      if (state.show) {
+        store.supportPrompt = { launches: state.launches, nextAt: state.next_at };
+      }
+    })
+    .catch(() => {
+      // 读不到状态就不打扰
+    });
 
   await onInstallProgress((p) => {
     store.lastProgress = p;

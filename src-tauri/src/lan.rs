@@ -1,9 +1,10 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 2, 60);
 const PORT: u16 = 4445;
@@ -153,13 +154,125 @@ fn prune(state: &mut LanState) {
         .retain(|_, room| now.saturating_sub(room.last_seen) <= ROOM_TTL);
 }
 
-fn receive(socket: UdpSocket) {
-    if let Err(err) = socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED) {
-        state().lock().unwrap().error = Some(format!("加入局域网组播失败：{err}"));
+/// 打开监听 4445 的 UDP 套接字。
+/// PCL / HMCL / 另一个 DOCL 也会监听这个端口，先开 SO_REUSEADDR：
+/// 双方都开了 reuse 时能同时收组播；对方独占时绑定会失败，只能等它退出。
+fn bind_socket(port: u16) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
+/// 在所有本地 IPv4 网卡上加入组播组。
+///
+/// 只用 INADDR_ANY 时 Windows 只按默认路由选一块网卡；装了 VPN、游戏加速器或
+/// 虚拟机网卡后，默认路由可能落在虚拟网卡上，就收不到同一局域网里 Minecraft 的广播。
+fn join_group(socket: &UdpSocket) -> std::io::Result<()> {
+    let mut last_error: Option<std::io::Error> = None;
+    let mut joined = false;
+    let interfaces = std::iter::once(Ipv4Addr::UNSPECIFIED).chain(local_ipv4_addresses());
+    for interface in interfaces {
+        match socket.join_multicast_v4(&GROUP, &interface) {
+            Ok(()) => joined = true,
+            // 定期重复加入时，同一网卡会返回「已在组内」，按成功处理
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => joined = true,
+            Err(err) => last_error = Some(err),
+        }
     }
+    if joined {
+        Ok(())
+    } else {
+        Err(last_error.unwrap_or_else(|| std::io::Error::other("没有可用的 IPv4 网卡")))
+    }
+}
+
+#[cfg(windows)]
+fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST;
+    let mut size: u32 = 16 * 1024;
+    // 用 u64 承载，保证内存按 8 字节对齐，直接当 IP_ADAPTER_ADDRESSES_LH 链表读
+    let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
+    // SAFETY: 缓冲区按 8 字节对齐且长度不小于 GetAdaptersAddresses 要求的 size；
+    // 返回的链表只在 buffer 生命周期内使用，遍历时只读取指针字段。
+    unsafe {
+        let mut code = GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null(),
+            buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        );
+        if code == ERROR_BUFFER_OVERFLOW {
+            buffer.resize((size as usize).div_ceil(8), 0);
+            code = GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+        }
+        if code != 0 {
+            return Vec::new();
+        }
+
+        let mut addresses = Vec::new();
+        let mut adapter = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !adapter.is_null() {
+            let mut unicast = (*adapter).FirstUnicastAddress;
+            while !unicast.is_null() {
+                let sockaddr = (*unicast).Address.lpSockaddr;
+                if !sockaddr.is_null() {
+                    // sockaddr_in：family(2) + port(2) + addr(4)，IPv4 固定 16 字节
+                    let raw = std::slice::from_raw_parts(sockaddr as *const u8, 16);
+                    if u16::from_ne_bytes([raw[0], raw[1]]) == AF_INET {
+                        let ip = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
+                        if !ip.is_loopback() && !addresses.contains(&ip) {
+                            addresses.push(ip);
+                        }
+                    }
+                }
+                unicast = (*unicast).Next;
+            }
+            adapter = (*adapter).Next;
+        }
+        addresses
+    }
+}
+
+#[cfg(not(windows))]
+fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+fn receive(socket: UdpSocket) {
     let _ = socket.set_read_timeout(Some(Duration::from_millis(800)));
     let mut buffer = [0u8; 4096];
+    // 网卡切换（插网线 / 连 Wi-Fi / 开关 VPN）后组播成员关系会失效，定期重新加入
+    let mut last_join = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(Instant::now);
     loop {
+        if last_join.elapsed() >= Duration::from_secs(30) {
+            last_join = Instant::now();
+            match join_group(&socket) {
+                Ok(()) => state().lock().unwrap().error = None,
+                Err(err) => {
+                    state().lock().unwrap().error = Some(format!(
+                        "加入局域网组播失败（{err}）。如果开了 VPN / 游戏加速器，请先关闭后重试。"
+                    ));
+                }
+            }
+        }
         match socket.recv_from(&mut buffer) {
             Ok((len, source)) => {
                 if let Ok(text) = std::str::from_utf8(&buffer[..len]) {
@@ -181,7 +294,7 @@ fn receive(socket: UdpSocket) {
 /// 否则端口释放后界面还会一直挂着旧的错误。
 fn listen() {
     loop {
-        match UdpSocket::bind(("0.0.0.0", PORT)) {
+        match bind_socket(PORT) {
             Ok(socket) => {
                 state().lock().unwrap().error = None;
                 receive(socket);
@@ -189,7 +302,7 @@ fn listen() {
             }
             Err(err) => {
                 state().lock().unwrap().error = Some(format!(
-                    "局域网端口 {PORT} 暂时被占用（{err}），正在等待释放…"
+                    "局域网端口 {PORT} 被占用（{err}）。可能是 PCL / HMCL 或另一个 DOCL 实例在监听，关闭后会自动重试。"
                 ));
                 std::thread::sleep(Duration::from_secs(3));
             }
@@ -270,6 +383,40 @@ mod tests {
         let room = parse_room("[MOTD]旧版广播[/MOTD][ADDR]10.0.0.2:25565[/ADDR]", source).unwrap();
         assert_eq!(room.host, "10.0.0.2");
         assert_eq!(room.port, 25565);
+    }
+
+    /// 网卡枚举不能把回环地址算进去，也不能因为缓冲区/链表格式而崩
+    #[test]
+    fn scans_local_ipv4_interfaces() {
+        let addresses = local_ipv4_addresses();
+        assert!(addresses.iter().all(|ip| !ip.is_loopback()));
+    }
+
+    /// 真实的组播回环：绑定端口、加入组播组后，要能收到同机发到组里的包
+    #[test]
+    fn receives_multicast_loopback() {
+        let port = 40000 + (std::process::id() % 20000) as u16;
+        let socket = match bind_socket(port) {
+            Ok(socket) => socket,
+            Err(_) => return, // 端口被占用等环境问题，跳过
+        };
+        if join_group(&socket).is_err() {
+            return; // 环境不支持组播（极少见），跳过
+        }
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+        let sender = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+        let payload = b"[MOTD]probe[/MOTD][AD]19999[/AD]";
+        sender.send_to(payload, (GROUP, port)).unwrap();
+        let mut buffer = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((len, _)) = socket.recv_from(&mut buffer) {
+                if buffer[..len] == payload[..] {
+                    return;
+                }
+            }
+        }
+        panic!("组播回环收不到自己发出的数据包");
     }
 
     #[test]

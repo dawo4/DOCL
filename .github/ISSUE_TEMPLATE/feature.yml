@@ -1,0 +1,30 @@
+name: 新功能建议
+description: 希望 DOCL 增加一个新的功能或选项
+labels: [enhancement]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，确认没有相同的建议。
+          required: true
+        - label: 我理解新功能需要排期，不一定会马上实现。
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 功能描述
+      description: 你希望这个功能具体怎么工作？
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: 使用场景
+      description: 为什么需要它？没有它会带来什么麻烦？这有助于判断优先度。
+      value: |
+        我需要这个功能来 xxx。
+        如果没有它，我每次都要 xxx，比较麻烦。
+    validations:
+      required: true

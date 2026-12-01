@@ -404,12 +404,14 @@ mod tests {
         assert!(memory_verdict(65536, 0).is_none());
     }
 
-    /// 整合包要 Cleanroom、实例却是原版：提示但不拦；清单自带加载器或加载器受支持时不提示
+    /// 整合包要 LiteLoader、实例却是原版：提示但不拦；清单自带加载器或加载器受支持时不提示
     #[test]
     fn unsupported_loader_only_warns_when_instance_is_vanilla() {
-        let detail = unsupported_loader_issue("cleanroom", "vanilla").expect("应当给出说明");
-        assert!(detail.contains("Cleanroom"), "{detail}");
-        assert!(unsupported_loader_issue("cleanroom", "cleanroom").is_none());
+        let detail = unsupported_loader_issue("liteloader", "vanilla").expect("应当给出说明");
+        assert!(detail.contains("LiteLoader"), "{detail}");
+        assert!(unsupported_loader_issue("liteloader", "liteloader").is_none());
+        // Cleanroom 已支持安装，不再提示
+        assert!(unsupported_loader_issue("cleanroom", "vanilla").is_none());
         assert!(unsupported_loader_issue("forge", "vanilla").is_none());
         assert!(unsupported_loader_issue("vanilla", "vanilla").is_none());
     }

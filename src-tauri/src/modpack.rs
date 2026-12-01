@@ -1259,6 +1259,25 @@ fn slugify(value: &str) -> String {
     }
 }
 
+/// 实例目录名只保留 ASCII：非中文区域的 Windows 上，Java 按 ACP 解码命令行，
+/// 中文目录会变成 `?` 导致找不到核心；中文名保留在 display_name 里即可
+fn ascii_slug(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '/' || ch == '\\' {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']).to_string();
+    if trimmed.is_empty() {
+        "pack".into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
 /// 清单里的加载器 ID 拆成「名称 + 版本」。
 /// `fabric-loader-0.15.11` 的版本是 `0.15.11`：不能从第一个连字符就切，
 /// 否则会拿 `loader-0.15.11` 去请求加载器配置，整包导入直接失败。
@@ -1849,15 +1868,59 @@ fn copy_dir_all(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unique_instance_id(cfg: &Config, base: &str) -> String {
+/// 原子地占住一个版本目录：并发导入同名整合包时，`create_dir` 只有一个能成功，
+/// 另一个自动顺延到 `-2`，不会互相覆盖 json 与文件。
+fn reserve_instance_id(cfg: &Config, base: &str) -> Result<String> {
     let versions = cfg.game_root().join("versions");
+    std::fs::create_dir_all(&versions)?;
     let mut candidate = base.to_string();
     let mut index = 2;
-    while versions.join(&candidate).exists() {
-        candidate = format!("{base}-{index}");
-        index += 1;
+    loop {
+        match std::fs::create_dir(versions.join(&candidate)) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = format!("{base}-{index}");
+                index += 1;
+                if index > 100 {
+                    bail!("无法为实例分配目录名，请先清理 versions 下的残留");
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
-    candidate
+}
+
+/// 导入在写版本 json 之前失败时，把预占的空目录收回去。
+/// 已写入 json 的失败仍保留现场（与原有行为一致，避免删掉已下载内容）。
+struct ReservedInstance<'a> {
+    cfg: &'a Config,
+    id: String,
+    keep: bool,
+}
+
+impl Drop for ReservedInstance<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let dir = self.cfg.game_root().join("versions").join(&self.id);
+        if dir.join(format!("{}.json", self.id)).exists() {
+            return;
+        }
+        // remove_dir 只能删空目录：万一里面已有意外文件会失败，天然安全
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+/// 实例 json 写好后，按继承链差集算出本次导入新建的父版本
+fn owned_parents_of(
+    cfg: &Config,
+    instance_id: &str,
+    existing: &HashSet<String>,
+) -> Vec<String> {
+    install::resolve_detail(cfg, instance_id)
+        .map(|merged| install::owned_parents(&merged.chain, existing, instance_id))
+        .unwrap_or_default()
 }
 
 fn write_instance_json(cfg: &Config, id: &str, parent: &str) -> Result<PathBuf> {
@@ -1868,9 +1931,9 @@ fn write_instance_json(cfg: &Config, id: &str, parent: &str) -> Result<PathBuf> 
         "inheritsFrom": parent,
         "type": "release",
     });
-    std::fs::write(
-        dir.join(format!("{id}.json")),
-        serde_json::to_vec_pretty(&json)?,
+    crate::config::write_atomic(
+        &dir.join(format!("{id}.json")),
+        &serde_json::to_vec_pretty(&json)?,
     )?;
     Ok(dir)
 }
@@ -1882,6 +1945,7 @@ fn finalize_self_contained(
     cfg: &Config,
     instance_id: &str,
     remove_parents: bool,
+    owned: &[String],
     meta: Option<&crate::models::DoclMeta>,
 ) -> Result<()> {
     let mut merged = crate::install::resolve_detail(cfg, instance_id)?;
@@ -1890,9 +1954,9 @@ fn finalize_self_contained(
         merged.detail.docl = Some(meta.clone());
     }
     let dir = cfg.game_root().join("versions").join(instance_id);
-    std::fs::write(
-        dir.join(format!("{instance_id}.json")),
-        serde_json::to_vec_pretty(&merged.detail)?,
+    crate::config::write_atomic(
+        &dir.join(format!("{instance_id}.json")),
+        &serde_json::to_vec_pretty(&merged.detail)?,
     )?;
     if let Some(jar_id) = &merged.jar_id {
         if jar_id != instance_id {
@@ -1908,7 +1972,8 @@ fn finalize_self_contained(
         }
     }
     if remove_parents {
-        for part in &merged.chain {
+        // 只清理本次导入新建的父版本；用户原本已装的原版 / 加载器不能跟着删
+        for part in owned {
             if part == instance_id {
                 continue;
             }
@@ -2142,6 +2207,49 @@ async fn ensure_pack_loader(
             None,
             Some(unsupported_loader_warning(loader)),
         ));
+    }
+    // Cleanroom 是自包含清单，走官方安装包，不经过 install_loader 的「先装原版」流程。
+    // 安装包来自 GitHub Releases，国内网络常连不上：不能因此让整个整合包导入失败，
+    // 失败时退回「按原版导入并保留全部文件」，与不支持加载器时的处理一致。
+    if loader == "cleanroom" {
+        let attempt: Result<(String, String)> = async {
+            let requested = preferred
+                .clone()
+                .or_else(|| pack_version.clone())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let version = match requested {
+                Some(version) => version,
+                None => crate::profile::cleanroom_versions(client)
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.recommended)
+                    .map(|entry| entry.version)
+                    .ok_or_else(|| anyhow!("没有可用的 Cleanroom 版本"))?,
+            };
+            let installed =
+                crate::profile::install_cleanroom(app, client, cfg, &version, progress.clone())
+                    .await?;
+            Ok((installed.id, version))
+        }
+        .await;
+        return match attempt {
+            Ok((id, version)) => Ok((id, Some(version), None)),
+            Err(error) => {
+                // 用户主动取消不是失败，照常向上报
+                if progress.is_cancelled() {
+                    Err(error)
+                } else {
+                    Ok((
+                        game_version.to_string(),
+                        None,
+                        Some(format!(
+                            "Cleanroom 安装失败（{error}）。已按原版导入并保留全部文件，启动后模组不会加载；网络恢复后可在下载页重新安装 Cleanroom。"
+                        )),
+                    ))
+                }
+            }
+        };
     }
     let requested = normalize_loader_version(
         game_version,
@@ -3351,10 +3459,19 @@ pub async fn import(
     let base_id = options
         .instance_id
         .clone()
-        .map(|value| slugify(&value))
+        .map(|value| ascii_slug(&value))
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| preview.suggested_id.clone());
-    let instance_id = unique_instance_id(cfg, &base_id);
+        .unwrap_or_else(|| ascii_slug(&preview.suggested_id));
+    let instance_id = reserve_instance_id(cfg, &base_id)?;
+    // 写 json 前失败时收回空目录，避免 versions 下堆无用占位
+    let mut reserved = ReservedInstance {
+        cfg,
+        id: instance_id.clone(),
+        keep: false,
+    };
+    // 导入前已装的版本：收尾清理父版本时只删这次新建的，保留用户原本就有的原版 / 加载器
+    let existing_versions = install::version_ids(cfg);
+    let mut owned_deps: Vec<String> = Vec::new();
 
     let mut failures: Vec<ImportFailure> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -3380,6 +3497,7 @@ pub async fn import(
             warnings.extend(note);
 
             write_instance_json(cfg, &instance_id, &parent)?;
+            owned_deps = owned_parents_of(cfg, &instance_id, &existing_versions);
             instance::save(
                 cfg,
                 &instance_id,
@@ -3392,6 +3510,7 @@ pub async fn import(
                     icon: "grass".into(),
                     category: "modpack".into(),
                     isolated: Some(true),
+                    owned_deps: Some(owned_deps.clone()),
                     ..Default::default()
                 },
             )?;
@@ -3564,6 +3683,7 @@ pub async fn import(
             warnings.extend(note);
 
             write_instance_json(cfg, &instance_id, &parent)?;
+            owned_deps = owned_parents_of(cfg, &instance_id, &existing_versions);
             instance::save(
                 cfg,
                 &instance_id,
@@ -3576,6 +3696,7 @@ pub async fn import(
                     icon: "grass".into(),
                     category: "modpack".into(),
                     isolated: Some(true),
+                    owned_deps: Some(owned_deps.clone()),
                     ..Default::default()
                 },
             )?;
@@ -3704,6 +3825,8 @@ pub async fn import(
                     icon: "grass".into(),
                     category: "modpack".into(),
                     isolated: Some(true),
+                    // 父版本由用户选择或来自已有实例，不随整合包一起删除
+                    owned_deps: Some(Vec::new()),
                     ..Default::default()
                 },
             )?;
@@ -3764,9 +3887,17 @@ pub async fn import(
     let meta = crate::models::DoclMeta {
         game_version: game_version.clone(),
         loader: loader.clone(),
+        source: None,
     };
-    if let Err(error) = finalize_self_contained(cfg, &instance_id, remove_parents, Some(&meta)) {
+    if let Err(error) =
+        finalize_self_contained(cfg, &instance_id, remove_parents, &owned_deps, Some(&meta))
+    {
         progress.set_message(format!("自包含合并失败（实例仍可用）：{error}"));
+    } else if remove_parents {
+        // 父版本已在收尾时清理；清空记录，避免之后删除实例再误删用户重装的版本
+        let mut stored = instance::get(cfg, &instance_id);
+        stored.owned_deps = Some(Vec::new());
+        let _ = instance::save(cfg, &instance_id, &stored);
     }
 
     // 解析阶段失败的文件没有下载地址，进不了下载面板的重试批次；
@@ -3774,6 +3905,8 @@ pub async fn import(
     add_pending_specs(&progress.job, &instance_id, failure_specs(&failures));
 
     let hints = import_hints(cfg, &instance_id);
+    // 导入完成，保留本次占用的版本目录
+    reserved.keep = true;
     Ok(ImportResult {
         instance_id,
         display_name,
@@ -3871,7 +4004,8 @@ mod tests {
             detect_loader("rift-1.0.4-1.13"),
             ("rift".into(), Some("1.0.4-1.13".into()))
         );
-        assert!(!crate::install::is_supported_loader("cleanroom"));
+        // Cleanroom 从 B2 起可以一键安装，不再是「暂不支持」
+        assert!(crate::install::is_supported_loader("cleanroom"));
         assert!(unsupported_loader_warning("cleanroom").contains("Cleanroom"));
     }
 
@@ -3946,7 +4080,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
     }
 
-    /// 用了启动器装不了的加载器：预览如实报出名字并说明，不归成原版
+    /// 清单里的加载器：Cleanroom 现在可自动安装，LiteLoader 仍按不支持提示但不归成原版
     #[test]
     fn reports_unsupported_loader_in_manifests() {
         let curse = make_zip(
@@ -3960,8 +4094,7 @@ mod tests {
         );
         let preview = parse_pack(curse.to_str().unwrap(), false).unwrap().preview;
         assert_eq!(preview.loader, "cleanroom");
-        assert!(!preview.loader_supported);
-        assert!(preview.warnings.iter().any(|item| item.contains("Cleanroom")));
+        assert!(preview.loader_supported);
 
         let mrpack = make_zip(
             "liteloader-mr",
@@ -3973,6 +4106,7 @@ mod tests {
         let preview = parse_pack(mrpack.to_str().unwrap(), false).unwrap().preview;
         assert_eq!(preview.loader, "liteloader");
         assert!(!preview.loader_supported);
+        assert!(preview.warnings.iter().any(|item| item.contains("LiteLoader")));
         assert_eq!(preview.loader_version.as_deref(), Some("1.12.2-SNAPSHOT"));
 
         let _ = std::fs::remove_dir_all(curse.parent().unwrap());

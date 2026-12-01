@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameDirEntry {
@@ -357,6 +357,34 @@ pub fn save(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// 版本清单这类小 json 的原子写入：先写临时文件再替换，
+/// 写到一半崩溃也不会留下半截文件被当成「已安装」。
+/// Windows 上 rename 不能覆盖已有文件，先删旧文件；被占用时退回复制。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    if let Err(error) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // 目标被其他进程短暂占用时退回复制，失败也要把临时文件清掉
+            let result = fs::copy(&tmp, path);
+            let _ = fs::remove_file(&tmp);
+            result.map(|_| ())
+        }
+    }
+}
+
 impl Config {
     pub fn game_root(&self) -> PathBuf {
         PathBuf::from(&self.game_dir)
@@ -546,6 +574,20 @@ mod tests {
             muted: "#8a99a8".into(),
             line: "#2c3a46".into(),
         }
+    }
+
+    /// 原子写入：重复写同一路径要能覆盖，且不留下 .part 临时文件
+    #[test]
+    fn write_atomic_overwrites_without_leftovers() {
+        let dir = std::env::temp_dir().join(format!("docl-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("version.json");
+        super::write_atomic(&path, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":1}");
+        super::write_atomic(&path, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");
+        assert!(!path.with_file_name("version.json.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 自定义主题要能完整存取，否则重启后主题会丢

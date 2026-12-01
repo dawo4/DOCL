@@ -24,6 +24,7 @@ mod launcher_layout;
 mod launch;
 mod littleskin;
 mod mirror;
+mod mmcimport;
 mod mcmod;
 mod modpack;
 mod modmeta;
@@ -35,12 +36,14 @@ mod pclimport;
 mod ping;
 mod preflight;
 mod probes;
+mod profile;
 mod repair;
 mod saves;
 mod server;
 mod skins;
 mod sources;
 mod stats;
+mod support;
 mod system;
 mod terracotta;
 mod translate;
@@ -118,6 +121,8 @@ pub fn run() {
     };
     let accounts = auth::load_accounts();
     lan::start();
+    // 记录启动次数：关于页的赞助提示按次数温和出现，不影响任何功能
+    support::record_launch();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -217,6 +222,13 @@ pub fn run() {
             commands::loader_options,
             commands::loader_versions,
             commands::install_loader,
+            commands::install_profile_archive,
+            commands::mmc_inspect,
+            commands::mmc_import,
+            commands::support_state,
+            commands::support_dismiss,
+            commands::support_confirm,
+            commands::sponsors_list,
             commands::reinstall_loader,
             commands::update_loader,
             commands::delete_version,

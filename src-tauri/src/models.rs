@@ -41,6 +41,10 @@ pub struct DoclMeta {
     pub game_version: String,
     #[serde(default)]
     pub loader: String,
+    /// 这个版本由哪份外部 profile 装出来的，例如 "cleanroom"。
+    /// 只用于界面展示与重装判断，不参与加载器识别
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]

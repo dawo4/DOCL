@@ -7,6 +7,7 @@ import DownloadCenter from "./components/DownloadCenter.vue";
 import LogPanel from "./components/LogPanel.vue";
 import CrashDialog from "./components/CrashDialog.vue";
 import DropImportDialog from "./components/DropImportDialog.vue";
+import SupportDialog from "./components/SupportDialog.vue";
 import AppIcon from "./components/AppIcon.vue";
 import HomeView from "./views/HomeView.vue";
 import VersionsView from "./views/VersionsView.vue";
@@ -498,6 +499,8 @@ const currentView = computed(() => views[store.page as Page]);
       @close="dropItems = []"
       @done="dropItems = []"
     />
+
+    <SupportDialog v-if="store.supportPrompt" />
 
     <Transition name="toast">
       <div v-if="store.toast" class="toast" :class="{ 'toast--err': store.toast.kind === 'err' }">

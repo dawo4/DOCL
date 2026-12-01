@@ -23,6 +23,7 @@ fn label_of(kind: &str) -> &'static str {
         "saves" => "存档",
         "schematics" => "投影文件",
         "modpack" => "整合包",
+        "mmcinstance" => "Prism / MultiMC 实例",
         _ => "未识别",
     }
 }
@@ -86,6 +87,10 @@ fn read_entry_ending(path: &Path, suffix: &str) -> Option<String> {
 }
 
 fn classify_names(path: &Path, names: &[String]) -> String {
+    // MultiMC / Prism 实例：按任意层级找 mmc-pack.json（包外层常套一个实例名文件夹）
+    if has_file(names, "mmc-pack.json") {
+        return "mmcinstance".into();
+    }
     if has_file(names, "modrinth.index.json") {
         return "modpack".into();
     }
@@ -150,6 +155,10 @@ fn classify_names(path: &Path, names: &[String]) -> String {
 }
 
 fn classify_dir(path: &Path) -> String {
+    // 与 mmcimport 保持一致：也认「外层文件夹里只放了一个实例」的目录
+    if crate::mmcimport::instance_root(path).is_some() {
+        return "mmcinstance".into();
+    }
     if path.join("level.dat").is_file() {
         return "saves".into();
     }
@@ -249,5 +258,19 @@ mod tests {
     fn plain_mod_collection_is_not_modpack() {
         let list = names(&["a.jar", "b.jar"]);
         assert_eq!(classify_names(Path::new("mods.zip"), &list), "unknown");
+    }
+
+    /// Prism / MultiMC 实例：外层套一层实例目录，靠 mmc-pack.json 认出来
+    #[test]
+    fn classifies_mmc_instance_pack() {
+        let list = names(&[
+            "MyInstance/mmc-pack.json",
+            "MyInstance/instance.cfg",
+            "MyInstance/.minecraft/mods/a.jar",
+        ]);
+        assert_eq!(
+            classify_names(Path::new("MyInstance.zip"), &list),
+            "mmcinstance"
+        );
     }
 }

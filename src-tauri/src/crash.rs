@@ -2087,6 +2087,48 @@ fn scan_mods(cfg: &Config, version_id: &str) -> Vec<ModFile> {
     result
 }
 
+/// mods 目录里是否有启用的同名 Mod（`.jar.disabled` 不算）。
+fn mod_present(mods: &[ModFile], keywords: &[&str]) -> bool {
+    mods.iter().any(|item| {
+        let file = item.file_name.to_ascii_lowercase();
+        if !file.ends_with(".jar") {
+            return false;
+        }
+        let id = item.mod_id.to_ascii_lowercase();
+        let display = item.display_name.to_ascii_lowercase();
+        keywords
+            .iter()
+            .any(|key| file.contains(key) || id == *key || display.contains(key))
+    })
+}
+
+/// 版本继承链里是否有带关键字 id 的一层；OptiFine 常以独立版本安装，不在 mods 里。
+fn version_chain_contains(cfg: &Config, version_id: &str, keyword: &str) -> bool {
+    crate::install::resolve_detail(cfg, version_id)
+        .map(|merged| {
+            merged
+                .chain
+                .iter()
+                .any(|id| id.to_ascii_lowercase().contains(keyword))
+        })
+        .unwrap_or(false)
+}
+
+/// 渲染类冲突规则必须能在实例里找到对应 Mod：
+/// Oculus / Iris 的兼容类名里就带 sodium，只看日志会误判成「OptiFine + Sodium 同时安装」。
+fn render_conflict_allowed(
+    id: &str,
+    has_optifine: bool,
+    has_sodium: bool,
+    has_shadersmod: bool,
+) -> bool {
+    match id {
+        "optifine-sodium" => has_optifine && has_sodium,
+        "shadersmod-optifine" => has_optifine && has_shadersmod,
+        _ => true,
+    }
+}
+
 fn locate_by_packages(mods: &[ModFile], packages: &[(String, usize)]) -> Vec<CrashSuspect> {
     let mut result: Vec<CrashSuspect> = Vec::new();
     for (package, _count) in packages {
@@ -2920,14 +2962,30 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
     // 可疑 Mod：堆栈包名优先，其次是模块冲突名，最后是崩溃报告自带的 Suspected Mods
     let packages = suspicious_packages(&combined);
     let modules = module_conflicts(&combined);
+    // 渲染冲突规则要核对实际 mods，不能只信日志文本（Oculus / Iris 的类名里就有 sodium）
+    let needs_render_mods = matches
+        .iter()
+        .any(|item| item.id == "optifine-sodium" || item.id == "shadersmod-optifine");
     // 正常退出时不需要扫 mods（读几百个 jar 很慢），也不该给出可疑 Mod
     let mods = if clean_exit
-        || (packages.is_empty() && modules.is_empty() && !combined.contains("Suspected Mod"))
+        || (!needs_render_mods
+            && packages.is_empty()
+            && modules.is_empty()
+            && !combined.contains("Suspected Mod"))
     {
         Vec::new()
     } else {
         scan_mods(cfg, version_id)
     };
+    if needs_render_mods {
+        let has_optifine = mod_present(&mods, &["optifine", "optifabric"])
+            || version_chain_contains(cfg, version_id, "optifine");
+        let has_sodium = mod_present(&mods, &["sodium", "embeddium", "rubidium"]);
+        let has_shadersmod = mod_present(&mods, &["shadersmod", "shaders mod"]);
+        matches.retain(|item| {
+            render_conflict_allowed(&item.id, has_optifine, has_sodium, has_shadersmod)
+        });
+    }
     let mut suspects = locate_by_packages(&mods, &packages);
     if suspects.len() < 3 {
         for suspect in locate_reported(&mods, &modules) {
@@ -3341,6 +3399,48 @@ fn export_to(cfg: &Config, version_id: &str, dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mod_file(name: &str) -> ModFile {
+        ModFile {
+            file_name: name.to_string(),
+            mod_id: String::new(),
+            display_name: String::new(),
+            packages: Vec::new(),
+        }
+    }
+
+    /// Oculus / Iris 的日志里会出现 sodium 字样，没有 OptiFine 时不能报「两者同时安装」
+    #[test]
+    fn render_conflict_rules_need_matching_mods() {
+        assert!(render_conflict_allowed("optifine-sodium", true, true, false));
+        assert!(!render_conflict_allowed("optifine-sodium", false, true, false));
+        assert!(!render_conflict_allowed("optifine-sodium", true, false, false));
+        assert!(render_conflict_allowed("shadersmod-optifine", true, false, true));
+        assert!(!render_conflict_allowed(
+            "shadersmod-optifine",
+            true,
+            false,
+            false
+        ));
+        // 其他规则不受影响
+        assert!(render_conflict_allowed("mixin", false, false, false));
+    }
+
+    #[test]
+    fn detects_render_mods_from_file_names() {
+        let mods = vec![
+            mod_file("OptiFine_1.20.1_HD_U_I6.jar"),
+            mod_file("embeddium-0.3.31+mc1.20.1.jar"),
+            mod_file("sodium-fabric.jar.disabled"),
+            mod_file("shadersmod-2.4.11.jar"),
+        ];
+        assert!(mod_present(&mods, &["optifine"]));
+        assert!(mod_present(&mods, &["sodium", "embeddium", "rubidium"]));
+        assert!(mod_present(&mods, &["shadersmod", "shaders mod"]));
+        // 已禁用的 jar 不参与冲突判断
+        let disabled = vec![mod_file("sodium-fabric.jar.disabled")];
+        assert!(!mod_present(&disabled, &["sodium"]));
+    }
 
     #[test]
     fn detects_java_version_mismatch() {

@@ -1290,6 +1290,10 @@ onBeforeUnmount(() => {
           <span class="muted small">
             在游戏里进入存档 → 按 Esc → 点「对局域网开放」，同一网络下的世界会很快出现在这里。
           </span>
+          <span class="muted small">
+            一直扫不到时：确认和房主在同一局域网，关闭 VPN / 游戏加速器，并在 Windows
+            防火墙里允许 DOCL 访问专用网络。
+          </span>
         </div>
         <WoodButton variant="ghost" size="sm" @click="refreshLan">重新扫描</WoodButton>
       </div>

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   api,
+  openExternal,
   openFolder,
   pickDirectory,
   pickImage,
@@ -19,6 +20,8 @@ import {
 } from "../api";
 import defaultProfileCard from "../assets/profile-card.jpg";
 import defaultProfileHero from "../assets/profile-hero.jpg";
+import afdianLogo from "../assets/icons/afdian.png";
+import { SPONSORS as FALLBACK_SPONSORS, type Sponsor } from "../data/sponsors";
 import AppIcon from "../components/AppIcon.vue";
 import ColorField from "../components/ColorField.vue";
 import IconButton from "../components/IconButton.vue";
@@ -30,6 +33,7 @@ import WoodSlider from "../components/WoodSlider.vue";
 import WoodToggle from "../components/WoodToggle.vue";
 import {
   applyTheme,
+  fetchSponsors,
   installJava,
   loadBackground,
   notify,
@@ -263,7 +267,8 @@ type SettingsTab =
   | "performance"
   | "download"
   | "multiplayer"
-  | "update";
+  | "update"
+  | "about";
 const settingsTab = ref<SettingsTab>("game");
 
 const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
@@ -274,12 +279,33 @@ const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
   { value: "download", label: "下载", icon: "download" },
   { value: "multiplayer", label: "联机", icon: "globe" },
   { value: "update", label: "更新", icon: "refresh" },
+  { value: "about", label: "关于", icon: "star" },
 ];
+
+/// 关于页的固定入口；爱发电链接来自作者主页
+const PROJECT_URL = "https://github.com/dawo4/DOCL";
+const FEEDBACK_URL = "https://github.com/dawo4/DOCL/issues/new/choose";
+const AFDIAN_URL = "https://afdian.com/a/dawo4RyOKnmjj";
 
 async function selectTab(tab: SettingsTab) {
   settingsTab.value = tab;
+  // 赞助墙名单在仓库里维护，进关于页时拉一次最新版本
+  if (tab === "about") void loadSponsors();
   await nextTick();
   document.querySelector(".main")?.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+/// 赞助墙：优先用远程名单，拉不到或为空时保留内置名单
+const sponsors = ref<Sponsor[]>([...FALLBACK_SPONSORS]);
+
+async function loadSponsors() {
+  const items = await fetchSponsors();
+  if (items.length) sponsors.value = items;
+}
+
+/// 取昵称首字做头像；emoji 由两个 UTF-16 码元组成，不能直接 charAt
+function sponsorInitial(name: string) {
+  return Array.from(name)[0] ?? "?";
 }
 
 const themes = [
@@ -2397,6 +2423,97 @@ async function removeJava(path: string, source: string) {
         </div>
       </div>
     </section>
+
+    <section
+      v-if="settingsTab === 'about'"
+      class="card card-pad group reveal"
+      :style="{ '--i': 7 }"
+    >
+      <div class="group-head">
+        <div class="group-titles">
+          <div class="section-title">关于 DOCL</div>
+        </div>
+        <span class="group-line" />
+        <span v-if="portable" class="tag mono">便携版</span>
+        <span class="tag mono">v{{ appVersion || "—" }}</span>
+      </div>
+
+      <div class="about-intro">
+        <strong>免费、开源、无广告的 Minecraft 启动器</strong>
+        <span>
+          DOCL 由个人维护，下载与启动不收取任何费用。遇到问题可以在 GitHub 提 Issue，
+          更新说明会写在新版发布页。
+        </span>
+      </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>项目与反馈</strong>
+          <span>源码、更新记录和问题反馈都在 GitHub</span>
+        </div>
+        <div class="setting__control setting__control--wide">
+          <div class="about-links">
+            <WoodButton variant="soft" size="sm" @click="openExternal(PROJECT_URL)">
+              <AppIcon name="link" :size="14" />
+              项目主页
+            </WoodButton>
+            <WoodButton variant="soft" size="sm" @click="openExternal(FEEDBACK_URL)">
+              <AppIcon name="alert" :size="14" />
+              提交反馈
+            </WoodButton>
+          </div>
+          <p class="muted small about-hint">
+            崩溃或启动失败请先在崩溃分析页点「分享日志」或「导出报告」，再把链接 / 文件附进 Issue，定位会快很多。
+          </p>
+        </div>
+      </div>
+
+      <div class="about-sponsor">
+        <div class="about-sponsor__head">
+          <span class="about-sponsor__icon">
+            <img :src="afdianLogo" alt="爱发电" />
+          </span>
+          <div class="about-sponsor__title">
+            <strong>支持 DOCL</strong>
+            <span>如果这个启动器帮到了你，可以请我喝杯咖啡</span>
+          </div>
+        </div>
+        <ul class="about-sponsor__list">
+          <li>赞助会用于后续更新、维护，以及持续适配新版本等工作。</li>
+          <li>赞助完全自愿：所有功能对所有人免费开放，不会因为没赞助而限制速度或体验。</li>
+          <li>不提供付费独占功能，也不会把已经免费的功能改成收费。</li>
+        </ul>
+        <div class="about-sponsor__actions">
+          <WoodButton variant="primary" size="sm" @click="openExternal(AFDIAN_URL)">
+            <AppIcon name="star" :size="14" />
+            前往爱发电
+          </WoodButton>
+          <span class="about-sponsor__hint">
+            爱发电主页可查看赞助档位与留言；感谢每一份支持。
+          </span>
+        </div>
+
+        <div class="sponsor-wall">
+          <div class="sponsor-wall__head">
+            <strong>赞助墙</strong>
+            <span v-if="sponsors.length">共 {{ sponsors.length }} 位支持者</span>
+          </div>
+          <ul v-if="sponsors.length" class="sponsor-wall__list">
+            <li v-for="(item, index) in sponsors" :key="`${item.name}-${index}`" class="sponsor">
+              <span class="sponsor__avatar">{{ sponsorInitial(item.name) }}</span>
+              <div class="sponsor__text">
+                <strong>{{ item.name }}</strong>
+                <span v-if="item.message">{{ item.message }}</span>
+              </div>
+              <span v-if="item.date" class="sponsor__date mono">{{ item.date }}</span>
+            </li>
+          </ul>
+          <p v-else class="sponsor-wall__empty">
+            赞助墙还空着。愿意支持的话，你的名字会出现在这里。
+          </p>
+        </div>
+      </div>
+    </section>
       </div>
     </div>
 
@@ -2447,6 +2564,200 @@ async function removeJava(path: string, source: string) {
 
 .update-error .btn {
   margin-left: auto;
+}
+
+.about-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  box-shadow: inset 0 1px 2px rgba(60, 40, 20, 0.06);
+}
+
+.about-intro strong {
+  color: var(--walnut-deep);
+  font-size: var(--text-lg);
+}
+
+.about-intro span {
+  color: var(--muted);
+  font-size: var(--text-base);
+  line-height: 1.7;
+}
+
+.about-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.about-hint {
+  margin: 8px 0 0;
+  line-height: 1.6;
+}
+
+.about-sponsor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--amber) 32%, var(--line-strong));
+  background: color-mix(in srgb, var(--amber) 7%, var(--panel));
+}
+
+.about-sponsor__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.about-sponsor__icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--amber);
+}
+
+.about-sponsor__icon img {
+  display: block;
+  width: 22px;
+  height: 22px;
+}
+
+.about-sponsor__title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.about-sponsor__title strong {
+  font-size: var(--text-lg);
+  color: var(--walnut-deep);
+}
+
+.about-sponsor__title span {
+  font-size: var(--text-base);
+  color: var(--muted);
+}
+
+.about-sponsor__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+  color: var(--ink-soft);
+  font-size: var(--text-base);
+  line-height: 1.6;
+}
+
+.about-sponsor__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.about-sponsor__hint {
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.sponsor-wall {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px dashed color-mix(in srgb, var(--amber) 34%, var(--line));
+}
+
+.sponsor-wall__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.sponsor-wall__head strong {
+  font-size: var(--text-base);
+  color: var(--walnut-deep);
+}
+
+.sponsor-wall__head span {
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.sponsor-wall__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sponsor {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.sponsor__avatar {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--moss-soft);
+  color: var(--moss);
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+
+.sponsor__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sponsor__text strong {
+  font-size: var(--text-base);
+  color: var(--ink-soft);
+}
+
+.sponsor__text span {
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.sponsor__date {
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.sponsor-wall__empty {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.6;
 }
 
 .update-panel {

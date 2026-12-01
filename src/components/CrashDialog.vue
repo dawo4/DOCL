@@ -659,6 +659,14 @@ onMounted(() => {
             <AppIcon name="folder" :size="13" />
             日志目录
           </WoodButton>
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            @click="openExternal('https://github.com/dawo4/DOCL/issues/new/choose')"
+          >
+            <AppIcon name="external" :size="13" />
+            反馈问题
+          </WoodButton>
         </div>
         <div class="crash-foot__group crash-foot__group--main">
           <WoodButton

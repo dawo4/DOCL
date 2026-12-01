@@ -280,6 +280,17 @@ pub fn save_accounts(accounts: &[Account]) -> Result<()> {
     Ok(())
 }
 
+/// 把刷新后的账号写回存储（幂等）。
+/// 微软刷新会轮换 refresh_token：后续请求失败时也必须先落盘，否则新令牌丢失、账号被迫重新登录。
+pub fn persist(account: &Account) -> Result<()> {
+    let mut accounts = load_accounts();
+    let Some(slot) = accounts.iter_mut().find(|item| item.id == account.id) else {
+        return Ok(());
+    };
+    *slot = account.clone();
+    save_accounts(&accounts)
+}
+
 fn encrypt(value: &str) -> Result<String> {
     let blob = dpapi::protect(value.as_bytes())?;
     Ok(STANDARD.encode(blob))
@@ -441,10 +452,23 @@ async fn exchange_ms_token(
 }
 
 pub async fn refresh(client: &reqwest::Client, account: &Account) -> Result<Account> {
+    refresh_with(client, account, false).await
+}
+
+/// 忽略本地过期时间强制刷新：接口返回 401 时用它兜底一次。
+pub async fn refresh_forced(client: &reqwest::Client, account: &Account) -> Result<Account> {
+    refresh_with(client, account, true).await
+}
+
+async fn refresh_with(
+    client: &reqwest::Client,
+    account: &Account,
+    force: bool,
+) -> Result<Account> {
     if account.kind != "microsoft" || account.refresh_token.is_empty() {
         return Ok(account.clone());
     }
-    if account.expires_at > now_secs() + 120 {
+    if !force && account.expires_at > now_secs() + 120 {
         return Ok(account.clone());
     }
     let resp = client

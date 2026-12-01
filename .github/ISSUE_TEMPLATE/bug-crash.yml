@@ -1,0 +1,58 @@
+name: Minecraft 崩溃 / 启动失败
+description: 游戏在启动或运行中崩溃，DOCL 自身没有报错，或崩溃分析没能解决
+labels: [bug]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      description: 请逐项确认后再提交，能省下不少来回确认的时间。
+      options:
+        - label: 我已在 [Issues](https://github.com/dawo4/DOCL/issues?q=is%3Aissue) 中搜索，确认没有相同问题。
+          required: true
+        - label: 我已尝试用 PCL2 / HMCL 启动同一实例；只有 DOCL 出问题（如果其他启动器也崩溃，多半不是启动器的问题）。
+          required: false
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 游戏环境
+      options:
+        - 原版
+        - 整合包
+        - 自建 Mod
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 具体表现、错误提示、是否每次都能复现。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重现步骤
+      description: 详细描述怎么操作才能再次触发。
+      value: |
+        1. 打开 DOCL，选择版本 xxx
+        2. 点击 xxx
+        3. 出现 xxx
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与附件
+      description: 在「崩溃分析」页点「分享日志」上传到 mclo.gs，把链接贴在这里；或点「导出报告」，把文件直接拖进这个文本框。
+      placeholder: 分享链接 / 拖入导出的崩溃报告
+    validations:
+      required: true
+  - type: input
+    id: launcher_version
+    attributes:
+      label: DOCL 版本
+      description: 设置 → 关于 里的版本号；日志里能看到的话可以留空。
+      placeholder: 例如 1.7.6
+    validations:
+      required: false

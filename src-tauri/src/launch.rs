@@ -624,6 +624,47 @@ fn run_pre_launch(app: &AppHandle, cfg: &Config, game_dir: &std::path::Path) {
     }
 }
 
+/// Windows 上 java.exe 按系统 ANSI 代码页解码参数：代码页外的字符会被替换成 `?`。
+/// 返回第一个无法表示的参数（裁剪后），供启动前提示用户换路径或改系统区域。
+#[cfg(windows)]
+fn unrepresentable_arg(args: &[String]) -> Option<String> {
+    args.iter()
+        .find(|value| has_unrepresentable(value))
+        .map(|value| value.chars().take(80).collect())
+}
+
+#[cfg(windows)]
+fn has_unrepresentable(value: &str) -> bool {
+    use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS};
+
+    if value.is_ascii() {
+        return false;
+    }
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut out = vec![0u8; wide.len().saturating_mul(4).saturating_add(16)];
+    let mut used_default = 0i32;
+    // SAFETY: wide 以 0 结尾，out 按最坏情况（4 字节/字符）分配；
+    // 转换失败时返回 0，按「可表示」处理，避免误拦正常启动。
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            wide.as_ptr(),
+            -1,
+            out.as_mut_ptr(),
+            out.len() as i32,
+            std::ptr::null(),
+            &mut used_default,
+        )
+    };
+    written != 0 && used_default != 0
+}
+
+#[cfg(not(windows))]
+fn unrepresentable_arg(_args: &[String]) -> Option<String> {
+    None
+}
+
 pub fn spawn(
     app: &AppHandle,
     cfg: &Config,
@@ -655,6 +696,14 @@ pub fn spawn(
             ),
         },
     );
+
+    // Windows 的 java.exe 用系统 ANSI 代码页解析命令行参数，代码页之外的字符会变成 `?`，
+    // 例如英文系统上的中文目录。提前给出可操作的提示，别让用户看一堆 ??? 报错。
+    if let Some(arg) = unrepresentable_arg(&args) {
+        bail!(
+            "游戏路径或启动参数里有当前系统编码不支持的字符（{arg}）。Java 读取命令行时会把它替换成 ?，导致找不到游戏核心或资源。请把游戏目录 / 实例目录换成纯英文名；如果是中文目录且系统区域不是中文，可在 Windows「区域设置 → 管理 → 更改系统区域设置」里改为中文。"
+        );
+    }
 
     let mut cmd = Command::new(&java_path);
     cmd.current_dir(&game_dir)
@@ -788,4 +837,32 @@ pub fn kill(pid: u32) -> Result<()> {
     }
     cmd.status()?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// ASCII 参数永远可表示；代码页不是 UTF-8 时，emoji 这类字符必须被识别出来
+    #[test]
+    fn detects_unrepresentable_launch_args() {
+        assert!(unrepresentable_arg(&["-Xmx2G".into(), "--gameDir".into(), ".".into()]).is_none());
+        let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        // 中文代码页下绝不能把中文路径误判成不可表示
+        if acp == 936 || acp == 65001 {
+            assert!(
+                unrepresentable_arg(&["--gameDir=C:\\游戏\\元素觉醒".into()]).is_none(),
+                "当前 ACP={acp}，中文路径应当可表示"
+            );
+        }
+        let emoji = unrepresentable_arg(&["--gameDir=C:\\游戏😀".into()]);
+        if acp == 65001 {
+            assert!(emoji.is_none(), "UTF-8 代码页下 emoji 可表示");
+        } else {
+            assert!(
+                emoji.is_some(),
+                "当前 ACP={acp}，emoji 应当被判定为不可表示"
+            );
+        }
+    }
 }
