@@ -342,6 +342,8 @@ pub fn run() {
             commands::littleskin_players,
             commands::littleskin_apply,
             commands::account_capes,
+            commands::account_cape_preview,
+            commands::cape_image,
             commands::cape_set_active,
             commands::ms_login_begin,
             commands::authlib_meta,

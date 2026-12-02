@@ -156,14 +156,23 @@ const skinSource = computed(() => store.accountSkin?.data_url ?? "");
 const skinModel = computed(
   () => store.accountSkin?.model ?? selectedAccount.value?.skin_model ?? "classic"
 );
-const skinSourceLabel = computed(() => {
-  switch (store.accountSkin?.source) {
+/// 账号页披风预览开关，记住用户选择
+const showCape = ref(localStorage.getItem("docl.account.capePreview") !== "0");
+
+function toggleCapePreview() {
+  showCape.value = !showCape.value;
+  localStorage.setItem("docl.account.capePreview", showCape.value ? "1" : "0");
+}
+
+const skinSourceLabel = computed(() => {  switch (store.accountSkin?.source) {
     case "local":
       return "本地自定义";
     case "official":
       return "Mojang 官方";
     case "authlib":
       return "皮肤站";
+    case "cache":
+      return "本地缓存";
     default:
       return "默认皮肤";
   }
@@ -398,7 +407,8 @@ watch(
 );
 
 onMounted(() => {
-  if (!store.accountSkin && selectedAccount.value) void loadSelectedSkin();
+  // 每次进账号页都重新取一次皮肤与披风，披风可能在皮肤库里刚切换过
+  if (selectedAccount.value) void loadSelectedSkin();
 });
 </script>
 
@@ -494,8 +504,10 @@ onMounted(() => {
           <SkinModel
             v-else
             :skin="skinSource"
+            :cape="showCape ? store.accountCape : ''"
             :seed="selectedAccount.uuid"
             :model="skinModel"
+            :view="showCape && store.accountCape ? 'back' : 'front'"
             :height="360"
           />
         </div>
@@ -508,6 +520,15 @@ onMounted(() => {
           <WoodButton variant="soft" size="sm" @click="exportSkin">
             <AppIcon name="download" :size="14" />
             导出 PNG
+          </WoodButton>
+          <WoodButton
+            v-if="store.accountCape"
+            variant="ghost"
+            size="sm"
+            @click="toggleCapePreview"
+          >
+            <AppIcon name="layers" :size="14" />
+            {{ showCape ? "隐藏披风" : "显示披风" }}
           </WoodButton>
           <WoodButton
             v-if="selectedAccount.kind !== 'offline'"

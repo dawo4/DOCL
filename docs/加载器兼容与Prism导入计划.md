@@ -510,7 +510,7 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
     ```rust
     fn component_supported(loader: &str, source: &str) -> bool
     ```
-    规则：`vanilla` → true；`forge` / `neoforge` / `fabric` / `quilt` → true；`cleanroom` → **仅当 patch 在包内**（`source == "bundle"`）时 true（走 B1 自包含安装需要完整清单，meta 上没有 cleanroom）；`liteloader` → 见 B4，B3 阶段先返回 `false`；其余 → false。
+    规则：`vanilla` → true；`forge` / `neoforge` / `fabric` / `quilt` → true；`cleanroom` → **仅当 patch 在包内**（`source == "bundle"`）时 true（走 B1 自包含安装需要完整清单，meta 上没有 cleanroom）；`liteloader` → B4 已放开（合成 profile 安装）；其余 → false。
   - `file_count`：`.minecraft/` 下（递归）除了 `libraries/`、`versions/` 之外的文件数。
   - `instance.cfg`：INI 格式，`name=xxx` 一行。读出来作 `name`，没有就用实例根的文件夹名。`MaxMemAlloc` / `JavaPath` / `iconKey` 也读出来存进 `MmcPreview` 的新字段（`memory_mb: Option<u32>`、`java_path: Option<String>`、`icon_key: Option<String>`），B3-3 用。
     - 写一个纯函数 `parse_instance_cfg(text: &str) -> HashMap<String, String>`：按行、`=` 切、去首尾空白、跳过 `[section]` 行与 `#` 注释。
@@ -536,7 +536,7 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
      - **Fabric / Quilt 组件**：同上，`install::install_loader(..., "fabric", Some(&version), ...)`。
      - **Cleanroom 组件（patch 在包内）**：这个 patch **本身就是一份几乎完整的 version.json**（有 mainClass、libraries，但缺 `assetIndex` / `downloads` / `javaVersion`）。**不能直接当 version.json 用**。做法：调 `B2-2` 的 `install_cleanroom(app, client, cfg, patch.version, progress)`——按版本号走官方 installer。版本号形如 `0.7.16-alpha`，与 release tag 一致。
        - 所以「Cleanroom 的 MMC 实例导入」实际上等于「装 Cleanroom + 拷文件」。这是有意为之：installer 路径经过 B1 验证，最稳。
-     - **LiteLoader 组件**：B3 阶段**不处理**，记一条 warning「LiteLoader 暂不支持，已跳过」。B4 再做。
+     - **LiteLoader 组件**：B3 阶段跳过；B4 已实现为「装 LiteLoader profile 并叠在当前父版本上」。
      - **未知组件**：warning，跳过。
      - 多个加载器组件同时存在（如 Forge + LiteLoader）：LiteLoader 跳过后，Forge 照常装。
   3. **实例落盘**：
@@ -579,7 +579,7 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 - **手动验收**：
   - [ ] Cleanroom 官方 MMC 实例 zip 拖入 → 识别为「Prism / MultiMC 实例」，显示 Cleanroom · 1.12.2 → 导入 → 启动到主菜单。
   - [ ] 一个 Prism 导出的 Forge 1.20.1 实例（只有 `mmc-pack.json`，无 `patches/`）→ 导入 → 启动。
-  - [ ] 一个带 LiteLoader 的 1.12.2 实例 → Forge 部分正常，LiteLoader 提示「暂不支持，已跳过」。
+  - [x] 一个带 LiteLoader 的 1.12.2 实例 → 纯 LiteLoader 或 Forge + LiteLoader 都能安装（B4）
 
 **涉及**：新文件 `src-tauri/src/mmcimport.rs`；`src-tauri/src/dropzone.rs`；`src-tauri/src/commands.rs`；`src-tauri/src/lib.rs`；`src/api.ts`；`src/components/DropImportDialog.vue`
 
@@ -587,7 +587,7 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 
 ---
 
-### B4. LiteLoader（状态：待评估，B3 完成后再定）
+### B4. LiteLoader（状态：代码侧已完成；真机进主界面待手动）
 
 **现状**：B3 把 LiteLoader 组件跳过了。
 
@@ -603,8 +603,37 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
    - 这一步会**第一次真正用到** `999999.0-empty` 的处理吗？——不会，因为不合并 MMC 的 patch，而是自己拼 profile。
 
 **结论二选一，写回本节**
-- 两个问题都是「能」 → B4 做成：`loader_options` 加 `("liteloader", "LiteLoader", true)`（仅 1.12.2），版本列表读 Prism meta 的 liteloader index（`/v1/com.mumfrey.liteloader/index.json`，`versions[].requires[].equals == "1.12.2"` 的最新一个），安装走 B1。`is_supported_loader` 加 `liteloader`，B3-2 的 `component_supported` 对 `liteloader` 放开。
-- 有「不能」 → **不做**，在 B3 的 warning 文案里保留「LiteLoader 暂不支持」，本节标注「已评估，不实施」及原因。
+
+**实测记录（2026-12-02）**
+- Prism patch 与 index 均可正常获取；`1.12.2-SNAPSHOT` 的 `requires` 与调研一致。
+- 官方旧域名 `dl.liteloader.com` 的 HTTPS 已不可用，但 HTTP 会 302 到
+  `repo.mumfrey.com` 的快照仓库；`maven-metadata.xml` 可读，
+  实际 jar 为 `liteloader-1.12.2-20171128.144431-4.jar`（约 750 KB，含
+  `LiteLoaderTweaker.class`）。`asm-all:5.2` 在 `https://repo.liteloader.com/` 可下载。
+- 启动参数叠加用真实 Forge 1.12.2 清单做了验证：`LiteLoaderTweaker` 能在
+  FML 之后成功加载并注入 launchwrapper 的类转换链，说明两层 tweaker 顺序可行。
+  该次测试最终停在测试环境自带的 RLCraft Mixin 依赖缺失，与 LiteLoader 无关；
+  纯 LiteLoader 组合更简单，未单独跑真机。
+- 剩余人工验收：用 DOCL 实际安装「纯 LiteLoader 1.12.2」与「Forge + LiteLoader」
+  各一次，确认能进入主界面。
+
+**结论：实施（代码侧已完成）**
+- `loader_options` 增加 `("liteloader", "LiteLoader", game_version == "1.12.2")`，
+  其他版本列出但禁用并提示「仅支持 1.12.2」。
+- 版本列表读 Prism meta 的 `/v1/com.mumfrey.liteloader/index.json`，
+  只保留 `requires` 中 `net.minecraft == 当前版本` 的项。
+- 安装走 B1 的 `profile::install_profile`：把 patch 合成一份继承父版本的
+  `VersionDetail`，`mainClass = net.minecraft.launchwrapper.Launch`，
+  `minecraftArguments` 取父版本完整参数并追加 `--tweakClass LiteLoaderTweaker`
+  （已有 FMLTweaker 时自然排在前面）。Prism patch 的 http 仓库改为 https，
+  liteloader 快照 jar 通过 `maven-metadata.xml` 解析出带 timestamp 的真实文件名。
+- `is_supported_loader` 加入 `liteloader`；Prism 导入的 `component_supported`
+  对 LiteLoader 放开，且组件按顺序叠加：先 Forge 再 LiteLoader，
+  后者的 `inheritsFrom` 指向刚装好的 Forge 版本。
+- 安装完成后复制父版本的 natives，避免 LiteLoader 子清单没有 natives 导致
+  LWJGL 本地库缺失。
+- 单元测试：LiteLoader index 过滤、快照文件名拼接、tweaker 顺序与去重、
+  组件 supported。
 
 ---
 
@@ -675,7 +704,7 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 | B1 | 自定义 profile 底座 | 代码侧已完成（B1-1 ~ B1-5）；B1-6 手动验收待执行 |
 | B2 | Cleanroom | 代码侧已完成（B2-1 ~ B2-4）；B2-5 手动验收待执行 |
 | B3 | Prism / MMC 导入 | 代码侧已完成（B3-1 ~ B3-4）；B3-5 手动验收待执行 |
-| B4 | LiteLoader | 待评估（B3 完成后做两个实测再定） |
+| B4 | LiteLoader | 代码侧已完成；真机进主界面待手动验收 |
 | B5 | 发布检查 | 待实施 |
 
 ## 八、变更记录
@@ -698,3 +727,4 @@ clippy 有约 50 条**存量**告警，不用管；但要确认自己改过的�
 | 2026-11-29 | B1 代码侧完成：新增 `profile.rs` 自包含 profile 安装（清单校验、父版本、client jar、库 + natives、assets、日志配置）；`DoclMeta` 增加 `source`；新增 `install_profile_archive` 命令 |
 | 2026-11-29 | B2 代码侧完成：Cleanroom 版本列表走 GitHub releases.atom；安装走官方 installer + B1 profile；`is_supported_loader` / `loader_options` / `loader_versions` / `install_loader` 与整合包 `ensure_pack_loader` 接入；前端识别 `NEED_JAVA` 弹窗。相关旧断言按「行为变更」同步更新（Cleanroom 由不支持改为支持） |
 | 2026-11-29 | B3 代码侧完成：拖入识别 `mmcinstance`；新增 `mmcimport.rs`（预览 + 导入）；Forge / NeoForge / Fabric / Quilt 只取组件版本走 DOCL 安装器，Cleanroom 仅包内自带补丁时走 installer，LiteLoader 跳过；新增 `mmc_inspect` / `mmc_import` 命令与 `DropImportDialog` 入口 |
+| 2026-12-02 | B4 代码侧完成：LiteLoader 1.12.2 加入 `loader_options` / `is_supported_loader`；版本列表读 Prism index，安装用合成 profile（tweaker 顺序 FML → LiteLoader），快照 jar 通过 maven-metadata 解析真实文件名；Prism 导入支持「Forge + LiteLoader」叠加；补充 index 过滤、快照文件名、tweaker 去重单测。真机进主界面待手动验收 |

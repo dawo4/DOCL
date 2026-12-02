@@ -485,7 +485,7 @@ async function chooseImage(id: string) {
           </template>
         </div>
         <IconButton icon="folder" label="打开游戏目录" variant="soft" :size="34" @click="openDir" />
-        <WoodButton variant="primary" size="sm" sheen @click="store.page = 'download'">
+        <WoodButton variant="primary" size="sm" sheen @click="store.installWizardOpen = true">
           <AppIcon name="plus" :size="14" />
           安装新版本
         </WoodButton>

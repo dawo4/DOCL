@@ -37,6 +37,7 @@ const SUPPORTED_LOADERS = new Set([
   "fabric",
   "quilt",
   "cleanroom",
+  "liteloader",
 ]);
 
 /// 启动器能自动安装的加载器；其余的只识别、不安装

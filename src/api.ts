@@ -652,6 +652,10 @@ export interface InstanceMeta {
   window_width: number | null;
   window_height: number | null;
   fullscreen: boolean | null;
+  /// 是否使用独立目录；导入/向导创建的版本会明确写入
+  isolated?: boolean | null;
+  /// 导入时由启动器新建的父版本，删除实例时只清理这些
+  owned_deps?: string[] | null;
 }
 
 export interface InstanceCounts {
@@ -997,6 +1001,8 @@ export interface ModpackImportOptions {
   install_optional?: boolean;
   /// 安装为服务端：按清单跳过仅客户端文件
   server?: boolean;
+  /// 资源页项目图标地址；包内没有自带 icon 时作为实例图标
+  icon_url?: string | null;
 }
 
 export interface ModpackImportResult {
@@ -1228,7 +1234,7 @@ export interface AuthlibMeta {
 export interface AccountSkin {
   data_url: string;
   model: string;
-  source: "local" | "official" | "authlib" | "default";
+  source: "local" | "official" | "authlib" | "cache" | "default";
 }
 
 export interface DeviceCode {
@@ -1639,6 +1645,11 @@ export const api = {
     invoke<void>("littleskin_apply", { pid, tid }),
   accountCapes: (accountId: string) =>
     invoke<CapeView[]>("account_capes", { accountId }),
+  /// 当前生效披风的 data URL（给账号 3D 预览用）
+  accountCapePreview: (accountId: string) =>
+    invoke<string | null>("account_cape_preview", { accountId }),
+  /// 把指定披风贴图地址转成 data URL（给皮肤库 3D 预览用）
+  capeImage: (url: string) => invoke<string>("cape_image", { url }),
   capeSetActive: (accountId: string, capeId: string | null) =>
     invoke<void>("cape_set_active", { accountId, capeId }),
   msLoginBegin: () => invoke<DeviceCode>("ms_login_begin"),

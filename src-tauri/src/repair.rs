@@ -1155,12 +1155,21 @@ pub fn preview(cfg: &Config, version_id: &str, options: &RepairOptions) -> Repai
     // 预览只读：不要用 content_dir（会顺手创建 mods 目录）
     let mods_dir = instance::game_dir(cfg, version_id).join("mods");
     if mods_dir.is_dir() {
-        // 重复 Mod：保留最新的一份，其余改成 .disabled
+        // 重复 Mod：保留最新的一份，其余改成 .disabled；
+        // 同 ID 不同分支（Oculus / Mekalus 这类）不自动处理，交给用户确认
         let mut disable: Vec<String> = Vec::new();
-        for (_id, files) in moddeps::duplicate_mods(&mods_dir) {
-            let keep = files.iter().max_by_key(|path| mtime(path)).cloned();
-            for file in files {
-                if Some(&file) == keep.as_ref() {
+        for dup in moddeps::duplicate_mods(&mods_dir) {
+            if dup.names.len() > 1 {
+                out.issues.push(format!(
+                    "{} 有多个不同分支（{}），请手动只保留一个",
+                    dup.id,
+                    dup.names.join(" / ")
+                ));
+                continue;
+            }
+            let keep = dup.files.iter().max_by_key(|path| mtime(path)).cloned();
+            for file in &dup.files {
+                if Some(file) == keep.as_ref() {
                     continue;
                 }
                 if let Some(name) = file.file_name() {
@@ -1653,11 +1662,20 @@ pub async fn run(
             report.missing_deps = remaining;
         }
         if isolated {
-            for (id, files) in dups {
-                report.duplicate_mods.push(id);
+            for dup in dups {
+                report.duplicate_mods.push(dup.id.clone());
+                // 同 ID 不同分支不能盲目只留一份，提示用户手动处理
+                if dup.names.len() > 1 {
+                    report.issues.push(format!(
+                        "{} 有多个不同分支（{}），请手动只保留一个",
+                        dup.id,
+                        dup.names.join(" / ")
+                    ));
+                    continue;
+                }
                 // 保留修改时间最新的那份，其余禁用（.jar → .jar.disabled）
-                let keep = files.iter().max_by_key(|path| mtime(path)).cloned();
-                for file in files {
+                let keep = dup.files.iter().max_by_key(|path| mtime(path)).cloned();
+                for file in dup.files {
                     if Some(&file) == keep.as_ref() {
                         continue;
                     }
@@ -1681,8 +1699,8 @@ pub async fn run(
                 }
             }
         } else {
-            for (id, _) in dups {
-                report.duplicate_mods.push(id);
+            for dup in dups {
+                report.duplicate_mods.push(dup.id);
             }
             if !report.duplicate_mods.is_empty() {
                 report.issues.push(

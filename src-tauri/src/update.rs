@@ -680,11 +680,17 @@ pub async fn check(
     }
 
     // 同一个 mod 装了多份时，游戏可能在加载阶段直接报冲突
-    for (id, files) in moddeps::duplicate_mods(&dir) {
+    for dup in moddeps::duplicate_mods(&dir) {
+        let branch = if dup.names.len() > 1 {
+            format!("，不同分支：{}", dup.names.join(" / "))
+        } else {
+            String::new()
+        };
         report.notes.push(format!(
-            "重复模组 {id}：{} 个文件（{}）",
-            files.len(),
-            files
+            "重复模组 {}：{} 个文件（{}）{branch}",
+            dup.id,
+            dup.files.len(),
+            dup.files
                 .iter()
                 .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
                 .take(3)

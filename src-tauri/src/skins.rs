@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 const SKIN_SIZE: u32 = 64;
 const MAX_SKIN_BYTES: usize = 2 * 1024 * 1024;
@@ -389,6 +390,7 @@ struct SkinMetadata {
 async fn profile_textures(client: &reqwest::Client, url: &str) -> Result<TextureMap> {
     let profile: ProfileResponse = client
         .get(url)
+        .timeout(Duration::from_secs(8))
         .send()
         .await?
         .error_for_status()?
@@ -423,6 +425,7 @@ async fn skin_from_profile(client: &reqwest::Client, url: &str) -> Result<(Vec<u
         .unwrap_or_else(|| "classic".into());
     let bytes = client
         .get(&skin.url)
+        .timeout(Duration::from_secs(8))
         .send()
         .await?
         .error_for_status()?
@@ -463,6 +466,7 @@ pub async fn fallback_skin(
 ) -> Result<Vec<u8>> {
     let bytes = client
         .get(format!("https://mc-heads.net/skin/{uuid}"))
+        .timeout(Duration::from_secs(8))
         .send()
         .await?
         .error_for_status()?
@@ -470,6 +474,30 @@ pub async fn fallback_skin(
         .await?
         .to_vec();
     Ok(bytes)
+}
+
+/// 官方皮肤缓存：网络正常时顺手存一份，网络不通时头像不至于变成默认皮肤。
+fn cached_skin_path(uuid: &str) -> PathBuf {
+    config::data_dir()
+        .join("cache")
+        .join("skins")
+        .join(format!("{}.png", safe_id(uuid)))
+}
+
+fn save_cached_skin(uuid: &str, bytes: &[u8], model: &str) {
+    let path = cached_skin_path(uuid);
+    let _ = crate::config::write_atomic(&path, bytes);
+    let _ = std::fs::write(path.with_extension("model"), model.as_bytes());
+}
+
+fn load_cached_skin(uuid: &str) -> Option<(Vec<u8>, String)> {
+    let path = cached_skin_path(uuid);
+    let bytes = std::fs::read(&path).ok()?;
+    let model = std::fs::read_to_string(path.with_extension("model"))
+        .unwrap_or_else(|_| "classic".into())
+        .trim()
+        .to_string();
+    Some((bytes, if model.is_empty() { "classic".into() } else { model }))
 }
 
 /// 账号页 3D 预览所需的皮肤/披风数据。
@@ -517,6 +545,7 @@ pub async fn load_skin(client: &reqwest::Client, account: &Account) -> LoadedSki
     }
     if account.kind == "microsoft" {
         if let Ok((bytes, model)) = official_skin(client, &account.uuid).await {
+            save_cached_skin(&account.uuid, &bytes, &model);
             return LoadedSkin {
                 data_url: to_data_url(&bytes, "image/png"),
                 model,
@@ -524,10 +553,19 @@ pub async fn load_skin(client: &reqwest::Client, account: &Account) -> LoadedSki
             };
         }
         if let Ok(bytes) = fallback_skin(client, &account.uuid).await {
+            save_cached_skin(&account.uuid, &bytes, "classic");
             return LoadedSkin {
                 data_url: to_data_url(&bytes, "image/png"),
                 model: "classic".into(),
                 source: "official".into(),
+            };
+        }
+        // 官方接口与备选站点都不通时用上次成功拉到的皮肤，别直接退回默认形象
+        if let Some((bytes, model)) = load_cached_skin(&account.uuid) {
+            return LoadedSkin {
+                data_url: to_data_url(&bytes, "image/png"),
+                model,
+                source: "cache".into(),
             };
         }
     }
@@ -1001,8 +1039,7 @@ struct ProfileCapes {
     capes: Vec<CapeInfo>,
 }
 
-pub async fn list_capes(client: &reqwest::Client, account: &Account) -> Result<Vec<CapeView>> {
-    // 第三方账号：披风由皮肤站的角色档案下发，这里只读展示当前披风
+pub async fn list_capes(client: &reqwest::Client, account: &Account) -> Result<Vec<CapeView>> {    // 第三方账号：披风由皮肤站的角色档案下发，这里只读展示当前披风
     if account.kind == "authlib" {
         let root = account
             .authlib_url
@@ -1059,12 +1096,74 @@ pub async fn list_capes(client: &reqwest::Client, account: &Account) -> Result<V
         .collect())
 }
 
+/// 当前生效披风的 data URL。
+/// 远程贴图直接给前端 3D 预览会污染画布（CORS），所以由后端代下再转 data URL。
+pub async fn active_cape_data(
+    client: &reqwest::Client,
+    account: &Account,
+) -> Result<Option<String>> {
+    let capes = list_capes(client, account).await?;
+    let Some(active) = capes.into_iter().find(|cape| cape.active) else {
+        return Ok(None);
+    };
+    Ok(Some(cape_data_url(client, &active.url).await?))
+}
+
+/// 微软档案返回的披风地址是 http，第三方皮肤站也常用 http。
+/// Mojang 贴图同时支持 https，优先升级，避免 WebView 混合内容拦截；
+/// 其他地址保持原协议，否则皮肤站的 http 图会直接读不到。
+fn normalize_texture_url(url: &str) -> Result<String> {
+    let target = url.trim();
+    if let Some(rest) = target.strip_prefix("http://") {
+        if rest.starts_with("textures.minecraft.net/") {
+            return Ok(format!("https://{rest}"));
+        }
+        return Ok(target.to_string());
+    }
+    if target.starts_with("https://") {
+        return Ok(target.to_string());
+    }
+    bail!("披风贴图地址不合法")
+}
+
+/// 把披风贴图 URL 转成 data URL。
+/// 前端 3D 预览需要 data URL，直接使用远程地址会因跨域污染画布。
+pub async fn cape_data_url(client: &reqwest::Client, url: &str) -> Result<String> {
+    let target = normalize_texture_url(url)?;
+    let response = client
+        .get(&target)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .context("下载披风贴图失败")?;
+    if !response.status().is_success() {
+        bail!("下载披风贴图失败：HTTP {}", response.status());
+    }
+    let bytes = response.bytes().await?.to_vec();
+    // 披风贴图只有几 KB，限制大小避免任意地址把大文件读进内存
+    if bytes.len() > 2 * 1024 * 1024 {
+        bail!("披风贴图过大");
+    }
+    if !looks_like_image(&bytes) {
+        bail!("披风贴图不是有效图片");
+    }
+    Ok(to_data_url(&bytes, "image/png"))
+}
+
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
 pub async fn set_cape(
     client: &reqwest::Client,
     account: &Account,
     cape_id: Option<&str>,
-) -> Result<()> {
-    if account.kind == "authlib" {
+) -> Result<()> {    if account.kind == "authlib" {
         bail!("第三方账号的披风需要在皮肤站切换");
     }
     if account.kind != "microsoft" {
@@ -1178,6 +1277,21 @@ mod tests {
                 .unwrap();
         }
         out
+    }
+
+    /// 微软档案给的是 http 贴图地址，不能因为强制 https 让披风预览空白
+    #[test]
+    fn cape_texture_url_accepts_http_and_upgrades_mojang() {
+        assert_eq!(
+            normalize_texture_url("http://textures.minecraft.net/texture/abc").unwrap(),
+            "https://textures.minecraft.net/texture/abc"
+        );
+        // 第三方皮肤站可能只有 http，保持原协议
+        assert_eq!(
+            normalize_texture_url("http://skin.example.com/cape.png").unwrap(),
+            "http://skin.example.com/cape.png"
+        );
+        assert!(normalize_texture_url("ftp://example.com/a.png").is_err());
     }
 
     /// 披风只接受 64×32，皮肤那套 64×64 不能被当成披风混进来

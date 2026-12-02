@@ -360,6 +360,7 @@ fn component_supported(loader: &str, source: &str) -> bool {
         "" | "vanilla" => true,
         "forge" | "neoforge" | "fabric" | "quilt" => true,
         "cleanroom" => source == "bundle",
+        "liteloader" => true,
         _ => false,
     }
 }
@@ -590,7 +591,35 @@ pub async fn import(
         match loader.as_str() {
             "vanilla" => continue,
             "liteloader" => {
-                warnings.push(format!("{label} 组件暂不支持，已跳过"));
+                progress.set_message(format!("正在安装 {label} {}…", component.version));
+                let requested = match component.version.trim() {
+                    "" => None,
+                    value => Some(value),
+                };
+                // 有 Forge 时叠在 Forge 上（FMLTweaker 在前），否则直接挂原版
+                let base = parent.clone().unwrap_or_else(|| preview.game_version.clone());
+                match install::install_liteloader(
+                    app,
+                    client,
+                    cfg,
+                    &preview.game_version,
+                    &base,
+                    requested,
+                    progress.clone(),
+                )
+                .await
+                {
+                    Ok(installed) => parent = Some(installed.id),
+                    Err(error) => {
+                        if progress.is_cancelled() {
+                            return Err(error);
+                        }
+                        let detail: String = error.to_string().chars().take(160).collect();
+                        warnings.push(format!(
+                            "{label} 安装失败（{detail}），已跳过，相关模组不会加载"
+                        ));
+                    }
+                }
             }
             "forge" | "neoforge" | "fabric" | "quilt" => {
                 progress.set_message(format!("正在安装 {label} {}…", component.version));
@@ -707,6 +736,15 @@ pub async fn import(
             return Err(anyhow::Error::new(error).context("拷贝实例文件失败"));
         }
     };
+
+    // 包内自带的图标：Prism 实例根目录的 icon.png 不在 .minecraft 里，
+    // 拷贝阶段不会带过来，需要单独从源实例根目录找
+    let target_dir = instance::game_dir(cfg, &instance_id);
+    if !instance::apply_local_icon(cfg, &instance_id, &target_dir) {
+        if let Some(root) = instance_root(Path::new(source_path)) {
+            instance::apply_local_icon(cfg, &instance_id, &root);
+        }
+    }
 
     // 导入完成，保留本次创建的实例目录
     guard.keep = true;
@@ -1147,5 +1185,12 @@ mod tests {
         std::fs::write(second.join("mmc-pack.json"), "{}").unwrap();
         assert!(instance_root(&outer).is_none());
         let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    /// LiteLoader 现在可以自动安装，不再提示「暂不支持」
+    #[test]
+    fn supports_liteloader_components() {
+        assert!(component_supported("liteloader", "missing"));
+        assert!(component_supported("liteloader", "bundle"));
     }
 }

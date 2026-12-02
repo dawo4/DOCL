@@ -21,6 +21,11 @@ const META_LIMIT: u64 = 8 * 1024 * 1024;
 /// Cleanroom 的 GitHub release 列表（Atom 公开可用，不走会限流的 REST API）
 const CLEANROOM_RELEASES: &str = "https://github.com/CleanroomMC/Cleanroom/releases.atom";
 
+/// LiteLoader 在 Prism meta 里的组件 uid 与官方快照仓库
+const LITELOADER_UID: &str = "com.mumfrey.liteloader";
+const LITELOADER_SNAPSHOTS: &str =
+    "https://repo.mumfrey.com/content/repositories/snapshots/com/mumfrey/liteloader/";
+
 /// 按一份版本清单安装成可启动的版本。
 ///
 /// 清单里的路径与下载地址都来自外部，落盘前统一校验；
@@ -398,9 +403,135 @@ pub async fn cleanroom_versions(
         .collect())
 }
 
+/* ---------- LiteLoader ---------- */
+
+#[derive(Debug, serde::Deserialize)]
+struct PrismComponentIndex {
+    #[serde(default)]
+    versions: Vec<PrismComponentEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PrismComponentEntry {
+    version: String,
+    #[serde(default)]
+    recommended: bool,
+    #[serde(default)]
+    requires: Vec<PrismRequirement>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PrismRequirement {
+    uid: String,
+    #[serde(default)]
+    equals: Option<String>,
+}
+
+/// 从 Prism 组件索引里挑出适配指定原版版本的 LiteLoader。
+fn parse_liteloader_index(
+    bytes: &[u8],
+    game_version: &str,
+) -> Result<Vec<install::LoaderVersion>> {
+    let index: PrismComponentIndex =
+        serde_json::from_slice(bytes).context("解析 LiteLoader 版本列表失败")?;
+    let list: Vec<install::LoaderVersion> = index
+        .versions
+        .into_iter()
+        .filter(|entry| {
+            entry.requires.iter().any(|requirement| {
+                requirement.uid == "net.minecraft"
+                    && requirement.equals.as_deref() == Some(game_version)
+            })
+        })
+        .map(|entry| install::LoaderVersion {
+            recommended: entry.recommended,
+            version: entry.version,
+        })
+        .collect();
+    if list.is_empty() {
+        bail!("LiteLoader 没有适配 {game_version} 的版本");
+    }
+    Ok(list)
+}
+
+pub async fn liteloader_versions(
+    client: &reqwest::Client,
+    game_version: &str,
+) -> Result<Vec<install::LoaderVersion>> {
+    let url = format!("https://meta.prismlauncher.org/v1/{LITELOADER_UID}/index.json");
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        download::get_bytes(client, &url, false),
+    )
+    .await
+    .map_err(|_| anyhow!("获取 LiteLoader 版本列表超时，请检查网络或代理"))?
+    .map_err(|_| anyhow!("获取 LiteLoader 版本列表失败，请检查网络或代理"))?;
+    parse_liteloader_index(&bytes, game_version)
+}
+
+/// 读取 Prism meta 里的 LiteLoader 组件 patch。
+pub async fn liteloader_patch(
+    client: &reqwest::Client,
+    version: &str,
+) -> Result<serde_json::Value> {
+    let url = format!("https://meta.prismlauncher.org/v1/{LITELOADER_UID}/{version}.json");
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        download::get_bytes(client, &url, false),
+    )
+    .await
+    .map_err(|_| anyhow!("获取 LiteLoader 配置超时，请检查网络或代理"))?
+    .map_err(|_| anyhow!("获取 LiteLoader 配置失败，请检查网络或代理"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("解析 LiteLoader 配置失败")?;
+    if !value
+        .get("libraries")
+        .map(serde_json::Value::is_array)
+        .unwrap_or(false)
+    {
+        bail!("LiteLoader 配置缺少依赖库列表");
+    }
+    Ok(value)
+}
+
+/// 快照版本的文件名：liteloader-<基础版本>-<timestamp>-<build>.jar
+fn snapshot_jar_name(version: &str, timestamp: &str, build: &str) -> String {
+    let base = version.trim_end_matches("-SNAPSHOT");
+    format!("liteloader-{base}-{timestamp}-{build}.jar")
+}
+
+/// LiteLoader 官方仓库没有稳定的快照文件名，需要先读 maven-metadata.xml。
+pub async fn liteloader_jar_url(client: &reqwest::Client, version: &str) -> Result<String> {
+    if !version.ends_with("-SNAPSHOT") {
+        return Ok(format!(
+            "{LITELOADER_SNAPSHOTS}{version}/liteloader-{version}.jar"
+        ));
+    }
+    let url = format!("{LITELOADER_SNAPSHOTS}{version}/maven-metadata.xml");
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        download::get_bytes(client, &url, false),
+    )
+    .await
+    .map_err(|_| anyhow!("获取 LiteLoader 快照信息超时"))?
+    .map_err(|_| anyhow!("获取 LiteLoader 快照信息失败，请检查网络或代理"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let timestamp = between(&text, "<timestamp>", "</timestamp>")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .context("LiteLoader 快照信息缺少 timestamp")?;
+    let build = between(&text, "<buildNumber>", "</buildNumber>")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .context("LiteLoader 快照信息缺少 buildNumber")?;
+    Ok(format!(
+        "{LITELOADER_SNAPSHOTS}{version}/{}",
+        snapshot_jar_name(version, &timestamp, &build)
+    ))
+}
+
 /// 解析 GitHub releases.atom，返回（版本号, 更新时间），按版本号降序。
-pub fn parse_release_feed(text: &str) -> Vec<(String, String)> {
-    let mut releases: Vec<(String, String)> = Vec::new();
+pub fn parse_release_feed(text: &str) -> Vec<(String, String)> {    let mut releases: Vec<(String, String)> = Vec::new();
     for entry in text.split("<entry>").skip(1) {
         let updated = between(entry, "<updated>", "</updated>").unwrap_or_default();
         let title = between(entry, "<title>", "</title>").unwrap_or_default();
@@ -704,5 +835,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(cleanroom_game_version(&empty, None), "");
+    }
+
+    /// 只挑 requires 里 net.minecraft 等于目标版本的那个 LiteLoader
+    #[test]
+    fn parses_liteloader_index_for_game_version() {
+        let index = br#"{"versions":[
+            {"version":"1.12.2-SNAPSHOT","recommended":true,"requires":[{"uid":"net.minecraft","equals":"1.12.2"}]},
+            {"version":"1.11.2-SNAPSHOT","requires":[{"uid":"net.minecraft","equals":"1.11.2"}]}
+        ]}"#;
+        let list = parse_liteloader_index(index, "1.12.2").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version, "1.12.2-SNAPSHOT");
+        assert!(list[0].recommended);
+        assert!(parse_liteloader_index(index, "1.10.2").is_err());
+    }
+
+    /// 快照 jar 的文件名带 timestamp 与 buildNumber，不能直接用版本号拼
+    #[test]
+    fn builds_liteloader_snapshot_jar_name() {
+        assert_eq!(
+            snapshot_jar_name("1.12.2-SNAPSHOT", "20171128.144431", "4"),
+            "liteloader-1.12.2-20171128.144431-4.jar"
+        );
     }
 }

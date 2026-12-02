@@ -2,6 +2,7 @@ use crate::config;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
@@ -460,6 +461,13 @@ pub async fn refresh_forced(client: &reqwest::Client, account: &Account) -> Resu
     refresh_with(client, account, true).await
 }
 
+/// 同一个账号的刷新必须串行：微软会轮换 refresh_token，
+/// 并发刷新时后到的请求拿旧令牌会直接 invalid_grant。
+fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 async fn refresh_with(
     client: &reqwest::Client,
     account: &Account,
@@ -471,12 +479,24 @@ async fn refresh_with(
     if !force && account.expires_at > now_secs() + 120 {
         return Ok(account.clone());
     }
+    let _guard = refresh_lock().lock().await;
+    // 等锁期间可能已有别的请求刷新成功，重新读一份最新账号再决定
+    let latest = load_accounts()
+        .into_iter()
+        .find(|item| item.id == account.id)
+        .unwrap_or_else(|| account.clone());
+    if latest.refresh_token.is_empty() {
+        return Ok(latest);
+    }
+    if !force && latest.expires_at > now_secs() + 120 {
+        return Ok(latest);
+    }
     let resp = client
         .post(TOKEN_URL)
         .form(&[
             ("client_id", CLIENT_ID),
             ("grant_type", "refresh_token"),
-            ("refresh_token", account.refresh_token.as_str()),
+            ("refresh_token", latest.refresh_token.as_str()),
             ("scope", SCOPE),
         ])
         .send()
@@ -490,21 +510,31 @@ async fn refresh_with(
     };
     let new_refresh = data
         .refresh_token
-        .unwrap_or_else(|| account.refresh_token.clone());
+        .unwrap_or_else(|| latest.refresh_token.clone());
+    // 令牌已经轮换：先落盘再换取 MC 令牌。
+    // 后面的接口失败时，至少新 refresh_token 不会丢，下次还能继续刷新
+    if new_refresh != latest.refresh_token {
+        let mut interim = latest.clone();
+        interim.refresh_token = new_refresh.clone();
+        let _ = persist(&interim);
+    }
     let (mc_token, _xsts, expires_in, profile) = exchange_ms_token(client, &ms_token).await?;
-    Ok(Account {
-        id: account.id.clone(),
+    let refreshed = Account {
+        id: latest.id.clone(),
         kind: "microsoft".into(),
         name: profile.name,
         uuid: profile.id,
         access_token: mc_token,
         refresh_token: new_refresh,
         expires_at: now_secs() + expires_in,
-        skin_path: account.skin_path.clone(),
-        skin_model: account.skin_model.clone(),
+        skin_path: latest.skin_path.clone(),
+        skin_model: latest.skin_model.clone(),
         authlib_url: None,
         profiles: Vec::new(),
-    })
+    };
+    // 轮换后的令牌立即落盘：调用方可能只读不保存，丢了就得重新登录
+    let _ = persist(&refreshed);
+    Ok(refreshed)
 }
 
 pub async fn poll_device_login(

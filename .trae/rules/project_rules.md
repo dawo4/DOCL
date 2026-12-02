@@ -2,6 +2,10 @@
 
 ## 发版流程（每次上架按此顺序执行）
 
+> 发版前先更新详细日志：把本版改动补进 `docs/changelog/<version>.md`（用户可见为主，内部改动单列），
+> 再从中提炼 `update.json` 的 `notes`。发布后把该文件标题改为「已发布」，并在 `CHANGELOG.md` 索引登记。
+> 日常每次功能或修复完成后，也应先往当前版本的 md 里追加一条，不要等发版时回忆。
+
 1. **同步版本号 4 处**：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`update.json`。
    `Cargo.lock` 中 `mc-launcher` 的版本随 `cargo check` 自动更新。
 2. **打包**：用 `scripts/build-release.ps1`（带 `--remap-path-prefix`，会自检 exe 中不含本机用户名路径），不要直接裸跑 `pnpm tauri build`。

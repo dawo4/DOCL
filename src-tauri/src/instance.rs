@@ -34,8 +34,8 @@ pub struct InstanceMeta {
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub fullscreen: Option<bool>,
-    /// 导入整合包 / Prism 实例时由启动器新建的父版本；删除实例时只清理这些，
-    /// None 表示旧数据，继续沿用继承链清理逻辑
+    /// 导入整合包 / Prism 实例时由启动器新建的父版本；删除实例时只清理这些。
+    /// None 表示旧数据，不自动清理父版本，避免误删用户自己装的版本。
     pub owned_deps: Option<Vec<String>>,
 }
 
@@ -102,6 +102,49 @@ fn icon_stem(version_id: &str) -> String {
         .collect()
 }
 
+/// 删除实例时要一起清理的父版本：只认显式记录，旧数据不做继承链推断。
+/// 加载器版本现在会合并成自包含清单，本身没有父版本依赖。
+pub fn owned_dependencies(version_id: &str, meta: &InstanceMeta) -> Vec<String> {
+    meta.owned_deps
+        .as_ref()
+        .map(|owned| {
+            owned
+                .iter()
+                .filter(|id| id.as_str() != version_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 用户主动安装某个原版时，把它从其他实例的合并依赖里摘出来：
+/// 重新装原版意味着想要一个独立版本，不能再被隐藏或跟着加载器一起删。
+pub fn release_owned(cfg: &Config, version_id: &str) -> Result<()> {
+    let prefix = format!(
+        "{}::",
+        cfg.game_dir
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    );
+    let mut map = load_map();
+    let mut changed = false;
+    for (key, meta) in map.iter_mut() {
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        let Some(owned) = meta.owned_deps.as_mut() else {
+            continue;
+        };
+        let before = owned.len();
+        owned.retain(|id| id != version_id);
+        changed |= owned.len() != before;
+    }
+    if changed {
+        save_map(&map)?;
+    }
+    Ok(())
+}
+
 fn remove_icon_images(version_id: &str) {
     let stem = icon_stem(version_id);
     let Ok(entries) = std::fs::read_dir(icon_dir()) else {
@@ -126,23 +169,88 @@ pub fn set_icon(cfg: &Config, version_id: &str, icon: &str) -> Result<()> {
     save(cfg, version_id, &meta)
 }
 
-/// 把用户选的图片复制进数据目录并标记为自定义图标
-pub fn set_icon_image(cfg: &Config, version_id: &str, source: &str) -> Result<String> {
-    let src = Path::new(source);
-    let ext = src
-        .extension()
-        .map(|value| value.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
-        bail!("图标只支持 png / jpg / webp / gif / bmp 图片");
+const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+
+/// 按文件头识别图片格式，不信任扩展名：整合包里常见的 icon.png
+/// 可能是别的格式，甚至是坏的占位文件。
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
     }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("bmp");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+/// 直接写入图标字节并标记为自定义图标；内容不是图片时拒绝。
+pub fn set_icon_bytes(cfg: &Config, version_id: &str, bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_ICON_BYTES {
+        bail!("图标文件过大（超过 2MB）");
+    }
+    let ext = image_extension(bytes).ok_or_else(|| anyhow!("图标不是有效的图片文件"))?;
     std::fs::create_dir_all(icon_dir())?;
     remove_icon_images(version_id);
     let dest = icon_dir().join(format!("{}.{ext}", icon_stem(version_id)));
-    std::fs::copy(src, &dest)
-        .with_context(|| format!("复制图标失败：{}", src.display()))?;
+    crate::config::write_atomic(&dest, bytes)?;
     set_icon(cfg, version_id, "custom")?;
     Ok("custom".into())
+}
+
+/// 把用户选的图片复制进数据目录并标记为自定义图标
+pub fn set_icon_image(cfg: &Config, version_id: &str, source: &str) -> Result<String> {
+    let src = Path::new(source);
+    let meta = std::fs::metadata(src)
+        .with_context(|| format!("读取图标失败：{}", src.display()))?;
+    if !meta.is_file() {
+        bail!("图标不是文件：{}", src.display());
+    }
+    if meta.len() > MAX_ICON_BYTES as u64 {
+        bail!("图标文件过大（超过 2MB）");
+    }
+    let bytes = std::fs::read(src)
+        .with_context(|| format!("读取图标失败：{}", src.display()))?;
+    set_icon_bytes(cfg, version_id, &bytes)
+}
+
+/// 从实例目录里找整合包 / Prism 自带的图标并设为自定义图标。
+/// 只认几个约定文件名，避免把 mods 里的随机图片当成实例图标。
+pub fn apply_local_icon(cfg: &Config, version_id: &str, dir: &Path) -> bool {
+    const NAMES: [&str; 7] = [
+        "icon.png",
+        "icon.jpg",
+        "icon.jpeg",
+        "pack.png",
+        "logo.png",
+        "modpack.png",
+        "instance-icon.png",
+    ];
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if set_icon_image(cfg, version_id, &path.to_string_lossy()).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// 返回自定义图标的 data URL，前端直接放进 img
@@ -1383,5 +1491,45 @@ mod tests {
         assert_eq!(&buffer[0..4], &[255, 0, 0, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 图标格式按文件头判断，整合包里叫 icon.png 但内容不是 PNG 时不能直接信扩展名
+    #[test]
+    fn icon_format_is_detected_from_content() {
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\nrest"), Some("png"));
+        assert_eq!(image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(image_extension(b"GIF89a...."), Some("gif"));
+        assert_eq!(image_extension(b"BM123456"), Some("bmp"));
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBP");
+        assert_eq!(image_extension(&webp), Some("webp"));
+        assert_eq!(image_extension(b"not an image"), None);
+    }
+
+    /// 删除时只清理显式记录的父版本；旧数据不按继承链推断，避免误删用户原版
+    #[test]
+    fn owned_dependencies_only_use_explicit_records() {
+        let meta = InstanceMeta {
+            owned_deps: Some(vec!["1.21-forge-51.0.0".into(), "1.21".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            owned_dependencies("我的整合包", &meta),
+            vec!["1.21-forge-51.0.0".to_string(), "1.21".to_string()]
+        );
+
+        // 旧数据没有记录：不推断、不清理
+        assert!(owned_dependencies("1.21-forge-51.0.0", &InstanceMeta::default()).is_empty());
+
+        // 自己不能算自己的依赖
+        let meta = InstanceMeta {
+            owned_deps: Some(vec!["我的整合包".into(), "1.21".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            owned_dependencies("我的整合包", &meta),
+            vec!["1.21".to_string()]
+        );
     }
 }

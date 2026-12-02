@@ -509,13 +509,14 @@ pub async fn shutdown() -> Result<()> {
     Ok(())
 }
 
-/// 应用退出时同步通知陶瓦组件关闭，避免房间残留在后台。
-/// 复用了其他启动器实例时不动它，避免误关别人的房间。
+/// 应用退出时只让陶瓦回到空闲，不退出进程。
+/// 它把内置 EasyTier 解压到「临时目录 + 时间戳 + PID」下，每次重启都会换可执行文件路径，
+/// Windows 防火墙会把新路径当成新程序反复弹窗；保持进程存活即可复用同一条路径。
 pub fn shutdown_blocking() {
     let runtime = { slot().lock().unwrap().take() };
     if let Some(runtime) = runtime {
         if runtime.owned {
-            let _ = raw_get(runtime.port, "/panic?peaceful=true");
+            let _ = raw_get(runtime.port, "/state/ide");
         }
     }
 }

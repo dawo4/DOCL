@@ -66,6 +66,9 @@ pub struct ImportOptions {
     /// 安装为服务端：跳过仅客户端可用的文件
     #[serde(default)]
     pub server: bool,
+    /// 资源页项目的图标地址；包内没有自带 icon 时用它
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 /// 整合包清单里没装上的单个文件。
@@ -1952,6 +1955,11 @@ fn finalize_self_contained(
     // 合并后没有继承链，把游戏版本与加载器留在 json 里，供模组搜索和版本信息使用
     if let Some(meta) = meta {
         merged.detail.docl = Some(meta.clone());
+    }
+    // jar 来自加载器自己（Forge 补丁）时清掉原版下载信息，
+    // 否则一键修复会拿原版 jar 覆盖补丁 jar。与 make_self_contained 保持一致
+    if merged.jar_id.as_deref() == Some(instance_id) {
+        merged.detail.downloads = None;
     }
     let dir = cfg.game_root().join("versions").join(instance_id);
     crate::config::write_atomic(
@@ -3900,6 +3908,22 @@ pub async fn import(
         let _ = instance::save(cfg, &instance_id, &stored);
     }
 
+    // 整合包图标：包内自带的优先，其次资源页项目 logo
+    if !options.server
+        && !instance::apply_local_icon(cfg, &instance_id, &instance_root)
+    {
+        if let Some(url) = options
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            if let Err(error) = import_icon_url(client, cfg, &instance_id, url).await {
+                warnings.push(format!("整合包图标获取失败：{error}"));
+            }
+        }
+    }
+
     // 解析阶段失败的文件没有下载地址，进不了下载面板的重试批次；
     // 记到任务名下，任务卡片上可以整批补下，也可以逐个重试
     add_pending_specs(&progress.job, &instance_id, failure_specs(&failures));
@@ -3915,6 +3939,31 @@ pub async fn import(
         warnings,
         hints,
     })
+}
+
+/// 下载资源页项目图标并设为实例图标。失败只影响图标，不影响导入结果。
+async fn import_icon_url(
+    client: &reqwest::Client,
+    cfg: &Config,
+    version_id: &str,
+    url: &str,
+) -> Result<()> {
+    let target = url.trim();
+    if !target.starts_with("https://") {
+        bail!("图标地址只支持 https");
+    }
+    let response = client
+        .get(target)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .context("下载整合包图标失败")?;
+    if !response.status().is_success() {
+        bail!("下载整合包图标失败：HTTP {}", response.status());
+    }
+    let bytes = response.bytes().await.context("读取整合包图标失败")?;
+    instance::set_icon_bytes(cfg, version_id, &bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4105,8 +4154,8 @@ mod tests {
         );
         let preview = parse_pack(mrpack.to_str().unwrap(), false).unwrap().preview;
         assert_eq!(preview.loader, "liteloader");
-        assert!(!preview.loader_supported);
-        assert!(preview.warnings.iter().any(|item| item.contains("LiteLoader")));
+        assert!(preview.loader_supported);
+        assert!(!preview.warnings.iter().any(|item| item.contains("LiteLoader")));
         assert_eq!(preview.loader_version.as_deref(), Some("1.12.2-SNAPSHOT"));
 
         let _ = std::fs::remove_dir_all(curse.parent().unwrap());

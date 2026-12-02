@@ -7,6 +7,7 @@ import DownloadCenter from "./components/DownloadCenter.vue";
 import LogPanel from "./components/LogPanel.vue";
 import CrashDialog from "./components/CrashDialog.vue";
 import DropImportDialog from "./components/DropImportDialog.vue";
+import InstallWizardDialog from "./components/InstallWizardDialog.vue";
 import SupportDialog from "./components/SupportDialog.vue";
 import AppIcon from "./components/AppIcon.vue";
 import HomeView from "./views/HomeView.vue";
@@ -501,6 +502,7 @@ const currentView = computed(() => views[store.page as Page]);
     />
 
     <SupportDialog v-if="store.supportPrompt" />
+    <InstallWizardDialog v-if="store.installWizardOpen" />
 
     <Transition name="toast">
       <div v-if="store.toast" class="toast" :class="{ 'toast--err': store.toast.kind === 'err' }">

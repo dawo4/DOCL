@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { AccountView } from "../api";
+import { accountAvatarSkin, store } from "../store";
 
 const props = withDefaults(
   defineProps<{ account: AccountView | null; size?: number; radius?: number }>(),
@@ -9,13 +10,53 @@ const props = withDefaults(
 
 const failed = ref(false);
 const sourceIndex = ref(0);
+const localHead = ref("");
+let loadToken = 0;
 
+/// 从完整皮肤裁正面头像（8×8 脸 + 帽子层）；比第三方 CDN 更可靠
+function headFromSkin(skin: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 8;
+        canvas.height = 8;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("canvas unavailable"));
+          return;
+        }
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(image, 8, 8, 8, 8, 0, 0, 8, 8);
+        ctx.drawImage(image, 40, 8, 8, 8, 0, 0, 8, 8);
+        resolve(canvas.toDataURL("image/png"));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    image.onerror = () => reject(new Error("skin decode failed"));
+    image.src = skin;
+  });
+}
+
+// 同一账号换肤后也要重新裁头像，不能只监听 id
 watch(
-  () => props.account?.uuid,
-  () => {
+  () => `${props.account?.id ?? ""}|${props.account?.uuid ?? ""}|${store.accountSkin?.data_url ?? ""}`,
+  async () => {
     failed.value = false;
     sourceIndex.value = 0;
-  }
+    localHead.value = "";
+    const token = ++loadToken;
+    const account = props.account;
+    if (!account || account.kind !== "microsoft") return;
+    // 启动器自己的皮肤获取失败时（网络差），再退回第三方 CDN
+    const skin = await accountAvatarSkin(account.id);
+    if (token !== loadToken || !skin) return;
+    const head = await headFromSkin(skin).catch(() => "");
+    if (token === loadToken) localHead.value = head;
+  },
+  { immediate: true }
 );
 
 const sources = computed(() => {
@@ -90,7 +131,13 @@ const fallback = computed(() => {
     }"
   >
     <img
-      v-if="remote && !failed"
+      v-if="localHead"
+      :src="localHead"
+      alt=""
+      draggable="false"
+    />
+    <img
+      v-else-if="remote && !failed"
       :src="remote"
       alt=""
       draggable="false"

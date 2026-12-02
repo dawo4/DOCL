@@ -945,6 +945,8 @@ interface PendingPack {
   name: string;
   suggestedId: string;
   sourceLabel: string;
+  /// 资源页项目图标，导入后作为实例图标
+  iconUrl: string;
 }
 
 const pendingPack = ref<PendingPack | null>(null);
@@ -969,6 +971,7 @@ interface PackImportJob {
     parent_version: string | null;
     install_optional: boolean;
     server: boolean;
+    icon_url: string | null;
   };
 }
 
@@ -1032,6 +1035,7 @@ async function installPack(project: CfProject, file: CfFileView) {
     name: project.name,
     suggestedId: slug,
     sourceLabel: project.source === "curseforge" ? "CurseForge 整合包" : "Modrinth 整合包",
+    iconUrl: project.logo_url || "",
   };
   importForm.name = project.name;
   importForm.id = slug;
@@ -1183,6 +1187,7 @@ async function confirmImport() {
       parent_version: importForm.parentVersion || null,
       install_optional: importForm.optional,
       server: importForm.server,
+      icon_url: pending?.iconUrl || null,
     },
   };
   showImport.value = false;

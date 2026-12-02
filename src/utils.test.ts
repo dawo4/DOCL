@@ -64,7 +64,7 @@ describe("loaderLabel", () => {
 
   it("装不了的加载器带「暂不支持」，不能显示成原版", () => {
     expect(loaderLabel("cleanroom")).toBe("Cleanroom");
-    expect(loaderLabel("liteloader")).toBe("LiteLoader（暂不支持）");
+    expect(loaderLabel("liteloader")).toBe("LiteLoader");
     expect(loaderLabel("unknown")).toBe("未知加载器（暂不支持）");
   });
 });
@@ -74,7 +74,7 @@ describe("isSupportedLoader", () => {
     expect(isSupportedLoader("forge")).toBe(true);
     expect(isSupportedLoader("fabric")).toBe(true);
     expect(isSupportedLoader("cleanroom")).toBe(true);
-    expect(isSupportedLoader("liteloader")).toBe(false);
+    expect(isSupportedLoader("liteloader")).toBe(true);
     expect(isSupportedLoader("unknown")).toBe(false);
   });
 });

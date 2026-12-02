@@ -475,6 +475,9 @@ pub async fn install_version(
 
     match result {
         Ok(version) => {
+            // 用户主动安装原版 = 想要一个独立版本：解除它与其他实例的合并关系，
+            // 否则它仍会被当作依赖隐藏，删除加载器时还会被一起带走
+            let _ = instance::release_owned(&cfg, &version.id);
             *state.config.lock().unwrap() = {
                 let mut c = cfg;
                 c.selected_version = Some(version_id);
@@ -536,6 +539,9 @@ pub async fn install_loader(
 
     match result {
         Ok(version) => {
+            // PCL 式合并：安装完成后把加载器和原版合成一个自包含版本，
+            // 不留继承依赖，删除时只删自己
+            merge_loader_into_self_contained(&cfg, &version.id).await;
             let mut current = cfg;
             current.selected_version = Some(version.id.clone());
             let _ = config::save(&current);
@@ -544,6 +550,17 @@ pub async fn install_loader(
         }
         Err(e) => Err(err(e)),
     }
+}
+
+/// 把加载器版本合并成自包含清单。失败时保留原来的继承结构，
+/// 已装好的加载器仍能正常启动，不因为合并问题把整个安装判失败。
+async fn merge_loader_into_self_contained(cfg: &Config, version_id: &str) {
+    let merge_cfg = cfg.clone();
+    let merge_id = version_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        install::make_self_contained(&merge_cfg, &merge_id)
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -621,6 +638,8 @@ pub async fn reinstall_loader(
 
     match result {
         Ok(version) => {
+            // 旧实例重装加载器时顺手转成自包含版本，从此不再依赖原版目录
+            merge_loader_into_self_contained(&cfg, &version.id).await;
             let mut current = cfg;
             current.selected_version = Some(version.id.clone());
             let _ = config::save(&current);
@@ -654,7 +673,13 @@ pub async fn update_loader(
     .await;
 
     finish_job(&state, &app, &progress);
-    result.map_err(err)
+    match result {
+        Ok(version) => {
+            merge_loader_into_self_contained(&cfg, &version.id).await;
+            Ok(version)
+        }
+        Err(e) => Err(err(e)),
+    }
 }
 
 /// 取消任务；不传 id 时取消全部（兼容旧调用）
@@ -706,28 +731,30 @@ fn remove_version_files(cfg: &Config, version_id: &str) {
     let _ = instance::remove(cfg, version_id);
 }
 
+/// 删除实例并递归清理它占有的父版本（加载器合并进来的原版、整合包导入时的父版本）。
+/// 还有其他版本在继承的父版本会保留，共享原版不会被误删。
+fn delete_version_tree(cfg: &Config, version_id: &str, removed: &mut Vec<String>) {
+    // 元数据会随版本目录一起删掉，先读出来
+    let stored = instance::get(cfg, version_id);
+    remove_version_files(cfg, version_id);
+    removed.push(version_id.to_string());
+
+    for parent in instance::owned_dependencies(version_id, &stored) {
+        if removed.iter().any(|id| id == &parent) || !install::is_installed(cfg, &parent) {
+            continue;
+        }
+        if install::is_referenced(cfg, &parent, removed) {
+            continue;
+        }
+        delete_version_tree(cfg, &parent, removed);
+    }
+}
+
 #[tauri::command]
 pub fn delete_version(state: State<'_, AppState>, version_id: String) -> CmdResult<Vec<String>> {
     let cfg = state.config.lock().unwrap().clone();
-
-    let stored = instance::get(&cfg, &version_id);
-    // 旧数据没有 owned_deps，无法判断父版本是不是导入时装的：
-    // 宁可不清理，避免把用户自己装的原版 / 加载器一起删掉
-    let parents = stored.owned_deps.clone().unwrap_or_default();
-
-    remove_version_files(&cfg, &version_id);
-    let mut removed = vec![version_id.clone()];
-
-    // PCL 式体验：删整合包时把本次导入新建的原版 / 加载器一起带走，留一个孤儿都会占磁盘
-    for parent in &parents {
-        if parent == &version_id || removed.contains(parent) {
-            continue;
-        }
-        if !install::is_referenced(&cfg, parent, &removed) {
-            remove_version_files(&cfg, parent);
-            removed.push(parent.clone());
-        }
-    }
+    let mut removed = Vec::new();
+    delete_version_tree(&cfg, &version_id, &mut removed);
     Ok(removed)
 }
 
@@ -2737,6 +2764,24 @@ pub async fn account_capes(
 ) -> CmdResult<Vec<skins::CapeView>> {
     let account = find_account(&account_id)?;
     skins::list_capes(&state.client, &account)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn account_cape_preview(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> CmdResult<Option<String>> {
+    let account = find_account(&account_id)?;
+    skins::active_cape_data(&state.client, &account)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn cape_image(state: State<'_, AppState>, url: String) -> CmdResult<String> {
+    skins::cape_data_url(&state.client, &url)
         .await
         .map_err(err)
 }

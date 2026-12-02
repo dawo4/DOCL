@@ -81,6 +81,32 @@ fn read_dir_lang(path: &Path) -> Option<String> {
     std::fs::read_to_string(path.join(lang_path())).ok()
 }
 
+/// 读 mod jar 里任意命名空间的 `assets/<ns>/lang/zh_cn.json`。
+/// 模组注册的游戏规则翻译就放在这里，客户端 jar 与资源包里都没有。
+fn read_mod_jar_lang(path: &Path) -> Vec<String> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            continue;
+        };
+        let name = entry.name().to_ascii_lowercase();
+        if !name.ends_with("/lang/zh_cn.json") || entry.size() > 4 * 1024 * 1024 {
+            continue;
+        }
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_ok() {
+            out.push(text);
+        }
+    }
+    out
+}
+
 /// 1.6 之后客户端 jar 里不再带语言文件，中文实际放在 assets 的对象库里：
 /// 先读 assets/indexes/<assetIndex.id>.json 找到 zh_cn.json 的 hash，
 /// 再去 assets/objects/<hash 前两位>/<hash> 取出内容。
@@ -213,6 +239,25 @@ pub fn game_rule_translations(cfg: &Config, version_id: &str) -> HashMap<String,
         .find_map(|jar| read_zip_lang(&jar))
     {
         merge_lang(&text, &mut out);
+    }
+
+    // 模组注册的游戏规则：翻译在各自 jar 的 assets/<modid>/lang/zh_cn.json
+    let mods_dir = crate::instance::game_dir(cfg, version_id).join("mods");
+    let mut mod_jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    mod_jars.retain(|path| {
+        path.is_file()
+            && path
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("jar"))
+                .unwrap_or(false)
+    });
+    mod_jars.sort();
+    for jar in mod_jars {
+        for text in read_mod_jar_lang(&jar) {
+            merge_lang(&text, &mut out);
+        }
     }
 
     for pack in resource_packs(cfg, version_id) {
@@ -352,6 +397,46 @@ mod tests {
         assert_eq!(
             fire.description.as_deref(),
             Some("玩家周围火可以蔓延的方块半径。")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 模组注册的游戏规则，中文翻译在 mod jar 自己的 assets/<ns>/lang/zh_cn.json
+    #[test]
+    fn reads_gamerule_lang_from_mod_jars() {
+        let root = temp_dir("mod-gamerules");
+        let instance = root.join("versions/1.20.1-forge");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::write(
+            instance.join("1.20.1-forge.json"),
+            r#"{"id":"1.20.1-forge","inheritsFrom":"1.20.1"}"#,
+        )
+        .unwrap();
+        let mods = instance.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let jar = mods.join("artifacts.jar");
+        let file = std::fs::File::create(&jar).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("assets/artifacts/lang/zh_cn.json", options)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            r#"{"gamerule.artifacts.chorusTotem.teleportationChance":"紫颂图腾的传送概率"}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        writer.finish().unwrap();
+
+        let mut cfg = Config::default();
+        cfg.game_dir = root.to_string_lossy().to_string();
+        cfg.version_isolation = true;
+        let map = game_rule_translations(&cfg, "1.20.1-forge");
+        assert_eq!(
+            map.get("artifacts.chorusTotem.teleportationChance")
+                .and_then(|rule| rule.name.as_deref()),
+            Some("紫颂图腾的传送概率")
         );
         std::fs::remove_dir_all(&root).ok();
     }

@@ -191,24 +191,59 @@ pub fn check(cfg: &Config, version_id: &str) -> PreflightReport {
         );
     }
 
-    // 4. Mod 重复：同一个 mod id 装了多份，加载器会直接报 DuplicateModsFoundException
+    // 4. Mod 重复：同一个 mod id 装了多份，加载器会直接报 DuplicateModsFoundException。
+    //    同名不同分支（例如 Oculus 与 Mekalus）不能盲目只留一份，单独给手动提示。
     let duplicates = moddeps::duplicate_mods(&game_dir.join("mods"));
     if !duplicates.is_empty() {
-        let names = duplicates
-            .iter()
-            .take(3)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>()
-            .join("、");
-        let suffix = if duplicates.len() > 3 { " 等" } else { "" };
-        push(
-            &mut issues,
-            "duplicate-mods",
-            "同一个 Mod 装了多份",
-            format!("{names}{suffix}。一键修复会只保留一份。"),
-            false,
-            true,
-        );
+        let describe = |dup: &moddeps::DuplicateMod| {
+            let files: Vec<String> = dup
+                .files
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .collect();
+            format!("{}（{}）", dup.id, files.join("、"))
+        };
+        let fork_like: Vec<&moddeps::DuplicateMod> =
+            duplicates.iter().filter(|dup| dup.names.len() > 1).collect();
+        let normal: Vec<&moddeps::DuplicateMod> =
+            duplicates.iter().filter(|dup| dup.names.len() <= 1).collect();
+        if !normal.is_empty() {
+            let names = normal
+                .iter()
+                .take(3)
+                .map(|dup| describe(dup))
+                .collect::<Vec<_>>()
+                .join("；");
+            let suffix = if normal.len() > 3 { " 等" } else { "" };
+            push(
+                &mut issues,
+                "duplicate-mods",
+                "同一个 Mod 装了多份",
+                format!("{names}{suffix}。一键修复会只保留一份。"),
+                false,
+                true,
+            );
+        }
+        if !fork_like.is_empty() {
+            let names = fork_like
+                .iter()
+                .take(3)
+                .map(|dup| describe(dup))
+                .collect::<Vec<_>>()
+                .join("；");
+            let suffix = if fork_like.len() > 3 { " 等" } else { "" };
+            push(
+                &mut issues,
+                "duplicate-mods-fork",
+                "同一个 Mod ID 对应多个分支",
+                format!(
+                    "{names}{suffix}。两个文件声明了同一个 Mod ID，但属于不同分支 / 替换版（例如 Mekalus 与 Oculus），请手动确认只保留一个；游戏能正常启动的话可以忽略。"
+                ),
+                false,
+                false,
+            );
+        }
     }
 
     // 5. 磁盘空间
@@ -404,14 +439,15 @@ mod tests {
         assert!(memory_verdict(65536, 0).is_none());
     }
 
-    /// 整合包要 LiteLoader、实例却是原版：提示但不拦；清单自带加载器或加载器受支持时不提示
+    /// 整合包要 OptiFine、实例却是原版：提示但不拦；清单自带加载器或加载器受支持时不提示
     #[test]
     fn unsupported_loader_only_warns_when_instance_is_vanilla() {
-        let detail = unsupported_loader_issue("liteloader", "vanilla").expect("应当给出说明");
-        assert!(detail.contains("LiteLoader"), "{detail}");
-        assert!(unsupported_loader_issue("liteloader", "liteloader").is_none());
-        // Cleanroom 已支持安装，不再提示
+        let detail = unsupported_loader_issue("optifine", "vanilla").expect("应当给出说明");
+        assert!(detail.contains("Optifine"), "{detail}");
+        assert!(unsupported_loader_issue("optifine", "optifine").is_none());
+        // Cleanroom / LiteLoader 已支持安装，不再提示
         assert!(unsupported_loader_issue("cleanroom", "vanilla").is_none());
+        assert!(unsupported_loader_issue("liteloader", "vanilla").is_none());
         assert!(unsupported_loader_issue("forge", "vanilla").is_none());
         assert!(unsupported_loader_issue("vanilla", "vanilla").is_none());
     }

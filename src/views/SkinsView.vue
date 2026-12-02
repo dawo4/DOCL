@@ -87,6 +87,37 @@ const previewSource = computed(() =>
   previewItem.value ? sourceLabel(previewItem.value.source) : store.accountSkin ? "账号" : ""
 );
 
+/// 披风预览只在「披风」页签显示；图片直接来自已加载的披风列表，避免重复刷新账号
+const previewCape = ref("");
+let previewCapeToken = 0;
+
+const activeCapeUrl = computed(
+  () => capes.value.find((cape) => cape.active)?.url ?? ""
+);
+
+async function refreshPreviewCape() {
+  const token = ++previewCapeToken;
+  const url = tab.value === "capes" ? activeCapeUrl.value : "";
+  if (!url) {
+    previewCape.value = "";
+    return;
+  }
+  try {
+    const image = await api.capeImage(url);
+    if (token === previewCapeToken) previewCape.value = image;
+  } catch {
+    if (token === previewCapeToken) previewCape.value = "";
+  }
+}
+
+watch(
+  [tab, activeCapeUrl],
+  () => {
+    void refreshPreviewCape();
+  },
+  { immediate: true }
+);
+
 const accountOptions = computed(() =>
   store.accounts.map((account) => ({ value: account.id, label: account.name }))
 );
@@ -313,20 +344,28 @@ async function confirmDelete() {
   }
 }
 
+let capeListToken = 0;
+
 async function loadCapes() {
-  if (!capeAccount.value) {
+  const account = capeAccount.value;
+  if (!account) {
     capes.value = [];
     return;
   }
+  const token = ++capeListToken;
   capesLoading.value = true;
   capesError.value = "";
   try {
-    capes.value = await api.accountCapes(capeAccount.value);
+    const list = await api.accountCapes(account);
+    // 快速切账号时旧请求晚到，不能覆盖当前账号的披风列表
+    if (token !== capeListToken || capeAccount.value !== account) return;
+    capes.value = list;
   } catch (err) {
+    if (token !== capeListToken || capeAccount.value !== account) return;
     capes.value = [];
     capesError.value = String(err);
   } finally {
-    capesLoading.value = false;
+    if (token === capeListToken) capesLoading.value = false;
   }
 }
 
@@ -374,13 +413,21 @@ function openAccountSite(accountId: string) {
 
 onMounted(async () => {
   await loadLibrary();
-  if (capeAccountOptions.value.length) {
-    const selected = store.config?.selected_account;
-    capeAccount.value = capeAccountOptions.value.some((o) => o.value === selected)
-      ? (selected as string)
-      : capeAccountOptions.value[0].value;
-  }
 });
+
+/// 账号列表稍后才就绪时也要补上披风账号选择
+watch(
+  capeAccountOptions,
+  (options) => {
+    if (!options.length) return;
+    if (options.some((item) => item.value === capeAccount.value)) return;
+    const selected = store.config?.selected_account;
+    capeAccount.value = options.some((item) => item.value === selected)
+      ? (selected as string)
+      : options[0].value;
+  },
+  { immediate: true }
+);
 </script>
 
 <template>
@@ -390,9 +437,11 @@ onMounted(async () => {
         <div class="preview__viewport">
           <SkinModel
             :skin="previewData"
+            :cape="tab === 'capes' ? previewCape : ''"
             :seed="previewSeed"
             :model="previewModel"
             :walking="walking"
+            :view="tab === 'capes' && previewCape ? 'back' : 'front'"
             :height="430"
           />
         </div>
@@ -400,7 +449,11 @@ onMounted(async () => {
           <button :class="{ 'preview__seg-btn--active': !walking }" @click="walking = false">
             静止
           </button>
-          <button :class="{ 'preview__seg-btn--active': walking }" @click="walking = true">
+          <button
+            class="preview__seg-btn"
+            :class="{ 'preview__seg-btn--active': walking }"
+            @click="walking = true"
+          >
             行走
           </button>
         </div>

@@ -313,6 +313,77 @@ const tcTough = computed(() => tc.value?.state?.difficulty === "TOUGH");
 /// 断线重试用的房间码：异常状态里可能还留着，页面输入框兜底
 const tcRetryRoom = computed(() => (tc.value?.state?.room || tcRoomInput.value).trim());
 
+/* ---------- 联机信息：延迟与成员 ---------- */
+
+const tcPing = ref<ServerPingResult | null>(null);
+const tcPingError = ref("");
+let tcPingTimer: number | undefined;
+let tcPingBusy = false;
+
+/// guest-ok 的 tcUrl 是本地转发地址；不带端口时按默认 25565 查状态
+const tcPingAddress = computed(() => {
+  const url = tcUrl.value.trim();
+  if (!url) return "";
+  return url.includes(":") ? url : `${url}:25565`;
+});
+
+const tcLatencyText = computed(() => {
+  if (tcPingError.value) return "通道无响应";
+  if (tcPing.value === null) return "检测中…";
+  return `${tcPing.value.latency_ms} ms`;
+});
+
+const tcLatencyClass = computed(() => {
+  const latency = tcPing.value?.latency_ms;
+  if (latency === undefined) return "";
+  if (latency < 80) return "tc-stat--good";
+  if (latency < 160) return "tc-stat--ok";
+  return "tc-stat--bad";
+});
+
+async function refreshTcPing() {
+  const address = tcPingAddress.value;
+  if (!address || tcPingBusy) return;
+  tcPingBusy = true;
+  try {
+    tcPing.value = await api.serverPing(address);
+    tcPingError.value = "";
+  } catch (err) {
+    tcPing.value = null;
+    tcPingError.value = String(err);
+  } finally {
+    tcPingBusy = false;
+  }
+}
+
+function startTcPing() {
+  stopTcPing();
+  void refreshTcPing();
+  tcPingTimer = window.setInterval(skipWhenHidden(() => void refreshTcPing()), 10000);
+}
+
+function stopTcPing() {
+  if (tcPingTimer) {
+    window.clearInterval(tcPingTimer);
+    tcPingTimer = undefined;
+  }
+  tcPing.value = null;
+  tcPingError.value = "";
+}
+
+watch([tcStateName, tab], ([state, current]) => {
+  if (state === "guest-ok" && current === "room") startTcPing();
+  else stopTcPing();
+});
+
+const tcMemberCount = computed(() => tcProfiles.value.length);
+
+function tcMemberRole(kind: string) {
+  if (kind === "HOST") return "房主";
+  if (kind === "LOCAL") return "你";
+  return "成员";
+}
+
 /// 本地「最近一起玩的人」：陶瓦没有好友接口，只能自己记
 interface TcRecent {
   machine_id: string;
@@ -1068,6 +1139,7 @@ onBeforeUnmount(() => {
   stopScanClock();
   stopTcPolling();
   stopPingPolling();
+  stopTcPing();
 });
 </script>
 
@@ -1400,10 +1472,13 @@ onBeforeUnmount(() => {
             {{ tcRoom }}
           </button>
           <div v-if="tcProfiles.length" class="tc-members">
+            <span class="tc-members__count mono">共 {{ tcMemberCount }} 人</span>
             <span v-for="profile in tcProfiles" :key="profile.machine_id" class="tc-member mono">
-              {{ profile.kind === "HOST" ? "HOST" : "GUEST" }} · {{ profile.name }}
+              {{ tcMemberRole(profile.kind) }} · {{ profile.name }}
+              <em v-if="profile.vendor" class="tc-member__vendor">{{ profile.vendor }}</em>
             </span>
           </div>
+          <p v-else class="tc-hint">还没有人加入，把房间码发给朋友即可。</p>
           <div class="tc-actions">
             <WoodButton variant="soft" size="sm" @click="copyAddress(tcRoom)">
               <AppIcon name="copy" :size="12" />
@@ -1431,9 +1506,24 @@ onBeforeUnmount(() => {
           <button class="tc-code mono" title="点击复制直连地址" @click="copyAddress(tcUrl)">
             {{ tcUrl }}
           </button>
+          <div class="tc-stats">
+            <span class="tc-stat mono" :class="tcLatencyClass">延迟 {{ tcLatencyText }}</span>
+            <span v-if="tcPing" class="tc-stat mono">
+              {{ tcPing.version_name }} · {{ tcPing.players_online }}/{{ tcPing.players_max }}
+            </span>
+            <span v-if="tcPing?.players_sample.length" class="tc-stat">
+              在线：{{ tcPing.players_sample.join("、") }}
+            </span>
+          </div>
+          <p v-if="tcPing?.motd" class="tc-stat tc-stat--motd">{{ tcPing.motd }}</p>
+          <p v-if="tcPingError" class="tc-hint">
+            直连通道暂时没有响应，稍后会自动重试；游戏内仍可能可以进入。
+          </p>
           <div v-if="tcProfiles.length" class="tc-members">
+            <span class="tc-members__count mono">共 {{ tcMemberCount }} 人</span>
             <span v-for="profile in tcProfiles" :key="profile.machine_id" class="tc-member mono">
-              {{ profile.kind === "HOST" ? "HOST" : "GUEST" }} · {{ profile.name }}
+              {{ tcMemberRole(profile.kind) }} · {{ profile.name }}
+              <em v-if="profile.vendor" class="tc-member__vendor">{{ profile.vendor }}</em>
             </span>
           </div>
           <div class="tc-actions">
@@ -2340,6 +2430,56 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--ink-soft);
   font-size: var(--text-xs);
+}
+
+.tc-members__count {
+  align-self: center;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.tc-member__vendor {
+  margin-left: 4px;
+  font-style: normal;
+  color: var(--muted);
+}
+
+.tc-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.tc-stat {
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+}
+
+.tc-stat--good {
+  color: var(--moss);
+  border-color: color-mix(in srgb, var(--moss) 45%, var(--line));
+}
+
+.tc-stat--ok {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.tc-stat--bad {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+
+.tc-stat--motd {
+  margin: 0;
+  padding: 0;
+  border: none;
+  color: var(--muted);
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .tc-idle {

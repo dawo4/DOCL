@@ -6,7 +6,7 @@ use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::AppHandle;
 use zip::ZipArchive;
@@ -248,14 +248,26 @@ fn read_requirements(path: &Path, loader: &str) -> Vec<Requirement> {
     list
 }
 
-/// 读取 jar 自身的 mod id，用来判断前置是否已经装过。
-fn jar_mod_id(path: &Path) -> Option<String> {
+/// jar 里声明的 Mod 元数据：id 与显示名。
+/// 显示名用来区分「同一个 id 的不同分支 / 替换版」，例如 Mekalus 与 Oculus。
+struct JarMeta {
+    id: String,
+    name: Option<String>,
+}
+
+fn jar_meta(path: &Path) -> Option<JarMeta> {
     let file = File::open(path).ok()?;
     let mut archive = ZipArchive::new(file).ok()?;
     if let Some(text) = zip_text(&mut archive, "fabric.mod.json") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(id) = value.get("id").and_then(|item| item.as_str()) {
-                return Some(id.to_lowercase());
+                return Some(JarMeta {
+                    id: id.to_lowercase(),
+                    name: value
+                        .get("name")
+                        .and_then(|item| item.as_str())
+                        .map(str::to_string),
+                });
             }
         }
     }
@@ -266,28 +278,53 @@ fn jar_mod_id(path: &Path) -> Option<String> {
                 .and_then(|item| item.get("id"))
                 .and_then(|item| item.as_str())
             {
-                return Some(id.to_lowercase());
+                return Some(JarMeta {
+                    id: id.to_lowercase(),
+                    name: value
+                        .get("metadata")
+                        .and_then(|item| item.get("name"))
+                        .and_then(|item| item.as_str())
+                        .or_else(|| value.get("name").and_then(|item| item.as_str()))
+                        .map(str::to_string),
+                });
             }
         }
     }
     for name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
         if let Some(text) = zip_text(&mut archive, name) {
             let mut in_mods = false;
+            let mut id: Option<String> = None;
+            let mut display: Option<String> = None;
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("[[") {
+                    // 只要第一个 [[mods]] 区段，后面的 [[dependencies]] 也会出现 modId
+                    if in_mods {
+                        break;
+                    }
                     in_mods = trimmed.replace(' ', "") == "[[mods]]";
                     continue;
                 }
                 if in_mods {
-                    if let Some(id) = toml_field(trimmed, "modId") {
-                        return Some(id.to_lowercase());
+                    if id.is_none() {
+                        id = toml_field(trimmed, "modId").map(|value| value.to_lowercase());
+                    }
+                    if display.is_none() {
+                        display = toml_field(trimmed, "displayName");
                     }
                 }
+            }
+            if let Some(id) = id {
+                return Some(JarMeta { id, name: display });
             }
         }
     }
     None
+}
+
+/// 读取 jar 自身的 mod id，用来判断前置是否已经装过。
+fn jar_mod_id(path: &Path) -> Option<String> {
+    jar_meta(path).map(|meta| meta.id)
 }
 
 /// 已安装模组提供的 ID 集合。
@@ -312,10 +349,18 @@ pub fn installed_ids(mods_dir: &Path) -> HashSet<String> {
     set
 }
 
+/// 同一个 mod id 装了多份的详情。
+pub struct DuplicateMod {
+    pub id: String,
+    pub files: Vec<PathBuf>,
+    /// 各 jar 声明的显示名（去重、非空）。
+    /// 出现多个通常意味着同 ID 的不同分支 / 替换版，不能盲目只留一份。
+    pub names: Vec<String>,
+}
+
 /// 同一个 mod id 装了多份 jar（作者换文件名、手动复制都会出现）。
-/// 返回 (mod id, 该 id 下全部 jar 路径)，只包含多于一份的。
-pub fn duplicate_mods(mods_dir: &Path) -> Vec<(String, Vec<std::path::PathBuf>)> {
-    let mut map: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
+pub fn duplicate_mods(mods_dir: &Path) -> Vec<DuplicateMod> {
+    let mut map: std::collections::HashMap<String, Vec<(PathBuf, Option<String>)>> =
         std::collections::HashMap::new();
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return Vec::new();
@@ -329,18 +374,31 @@ pub fn duplicate_mods(mods_dir: &Path) -> Vec<(String, Vec<std::path::PathBuf>)>
         if !name.ends_with(".jar") {
             continue;
         }
-        if let Some(id) = jar_mod_id(&path) {
-            map.entry(id).or_default().push(path);
+        if let Some(meta) = jar_meta(&path) {
+            map.entry(meta.id).or_default().push((path, meta.name));
         }
     }
-    let mut list: Vec<(String, Vec<std::path::PathBuf>)> = map
+    let mut list: Vec<DuplicateMod> = map
         .into_iter()
         .filter(|(_, files)| files.len() > 1)
+        .map(|(id, mut files)| {
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut names: Vec<String> = Vec::new();
+            for (_, name) in &files {
+                if let Some(name) = name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                    if !names.iter().any(|item| item == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            DuplicateMod {
+                id,
+                files: files.into_iter().map(|(path, _)| path).collect(),
+                names,
+            }
+        })
         .collect();
-    for (_, files) in list.iter_mut() {
-        files.sort();
-    }
-    list.sort_by(|a, b| a.0.cmp(&b.0));
+    list.sort_by(|a, b| a.id.cmp(&b.id));
     list
 }
 
@@ -1002,5 +1060,36 @@ mod tests {
 
         assert_eq!(modrinth_slug_from_text("https://example.com/mod/foo"), None);
         assert_eq!(modrinth_slug_from_text(""), None);
+    }
+
+    /// 同一个 mod id 的两个分支（Oculus / Mekalus）要能识别出显示名不同，
+    /// 供启动前检查提示，而不是当成普通重复文件盲目删除
+    #[test]
+    fn duplicate_mods_keep_fork_names() {
+        let dir = std::env::temp_dir().join(format!("docl-dups-{}", uuid::Uuid::new_v4()));
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        for (file, display) in [
+            ("oculus.jar", "Oculus"),
+            ("mekalus.jar", "Mekalus (Oculus)"),
+        ] {
+            let path = mods.join(file);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("META-INF/mods.toml", options).unwrap();
+            std::io::Write::write_all(
+                &mut writer,
+                format!("[[mods]]\nmodId=\"oculus\"\ndisplayName=\"{display}\"\n").as_bytes(),
+            )
+            .unwrap();
+            writer.finish().unwrap();
+        }
+        let duplicates = duplicate_mods(&mods);
+        assert_eq!(duplicates.len(), 1);
+        assert_eq!(duplicates[0].id, "oculus");
+        assert_eq!(duplicates[0].files.len(), 2);
+        assert_eq!(duplicates[0].names.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

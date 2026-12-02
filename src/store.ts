@@ -121,6 +121,8 @@ export const store = reactive({
   /// 任务完成但有文件没下载成功：界面显示「部分完成」而不是「安装失败」
   lastJobPartial: false,
   accountSkin: null as AccountSkin | null,
+  /// 当前账号生效披风的 data URL，给账号页 3D 预览用
+  accountCape: "",
   defaultSkin: "",
   skinLoading: false,
   skinEditorOpen: false,
@@ -151,6 +153,8 @@ export const store = reactive({
   },
   /// 打开设置页时要定位的分类（打开后被设置页消费并清空）
   settingsFocus: null as string | null,
+  /// PCL 式安装向导：选择 MC 版本 + 加载器后一次装好
+  installWizardOpen: false,
   /// 启动次数达到节点时出现的支持提示；点「下次一定」后顺延到下一个节点
   supportPrompt: null as null | { launches: number; nextAt: number },
 });
@@ -315,23 +319,54 @@ export async function loadSelectedSkin() {
   const account = selectedAccount.value;
   if (!account) {
     store.accountSkin = null;
+    store.accountCape = "";
     return;
   }
   store.skinLoading = true;
   try {
-    store.accountSkin = await api.getAccountSkin(account.id);
+    // 披风失败不影响皮肤预览，单独兜底
+    const [skin, cape] = await Promise.all([
+      api.getAccountSkin(account.id),
+      api.accountCapePreview(account.id).catch(() => null),
+    ]);
+    // 请求期间切了账号：旧响应不能覆盖新账号的皮肤
+    if (selectedAccount.value?.id !== account.id) return;
+    store.accountSkin = skin;
+    store.accountCape = cape ?? "";
   } catch {
+    if (selectedAccount.value?.id !== account.id) return;
     store.accountSkin = null;
+    store.accountCape = "";
   } finally {
-    store.skinLoading = false;
+    if (selectedAccount.value?.id === account.id) store.skinLoading = false;
   }
+}
+
+/// 账号列表头像用的完整皮肤：优先走启动器自己的皮肤获取（正版账号走 Mojang，
+/// 网络差时后端还有本地缓存），不再依赖 mc-heads / crafatar 这类第三方站点。
+const avatarSkins = new Map<string, Promise<string>>();
+
+export function accountAvatarSkin(accountId: string): Promise<string> {
+  if (selectedAccount.value?.id === accountId && store.accountSkin?.data_url) {
+    return Promise.resolve(store.accountSkin.data_url);
+  }
+  const cached = avatarSkins.get(accountId);
+  if (cached) return cached;
+  const task = api
+    .getAccountSkin(accountId)
+    .then((skin) => (skin.source === "default" ? "" : skin.data_url))
+    .catch(() => "");
+  avatarSkins.set(accountId, task);
+  // 失败不长期缓存：下次渲染可以重试（成功时才保留整个会话）
+  void task.then((url) => {
+    if (!url) avatarSkins.delete(accountId);
+  });
+  return task;
 }
 
 export async function refreshJava() {
   store.javaList = await api.detectJava();
-}
-
-export async function refreshVersions(force = false) {
+}export async function refreshVersions(force = false) {
   if (store.loadingVersions) return;
   store.loadingVersions = true;
   try {
@@ -822,9 +857,10 @@ export function installVersion(id: string) {
     errorPrefix: "安装失败",
     key: `version:${id}`,
     run: async (jobId) => {
-      await api.installVersion(id, jobId);
+      const installed = await api.installVersion(id, jobId);
       await refreshInstalled();
       await refreshConfig();
+      return installed;
     },
   });
 }
@@ -842,8 +878,9 @@ export function installLoader(
     errorPrefix: "安装失败",
     key: `loader:${versionId}:${loader}`,
     run: async (jobId) => {
+      let installed: InstalledVersion;
       try {
-        await api.installLoader(versionId, loader, loaderVersion, jobId);
+        installed = await api.installLoader(versionId, loader, loaderVersion, jobId);
       } catch (err) {
         // Cleanroom 等自包含加载器缺 Java 时后端返回 NEED_JAVA:<大版本>，
         // 交给统一的 Java 弹窗，不自动重试安装（避免连着两次大下载）
@@ -861,6 +898,7 @@ export function installLoader(
       }
       await refreshInstalled();
       await refreshConfig();
+      return installed;
     },
   });
 }

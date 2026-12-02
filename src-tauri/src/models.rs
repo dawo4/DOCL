@@ -69,7 +69,8 @@ pub struct VersionDetail {
     #[serde(rename = "javaVersion")]
     pub java_version: Option<JavaVersion>,
     pub logging: Option<Logging>,
-    #[serde(rename = "inheritsFrom")]
+    // 自包含清单不能留 "inheritsFrom": null，启动器与外部工具都会把它当成继承
+    #[serde(rename = "inheritsFrom", skip_serializing_if = "Option::is_none")]
     pub inherits_from: Option<String>,
     #[serde(rename = "_docl", default, skip_serializing_if = "Option::is_none")]
     pub docl: Option<DoclMeta>,

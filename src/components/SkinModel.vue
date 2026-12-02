@@ -399,15 +399,18 @@ async function build() {
     try {
       const source = await canvasFromSource(props.cape);
       if (token !== buildToken || disposed || !scene) return;
-      // 披风展开图里正面在 (1,1) 10×16，把它裁出来贴到人物背后
-      const cropped = document.createElement("canvas");
-      cropped.width = 10;
-      cropped.height = 16;
-      const cctx = cropped.getContext("2d");
-      if (cctx) {
-        cctx.imageSmoothingEnabled = false;
-        cctx.drawImage(source, 1, 1, 10, 16, 0, 0, 10, 16);
-        const texture = new THREE.CanvasTexture(cropped);
+      // 披风展开图（64×32）：正面 10×16、背面 10×16，四周还有 1 像素的边
+      const capeFace = (region: [number, number, number, number]) => {
+        const [x, y, width, height] = region;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(source, x, y, width, height, 0, 0, width, height);
+        }
+        const texture = new THREE.CanvasTexture(canvas);
         texture.magFilter = THREE.NearestFilter;
         texture.minFilter = THREE.NearestFilter;
         texture.colorSpace = THREE.SRGBColorSpace;
@@ -418,23 +421,32 @@ async function build() {
           alphaTest: 0.02,
           roughness: 0.95,
           metalness: 0,
-          // 转到背面时也要能看到内侧
-          side: THREE.DoubleSide,
         });
         materials.push(material);
-        const geometry = new THREE.PlaneGeometry(10, 16);
-        // 顶部对齐肩部，向下垂
-        geometry.translate(0, -8, 0);
-        geometries.push(geometry);
-        const holder = new THREE.Group();
-        // 和后背留出一点距离，否则披风看起来像贴在皮肤上的贴纸
-        holder.position.set(0, 24.2, -2.45);
-        // 平面默认朝 +Z，转到 -Z 才是朝外的背面
-        holder.rotation.y = Math.PI;
-        holder.add(new THREE.Mesh(geometry, material));
-        root.add(holder);
-        capeGroup = holder;
-      }
+        return material;
+      };
+      // BoxGeometry 材质顺序：+X / -X / +Y / -Y / +Z / -Z
+      const capeMaterials = [
+        capeFace([11, 1, 1, 16]), // 左侧边
+        capeFace([0, 1, 1, 16]), // 右侧边
+        capeFace([1, 0, 10, 1]), // 上边
+        capeFace([11, 0, 10, 1]), // 下边
+        capeFace([1, 1, 10, 16]), // 外侧
+        capeFace([12, 1, 10, 16]), // 内侧
+      ];
+      // 游戏里的披风是 10×16×1 的薄盒，不是一张平面，侧面才有厚度
+      const geometry = new THREE.BoxGeometry(10, 16, 1);
+      // 顶部对齐肩部，向下垂
+      geometry.translate(0, -8, 0);
+      geometries.push(geometry);
+      const holder = new THREE.Group();
+      // 和后背留出一点距离，否则披风看起来像贴在皮肤上的贴纸
+      holder.position.set(0, 24.2, -2.45);
+      // 平面默认朝 +Z，转到 -Z 才是朝外的背面
+      holder.rotation.y = Math.PI;
+      holder.add(new THREE.Mesh(geometry, capeMaterials));
+      root.add(holder);
+      capeGroup = holder;
     } catch {
       // 披风图加载失败就只显示人物，不影响其它预览
     }
@@ -551,6 +563,16 @@ watch(
   () => [props.skin, props.seed, props.model, props.cape],
   () => {
     void build();
+  }
+);
+
+/// 账号页在披风加载出来后自动转到背面，否则正面看不到披风
+watch(
+  () => props.view,
+  (view) => {
+    if (dragging) return;
+    rotationY = view === "back" ? Math.PI - 0.35 : 0.45;
+    rotationX = 0.05;
   }
 );
 
