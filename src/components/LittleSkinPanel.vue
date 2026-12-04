@@ -8,7 +8,7 @@ import {
   type LittleSkinPlayer,
   type LittleSkinStatus,
 } from "../api";
-import { notify } from "../store";
+import { clearAvatarSkinCache, loadSelectedSkin, notify } from "../store";
 import AppIcon from "./AppIcon.vue";
 import WoodButton from "./WoodButton.vue";
 import WoodInput from "./WoodInput.vue";
@@ -21,6 +21,8 @@ const loading = ref(true);
 const error = ref("");
 const clientId = ref("");
 const clientSecret = ref("");
+/// 已配置后点「重新填写应用凭据」，展开表单而不是断开授权
+const editingApp = ref(false);
 const saving = ref(false);
 const authorizing = ref(false);
 const closet = ref<LittleSkinClosetPage | null>(null);
@@ -92,12 +94,28 @@ async function saveApp() {
   try {
     status.value = await api.littleskinSetApp(clientId.value, clientSecret.value);
     clientSecret.value = "";
+    editingApp.value = false;
     notify("已保存 LittleSkin 应用凭据");
   } catch (err) {
     error.value = String(err);
   } finally {
     saving.value = false;
   }
+}
+
+/// 展开凭据表单；Client ID 预填已保存的值，只改 Secret 时不会作废现有授权
+function startEditApp() {
+  clientId.value = status.value?.client_id ?? "";
+  clientSecret.value = "";
+  error.value = "";
+  editingApp.value = true;
+}
+
+function cancelEditApp() {
+  editingApp.value = false;
+  clientId.value = "";
+  clientSecret.value = "";
+  error.value = "";
 }
 
 async function authorize() {
@@ -138,6 +156,9 @@ async function apply(item: LittleSkinClosetItem) {
   try {
     await api.littleskinApply(player.pid, item.tid);
     notify(`已把「${item.name}」应用到 ${player.name}`);
+    // 站外换肤后账号头像与 3D 预览都要重新取
+    clearAvatarSkinCache();
+    await loadSelectedSkin();
     await loadPlayers();
   } catch (err) {
     error.value = String(err);
@@ -165,7 +186,7 @@ onMounted(loadStatus);
     </div>
 
     <template v-else-if="status">
-      <section v-if="!status.configured" class="setup">
+      <section v-if="!status.configured || editingApp" class="setup">
         <p class="desc">
           LittleSkin 是第三方皮肤站，不属于 DOCL。先在 LittleSkin 创建 OAuth 应用，回调地址填下面这个本地地址，保存后即可授权读取衣柜。
         </p>
@@ -191,7 +212,11 @@ onMounted(loadStatus);
             <WoodInput
               v-model="clientSecret"
               type="password"
-              placeholder="应用详情里的 Client Secret"
+              :placeholder="
+                editingApp && status.configured
+                  ? '留空表示不修改已保存的 Secret'
+                  : '应用详情里的 Client Secret'
+              "
               mono
             />
           </label>
@@ -200,7 +225,19 @@ onMounted(loadStatus);
           <WoodButton variant="primary" size="sm" :disabled="saving" @click="saveApp">
             {{ saving ? "保存中…" : "保存凭据" }}
           </WoodButton>
+          <WoodButton
+            v-if="editingApp"
+            variant="ghost"
+            size="sm"
+            :disabled="saving"
+            @click="cancelEditApp"
+          >
+            取消
+          </WoodButton>
         </div>
+        <p v-if="editingApp" class="muted small">
+          修改 Client ID 会作废当前授权，需要重新在浏览器中授权。
+        </p>
       </section>
 
       <section v-else-if="!status.authorized" class="setup">
@@ -213,7 +250,7 @@ onMounted(loadStatus);
             <AppIcon name="external" :size="14" />
             {{ authorizing ? "等待浏览器完成授权…" : "在浏览器中授权" }}
           </WoodButton>
-          <WoodButton variant="ghost" size="sm" :disabled="authorizing" @click="logout">
+          <WoodButton variant="ghost" size="sm" :disabled="authorizing" @click="startEditApp">
             重新填写应用凭据
           </WoodButton>
         </div>

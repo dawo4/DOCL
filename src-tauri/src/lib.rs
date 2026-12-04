@@ -10,6 +10,7 @@ mod download;
 
 mod dropzone;
 mod favorites;
+mod feedback;
 mod forge_native;
 mod gameopts;
 mod hall;
@@ -229,6 +230,7 @@ pub fn run() {
             commands::support_dismiss,
             commands::support_confirm,
             commands::sponsors_list,
+            commands::feedback_prepare,
             commands::reinstall_loader,
             commands::update_loader,
             commands::delete_version,
@@ -350,6 +352,7 @@ pub fn run() {
             commands::authlib_login,
             commands::authlib_login_select,
             commands::authlib_switch_profile,
+            commands::authlib_switch_profile_password,
             commands::detect_java,
             commands::add_java,
             commands::java_runtime_majors,

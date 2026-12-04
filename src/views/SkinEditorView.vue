@@ -1082,7 +1082,15 @@ const partOptions = [
       </div>
       <div class="row">
         <span class="tag" :class="{ 'tag--grass': isMicrosoft }">
-          {{ docMode === "cape" ? "披风 · 本地编辑" : isMicrosoft ? "微软账号" : "离线账号" }}
+          {{
+            docMode === "cape"
+              ? "披风 · 本地编辑"
+              : account.kind === "microsoft"
+                ? "微软账号"
+                : account.kind === "authlib"
+                  ? "第三方账号"
+                  : "离线账号"
+          }}
         </span>
         <WoodButton class="head-btn" size="sm" @click="resetSkin">
           {{ docMode === "cape" ? "重载披风" : "重置" }}

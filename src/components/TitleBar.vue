@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import AppIcon from "./AppIcon.vue";
+import BrandLogo from "./BrandLogo.vue";
 import IconButton from "./IconButton.vue";
 import { store, type Page } from "../store";
 
@@ -34,10 +35,7 @@ function close() {
 <template>
   <header class="topbar">
     <div class="topbar__brand">
-      <span class="brand__mark" aria-hidden="true">
-        <span class="brand__letter">D</span>
-      </span>
-      <strong class="brand__name">DOCL</strong>
+      <BrandLogo />
     </div>
 
     <nav class="topnav">
@@ -100,53 +98,6 @@ function close() {
   padding-right: 16px;
   border-right: 1px solid var(--line);
   flex-shrink: 0;
-}
-
-/* 品牌标记：苔藓绿到木色的一块铜牌，中间压一个 D */
-.brand__mark {
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  border-radius: 2px;
-  background: linear-gradient(160deg, var(--moss) 0 46%, var(--walnut) 46% 100%);
-  border: 1px solid var(--walnut-deep);
-  box-shadow:
-    0 2px 7px rgba(70, 48, 26, 0.26),
-    0 1px 0 rgba(255, 255, 255, 0.35) inset;
-  position: relative;
-  flex-shrink: 0;
-  transition: transform var(--dur-3) var(--ease-out-expo);
-}
-
-.brand__mark::after {
-  content: "";
-  position: absolute;
-  inset: 4px;
-  border: 1px solid rgba(255, 253, 246, 0.26);
-  border-radius: 4px;
-}
-
-.brand__letter {
-  position: relative;
-  z-index: 1;
-  font-family: var(--font-display);
-  font-size: var(--text-xl);
-  font-weight: 700;
-  line-height: 1;
-  color: #fff8ea;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
-}
-
-.topbar__brand:hover .brand__mark {
-  transform: rotate(-3deg) scale(1.04);
-}
-
-.brand__name {
-  font-family: var(--font-display);
-  font-size: var(--text-xl);
-  letter-spacing: 0.08em;
-  color: var(--walnut-deep);
 }
 
 .topnav {

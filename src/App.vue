@@ -8,6 +8,7 @@ import LogPanel from "./components/LogPanel.vue";
 import CrashDialog from "./components/CrashDialog.vue";
 import DropImportDialog from "./components/DropImportDialog.vue";
 import InstallWizardDialog from "./components/InstallWizardDialog.vue";
+import FeedbackDialog from "./components/FeedbackDialog.vue";
 import SupportDialog from "./components/SupportDialog.vue";
 import AppIcon from "./components/AppIcon.vue";
 import HomeView from "./views/HomeView.vue";
@@ -30,6 +31,7 @@ import {
   launchVersion,
   loadBackground,
   notify,
+  openFeedback,
   repairInstance,
   startupUpdate,
   store,
@@ -250,6 +252,18 @@ async function installJavaFromPrompt() {
 
 const preflightRepairing = ref(false);
 
+/// 把启动前检查的问题带进统一反馈弹窗，正文会自动附上实例与崩溃摘要
+function feedbackPreflight() {
+  const prompt = store.preflightPrompt;
+  if (!prompt) return;
+  const blocking = prompt.issues.find((issue) => issue.blocking);
+  openFeedback({
+    kind: "bug-crash",
+    versionId: prompt.versionId,
+    title: blocking ? `启动失败：${blocking.title}` : "启动前检查问题",
+  });
+}
+
 /// 自检提示里点「仍然启动」
 function retryLaunchAfterPreflight() {
   const retry = store.preflightPrompt?.retry;
@@ -455,6 +469,10 @@ const currentView = computed(() => views[store.page as Page]);
         <WoodButton variant="ghost" size="sm" @click="store.preflightPrompt = null">
           取消
         </WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="feedbackPreflight">
+          <AppIcon name="alert" :size="13" />
+          反馈
+        </WoodButton>
         <WoodButton
           v-if="store.preflightPrompt.issues.some((issue) => issue.fixable)"
           variant="soft"
@@ -503,6 +521,7 @@ const currentView = computed(() => views[store.page as Page]);
 
     <SupportDialog v-if="store.supportPrompt" />
     <InstallWizardDialog v-if="store.installWizardOpen" />
+    <FeedbackDialog v-if="store.feedbackPrompt" />
 
     <Transition name="toast">
       <div v-if="store.toast" class="toast" :class="{ 'toast--err': store.toast.kind === 'err' }">

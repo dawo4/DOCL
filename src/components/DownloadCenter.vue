@@ -8,6 +8,7 @@ import {
   cancelJob,
   clearFinishedJobs,
   dismissJob,
+  openFeedback,
   pauseAllJobs,
   pauseJob,
   resumeAllJobs,
@@ -23,6 +24,12 @@ import { formatBytes, formatDuration, formatSpeed } from "../utils";
 const hovered = ref(false);
 let hoverTimer: number | undefined;
 let hideTimer: number | undefined;
+
+/// 下载失败 / 部分完成时带上任务名生成反馈
+function feedbackJob(job: DownloadJob) {
+  const prefix = job.status === "partial" ? "下载不完整" : "下载失败";
+  openFeedback({ kind: "bug-download", title: `${prefix}：${job.title}` });
+}
 
 const jobs = computed(() => [...store.jobs].sort((a, b) => a.createdAt - b.createdAt));
 const running = computed(() =>
@@ -351,6 +358,14 @@ onBeforeUnmount(() => {
                     @click="retryFailedDownloads(job.id)"
                   >
                     补下失败文件
+                  </WoodButton>
+                  <WoodButton
+                    v-if="job.status === 'failed' || job.status === 'partial'"
+                    variant="ghost"
+                    size="sm"
+                    @click="feedbackJob(job)"
+                  >
+                    反馈
                   </WoodButton>
                   <WoodButton
                     v-if="job.status === 'failed' || job.status === 'cancelled'"
@@ -915,6 +930,8 @@ onBeforeUnmount(() => {
 
 .dl-card__actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: var(--space-3);
 }

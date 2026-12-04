@@ -48,6 +48,7 @@ import {
   notify,
   openCommunity,
   openCrashDialog,
+  openFeedback,
   refreshInstanceMetas,
   reinstallLoader,
   repairInstance,
@@ -923,6 +924,15 @@ const checking = ref(false);
 const checkResult = ref<InstanceCheck | null>(null);
 
 const repairOpen = ref(false);
+
+/// 修复后仍有问题：带上实例与修复摘要打开反馈弹窗
+function feedbackRepair() {
+  openFeedback({
+    kind: "bug-other",
+    versionId: store.instanceId,
+    title: repairProblems.value.length ? "一键修复未能解决问题" : "实例检查结果反馈",
+  });
+}
 const repairing = ref(false);
 const repairResult = ref<RepairReport | null>(null);
 const reinstalling = ref(false);
@@ -3162,6 +3172,10 @@ function launchOrStop() {
           修复历史
         </WoodButton>
         <WoodButton variant="ghost" size="sm" @click="repairOpen = false">关闭</WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="feedbackRepair">
+          <AppIcon name="alert" :size="13" />
+          反馈
+        </WoodButton>
         <WoodButton variant="soft" size="sm" @click="openVersionFolder">
           <AppIcon name="folder" :size="13" />
           打开版本目录

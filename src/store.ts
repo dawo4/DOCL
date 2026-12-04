@@ -67,6 +67,26 @@ export interface DownloadJob {
   notes?: string[];
 }
 
+/// 反馈类型：决定 Markdown 文案与打开哪个 Issue 表单
+export type FeedbackKind =
+  | "bug-crash"
+  | "bug-download"
+  | "bug-other"
+  | "feature"
+  | "optimization"
+  | "question"
+  | "discussion";
+
+export interface FeedbackPrompt {
+  kind: FeedbackKind;
+  /// 崩溃 / 实例相关反馈带上版本，弹窗会附崩溃摘要
+  versionId?: string | null;
+  /// 崩溃页分享日志后带进来的链接
+  logUrl?: string | null;
+  /// 预填标题（GitHub 表单只支持 title，不支持 body）
+  title?: string;
+}
+
 export const store = reactive({
   page: "home" as Page,
   instanceId: null as string | null,
@@ -112,6 +132,8 @@ export const store = reactive({
   crashOpen: false,
   crashVersionId: null as string | null,
   crashExitCode: null as number | null,
+  /// 统一反馈弹窗；null 表示关闭
+  feedbackPrompt: null as FeedbackPrompt | null,
   backgroundUrl: "",
   backgroundPreset: "",
   downloadPanel: "hidden" as "hidden" | "open" | "ball",
@@ -252,9 +274,13 @@ export function openCrashDialog(versionId?: string | null, exitCode: number | nu
   store.crashOpen = true;
 }
 
+/// 打开统一反馈弹窗：环境信息自动整理，用户确认后再复制 / 打开表单。
+export function openFeedback(input: FeedbackPrompt) {
+  store.feedbackPrompt = input;
+}
+
 /// 从版本设置跳到下载页，并带上当前实例的版本与加载器。
-export function openCommunity(
-  kind: string,
+export function openCommunity(  kind: string,
   instanceId: string,
   gameVersion: string,
   loader: string,
@@ -345,6 +371,16 @@ export async function loadSelectedSkin() {
 /// 账号列表头像用的完整皮肤：优先走启动器自己的皮肤获取（正版账号走 Mojang，
 /// 网络差时后端还有本地缓存），不再依赖 mc-heads / crafatar 这类第三方站点。
 const avatarSkins = new Map<string, Promise<string>>();
+
+/// 换角色 / 换肤后清掉头像缓存，下次渲染重新取
+export function invalidateAvatarSkin(accountId: string) {
+  avatarSkins.delete(accountId);
+}
+
+/// 站外换肤（LittleSkin 等）后无法确定具体账号，直接清空整批缓存
+export function clearAvatarSkinCache() {
+  avatarSkins.clear();
+}
 
 export function accountAvatarSkin(accountId: string): Promise<string> {
   if (selectedAccount.value?.id === accountId && store.accountSkin?.data_url) {

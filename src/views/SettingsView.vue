@@ -23,6 +23,7 @@ import defaultProfileHero from "../assets/profile-hero.jpg";
 import afdianLogo from "../assets/icons/afdian.png";
 import { SPONSORS as FALLBACK_SPONSORS, type Sponsor } from "../data/sponsors";
 import AppIcon from "../components/AppIcon.vue";
+import BrandLogo from "../components/BrandLogo.vue";
 import ColorField from "../components/ColorField.vue";
 import IconButton from "../components/IconButton.vue";
 import ThemeEditor from "../components/ThemeEditor.vue";
@@ -37,6 +38,7 @@ import {
   installJava,
   loadBackground,
   notify,
+  openFeedback,
   refreshConfig,
   refreshInstanceMetas,
   refreshInstalled,
@@ -284,7 +286,6 @@ const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
 
 /// 关于页的固定入口；爱发电链接来自作者主页
 const PROJECT_URL = "https://github.com/dawo4/DOCL";
-const FEEDBACK_URL = "https://github.com/dawo4/DOCL/issues/new/choose";
 const AFDIAN_URL = "https://afdian.com/a/dawo4RyOKnmjj";
 
 async function selectTab(tab: SettingsTab) {
@@ -307,6 +308,107 @@ async function loadSponsors() {
 function sponsorInitial(name: string) {
   return Array.from(name)[0] ?? "?";
 }
+
+const LICENSE_URL = "https://github.com/dawo4/DOCL/blob/main/LICENSE";
+
+
+
+/// 特别鸣谢：只列 DOCL 实际使用的项目与服务，没有链接的只作说明
+interface CreditEntry {
+  name: string;
+  author?: string;
+  desc: string;
+  url?: string;
+}
+
+const credits: CreditEntry[] = [
+  {
+    name: "BMCLAPI",
+    author: "bangbang93",
+    desc: "提供 Minecraft 版本清单、资源文件与 Forge / NeoForge 安装器镜像。",
+    url: "https://bmclapi2.bangbang93.com/",
+  },
+  {
+    name: "MCIM",
+    author: "z0z0r4",
+    desc: "提供 CurseForge、Modrinth 的国内镜像与文件代理。",
+    url: "https://mod.mcimirror.top/",
+  },
+  {
+    name: "MC 百科",
+    desc: "提供模组中文名称与资料查询。",
+    url: "https://www.mcmod.cn/",
+  },
+  {
+    name: "重庆大学开源软件镜像站",
+    desc: "提供 BMCLAPI 与 Maven 依赖的 CERNET 镜像分发。",
+    url: "https://mirrors.cernet.edu.cn/",
+  },
+  {
+    name: "EasyTier",
+    desc: "提供陶瓦联机使用的底层网络组件。",
+    url: "https://github.com/EasyTier/EasyTier",
+  },
+  {
+    name: "陶瓦联机",
+    desc: "提供开房、加入房间与联机状态服务。",
+    url: "https://github.com/burningtnt/Terracotta",
+  },
+  {
+    name: "Prism Launcher",
+    desc: "提供微软登录公共应用 ID、LiteLoader 组件清单与实例格式参考。",
+    url: "https://github.com/PrismLauncher/PrismLauncher",
+  },
+  {
+    name: "PCL2",
+    author: "龙腾猫跃",
+    desc: "安装流程与实例组织方式的参考，并支持导入 PCL 实例。",
+    url: "https://github.com/Meloong-Git/PCL",
+  },
+  {
+    name: "Modrinth",
+    desc: "提供模组、整合包与光影等资源。",
+    url: "https://modrinth.com/",
+  },
+  {
+    name: "CurseForge",
+    desc: "提供模组与整合包等资源。",
+    url: "https://www.curseforge.com/minecraft",
+  },
+  {
+    name: "LittleSkin",
+    desc: "提供第三方皮肤站登录与衣柜服务。",
+    url: "https://littleskin.cn/",
+  },
+  {
+    name: "Minecraft 加载器项目",
+    desc: "Forge、NeoForge、Fabric、Quilt、LiteLoader、Cleanroom 提供加载器清单、安装器与运行时。",
+  },
+];
+
+/// 许可与声明
+const notices = [
+  {
+    title: "非官方声明",
+    body: "DOCL 是非官方 Minecraft 启动器，与 Mojang Studios、Microsoft 没有关联，也未获得其背书。Minecraft 的名称、商标与游戏素材归 Mojang Studios 所有。",
+  },
+  {
+    title: "游戏本体与账号",
+    body: "DOCL 不提供游戏本体、账号或付费内容。请使用自己购买的 Java 版账号登录；第三方皮肤站由对应站点独立运营，使用前请自行确认其安全性。",
+  },
+  {
+    title: "第三方内容",
+    body: "模组、整合包、光影、材质与皮肤的版权归各自作者，下载与使用请遵守对应项目的许可与分发规则。DOCL 只提供获取与安装入口。",
+  },
+  {
+    title: "账号与本地数据",
+    body: "配置、账号令牌与实例数据只保存在本机：安装版在 %APPDATA%\\McLauncher，便携版在程序目录下的 data 文件夹。微软令牌使用 Windows DPAPI 加密；DOCL 不上传这些数据，也不包含使用统计或遥测。第三方皮肤站密码仅在登录时用于换取令牌，不会保存。",
+  },
+  {
+    title: "开源组件",
+    body: "DOCL 基于 Tauri、Vue、Three.js 与 Rust 生态构建，各组件的版权与许可归其作者。DOCL 自身按 GNU AGPL-3.0 发布，修改与分发请遵守该许可。",
+  },
+];
 
 const themes = [
   { value: "paper", label: "纸木", colors: ["#f4ebdd", "#6f4224", "#5e7b49"] },
@@ -2438,12 +2540,8 @@ async function removeJava(path: string, source: string) {
         <span class="tag mono">v{{ appVersion || "—" }}</span>
       </div>
 
-      <div class="about-intro">
-        <strong>免费、开源、无广告的 Minecraft 启动器</strong>
-        <span>
-          DOCL 由个人维护，下载与启动不收取任何费用。遇到问题可以在 GitHub 提 Issue，
-          更新说明会写在新版发布页。
-        </span>
+      <div class="about-hero">
+        <BrandLogo :size="64" :gap="16" name-size="30px" />
       </div>
 
       <div class="setting setting--stack">
@@ -2457,13 +2555,13 @@ async function removeJava(path: string, source: string) {
               <AppIcon name="link" :size="14" />
               项目主页
             </WoodButton>
-            <WoodButton variant="soft" size="sm" @click="openExternal(FEEDBACK_URL)">
+            <WoodButton variant="soft" size="sm" @click="openFeedback({ kind: 'bug-other' })">
               <AppIcon name="alert" :size="14" />
               提交反馈
             </WoodButton>
           </div>
           <p class="muted small about-hint">
-            崩溃或启动失败请先在崩溃分析页点「分享日志」或「导出报告」，再把链接 / 文件附进 Issue，定位会快很多。
+            提交时会自动整理版本、系统、Java 与游戏目录等信息，可先预览再复制；崩溃或启动失败请先在崩溃分析页点「分享日志」。
           </p>
         </div>
       </div>
@@ -2511,6 +2609,54 @@ async function removeJava(path: string, source: string) {
           <p v-else class="sponsor-wall__empty">
             赞助墙还空着。愿意支持的话，你的名字会出现在这里。
           </p>
+        </div>
+      </div>
+
+      <div class="about-block">
+        <div class="about-block__head">
+          <strong>特别鸣谢</strong>
+          <span class="about-block__line" />
+        </div>
+        <ul class="credit-list">
+          <li v-for="item in credits" :key="item.name" class="credit">
+            <span class="credit__avatar">{{ sponsorInitial(item.name) }}</span>
+            <div class="credit__body">
+              <strong>
+                {{ item.name }}
+                <span v-if="item.author">· {{ item.author }}</span>
+              </strong>
+              <span>{{ item.desc }}</span>
+            </div>
+            <WoodButton
+              v-if="item.url"
+              variant="soft"
+              size="sm"
+              @click="openExternal(item.url)"
+            >
+              <AppIcon name="external" :size="13" />
+              打开
+            </WoodButton>
+          </li>
+        </ul>
+      </div>
+
+      <div class="about-block">
+        <div class="about-block__head">
+          <strong>许可与声明</strong>
+          <span class="about-block__line" />
+        </div>
+        <div class="notice-list">
+          <article v-for="item in notices" :key="item.title" class="notice">
+            <strong>{{ item.title }}</strong>
+            <p>{{ item.body }}</p>
+          </article>
+        </div>
+
+        <div class="about-links notice-actions">
+          <WoodButton variant="soft" size="sm" @click="openExternal(LICENSE_URL)">
+            <AppIcon name="link" :size="14" />
+            查看 DOCL 许可（AGPL-3.0）
+          </WoodButton>
         </div>
       </div>
     </section>
@@ -2566,25 +2712,48 @@ async function removeJava(path: string, source: string) {
   margin-left: auto;
 }
 
-.about-intro {
+.about-hero {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
+  align-items: center;
+  justify-content: center;
+  height: 108px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
   background: var(--panel-2);
   box-shadow: inset 0 1px 2px rgba(60, 40, 20, 0.06);
 }
 
-.about-intro strong {
-  color: var(--walnut-deep);
-  font-size: var(--text-lg);
+/* 细网格底纹，和方块素材一起组成一段像素带 */
+.about-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--line) 55%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--line) 55%, transparent) 1px, transparent 1px);
+  background-size: 18px 18px;
+  opacity: 0.5;
 }
 
-.about-intro span {
-  color: var(--muted);
-  font-size: var(--text-base);
-  line-height: 1.7;
+.about-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    to right,
+    var(--panel-2) 0%,
+    transparent 12%,
+    transparent 88%,
+    var(--panel-2) 100%
+  );
+}
+
+.about-hero > :deep(.brand) {
+  position: relative;
+  z-index: 1;
 }
 
 .about-links {
@@ -2758,6 +2927,117 @@ async function removeJava(path: string, source: string) {
   font-size: var(--text-sm);
   color: var(--muted);
   line-height: 1.6;
+}
+
+.about-block {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px dashed color-mix(in srgb, var(--line-strong) 62%, transparent);
+}
+
+.about-block__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.about-block__head strong {
+  font-size: var(--text-lg);
+  color: var(--walnut-deep);
+}
+
+.about-block__line {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.credit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.credit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.credit__avatar {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--moss-soft);
+  color: var(--moss);
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+
+.credit__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.credit__body strong {
+  font-size: var(--text-base);
+  color: var(--ink-soft);
+}
+
+.credit__body strong span {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.credit__body > span {
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.notice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.notice {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.notice strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: var(--text-base);
+  color: var(--walnut-deep);
+}
+
+.notice p {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.notice-actions {
+  margin-top: 12px;
 }
 
 .update-panel {

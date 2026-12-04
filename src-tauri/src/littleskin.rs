@@ -89,6 +89,8 @@ pub struct StatusView {
     /// 供界面提示用户在 LittleSkin 应用里填写的回调地址
     pub redirect_uri: String,
     pub scope: String,
+    /// 已保存的 Client ID，重新填写凭据时预填；Client Secret 不返回
+    pub client_id: String,
 }
 
 fn status_now() -> StatusView {
@@ -102,6 +104,7 @@ fn status_now() -> StatusView {
         uid: store.uid,
         redirect_uri: REDIRECT_URI.to_string(),
         scope: SCOPE.to_string(),
+        client_id: store.client_id,
     }
 }
 
@@ -113,11 +116,21 @@ pub fn status() -> StatusView {
 pub fn set_app(client_id: String, client_secret: String) -> Result<StatusView> {
     let client_id = client_id.trim().to_string();
     let client_secret = client_secret.trim().to_string();
-    if client_id.is_empty() || client_secret.is_empty() {
-        bail!("Client ID 和 Client Secret 都不能为空");
+    if client_id.is_empty() {
+        bail!("请填写 Client ID");
     }
     let mut store = load();
-    if store.client_id != client_id {
+    // 首次配置没有旧 Secret 可沿用，下面的「请填写 Client Secret」会给出准确提示
+    let first_time = store.client_id.is_empty();
+    // 重新填写时 Secret 可以留空，沿用已保存的值；但换了 Client ID 必须一起换 Secret
+    let changed_id = !first_time && store.client_id != client_id;
+    if changed_id && client_secret.is_empty() {
+        bail!("更换 Client ID 时请一并填写新的 Client Secret");
+    }
+    if client_secret.is_empty() && store.client_secret.is_empty() {
+        bail!("请填写 Client Secret");
+    }
+    if changed_id {
         store.access_token.clear();
         store.refresh_token.clear();
         store.expires_at = 0;
@@ -125,7 +138,9 @@ pub fn set_app(client_id: String, client_secret: String) -> Result<StatusView> {
         store.uid = 0;
     }
     store.client_id = client_id;
-    store.client_secret = enc(&client_secret)?;
+    if !client_secret.is_empty() {
+        store.client_secret = enc(&client_secret)?;
+    }
     save(&store)?;
     Ok(status_now())
 }

@@ -630,7 +630,7 @@ mod tests {
     use super::{
         alternate_installer_mirror, cernet_installer_mirror, clean_partial_loader_dir,
         context_from, failure_message, liteloader_arguments, loader_version_from_id,
-        official_installer_url, owned_parents,
+        neoforge_matches_game, official_installer_url, owned_parents,
     };
     use crate::models::VersionDetail;
     use std::collections::HashSet;
@@ -655,6 +655,23 @@ mod tests {
 
         let all_existing: HashSet<String> = chain.iter().cloned().collect();
         assert!(owned_parents(&chain, &all_existing, "我的整合包").is_empty());
+    }
+
+    /// 年份版本 26.1 不能误配到 26.1.2 的 NeoForge
+    #[test]
+    fn neoforge_version_matches_game_prefix() {
+        assert!(neoforge_matches_game("21.1.259", "1.21.1"));
+        assert!(!neoforge_matches_game("21.1.259", "1.21"));
+        // 1.21 对应 21.0.x
+        assert!(neoforge_matches_game("21.0.167", "1.21"));
+        assert!(!neoforge_matches_game("21.0.167", "1.21.1"));
+        // beta 只看数字前缀，四段不跨版本误收
+        assert!(neoforge_matches_game("21.1.0-beta", "1.21.1"));
+        assert!(!neoforge_matches_game("21.1.0.5", "1.21.1"));
+        assert!(neoforge_matches_game("26.1.130", "26.1"));
+        assert!(neoforge_matches_game("26.1.2.130", "26.1.2"));
+        assert!(!neoforge_matches_game("26.1.2.130", "26.1"));
+        assert!(!neoforge_matches_game("1.0.0-beta", "26.1"));
     }
 
     /// LiteLoader 的 tweaker 必须排在 Forge 的 FMLTweaker 之后，且不能重复追加
@@ -2088,6 +2105,39 @@ pub(crate) fn neoforge_installer_for(game_version: &str, version: &str) -> (Stri
     )
 }
 
+/// NeoForge 版本号最后一段是构建号，前面部分对应 Minecraft 版本。
+/// 1.x 时代省略了开头的 1.（1.21.1 → 21.1.259），26.x 年份版本保留完整前缀
+/// （26.1 → 26.1.130、26.1.2 → 26.1.2.130）。不能简单用 `26.1.` 前缀，
+/// 否则 26.1 会误配到 26.1.2 的 NeoForge。
+fn neoforge_matches_game(version: &str, game_version: &str) -> bool {
+    // beta / pre 版本形如 21.1.0-beta，比较时只看前面的数字部分
+    let base = version.split('-').next().unwrap_or(version);
+    let parts: Vec<&str> = base.split('.').collect();
+    if parts.len() < 3
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let mc = parts[..parts.len() - 1].join(".");
+    match game_version.strip_prefix("1.") {
+        Some(rest) => {
+            if mc == rest {
+                return true;
+            }
+            // 1.21 的 NeoForge 版本是 21.0.x；只有两段游戏版本才做这个回退，
+            // 避免 1.21.1 误收 21.1.0.x
+            game_version.matches('.').count() == 1
+                && mc
+                    .strip_suffix(".0")
+                    .map(|value| value == rest)
+                    .unwrap_or(false)
+        }
+        None => mc == game_version,
+    }
+}
+
 async fn neoforge_installer(
     client: &reqwest::Client,
     game_version: &str,
@@ -2109,21 +2159,13 @@ async fn neoforge_installer(
         return Ok(neoforge_installer_for(game_version, &short));
     }
 
-    let prefix = game_version
-        .strip_prefix("1.")
-        .unwrap_or(game_version)
-        .to_string();
     let mut versions = fetch_maven_metadata(
         client,
         "net/neoforged/neoforge/maven-metadata.xml",
         "https://maven.neoforged.net/releases/",
     )
     .await?;
-    versions.retain(|v| {
-        v.starts_with(&format!("{prefix}."))
-            && !v.contains('-')
-            && v.split('.').all(|part| part.chars().all(|c| c.is_ascii_digit()))
-    });
+    versions.retain(|v| !v.contains('-') && neoforge_matches_game(v, game_version));
     let pick = versions
         .into_iter()
         .max_by_key(|v| version_key(v))
@@ -2395,10 +2437,6 @@ pub async fn loader_versions(
             .map(|v| v.trim_start_matches("1.20.1-").to_string())
             .collect()
         } else {
-            let prefix = game_version
-                .strip_prefix("1.")
-                .unwrap_or(game_version)
-                .to_string();
             fetch_maven_metadata(
                 client,
                 "net/neoforged/neoforge/maven-metadata.xml",
@@ -2406,11 +2444,7 @@ pub async fn loader_versions(
             )
             .await?
             .into_iter()
-            .filter(|v| {
-                v.starts_with(&format!("{prefix}."))
-                    && !v.contains('-')
-                    && v.split('.').all(|part| part.chars().all(|c| c.is_ascii_digit()))
-            })
+            .filter(|v| !v.contains('-') && neoforge_matches_game(v, game_version))
             .collect()
         };
         versions.sort_by_key(|value| std::cmp::Reverse(version_key(value)));
@@ -3203,6 +3237,13 @@ async fn install_forge_like(
     progress.set_message(format!("正在获取 {loader} 安装器地址…"));
     let (_, url, file_name) = if let Some(version) = requested {
         if loader == "neoforge" {
+            // 指定版本可能来自整合包清单或旧缓存，装错版本会一直卡在
+            // 「安装器目标版本与当前游戏版本不符」，提前拦下
+            if game_version != "1.20.1" && !neoforge_matches_game(version, game_version) {
+                bail!(
+                    "NeoForge {version} 对应的是其他 Minecraft 版本，请为 {game_version} 选择匹配的 NeoForge 版本"
+                );
+            }
             neoforge_installer_for(game_version, version)
         } else {
             forge_installer_for(game_version, version)

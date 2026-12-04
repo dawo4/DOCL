@@ -1,6 +1,6 @@
 {
-  "version": "1.7.7",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.7/DOCL_1.7.7_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.7/DOCL_1.7.7_portable.zip",
-  "notes": "新增 Prism / MultiMC 实例导入：拖入实例压缩包或文件夹即可创建实例，自动安装 Forge / NeoForge / Fabric / Quilt，包内自带 Cleanroom 补丁时也能安装，mods、配置、存档与内存设置原位保留。整合包与 Prism 导入会记录本次新建的依赖，删除实例时不再误删你原有的原版 / 加载器。崩溃分析：Oculus / Embeddium / Rubidium 用户不再被误报 OptiFine 与 Sodium 冲突，只有实际存在冲突模组时才提示。中文路径：启动前检测系统编码无法表示的字符并给出可操作提示，避免 Java 把路径变成 ?。下载：版本清单改为多源竞速并缓存上次成功结果，BMCLAPI 增加备用域名，单个源失败不再导致版本页报错，错误最多列三个源。皮肤：上传失败会保留刷新后的登录令牌，并显示 Mojang 返回原因，减少重新登录。局域网：房间扫描支持多网卡与 VPN 环境，定期重新加入组播。其它：设置新增关于页、爱发电入口与赞助墙，启动 20 次后温和提示支持（可顺延）；新增 PCL 风格问题反馈表单。"
+  "version": "1.7.8",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.8/DOCL_1.7.8_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.8/DOCL_1.7.8_portable.zip",
+  "notes": "新增 PCL 式安装向导：一次选择 Minecraft 版本、加载器与名称即可安装；加载器与原版自动合并为一个自包含版本，版本列表只保留一个条目，删除时一起清理，原版存档、mods、配置与设置都会迁移过来。新增 LiteLoader 1.12.2 支持（可叠加 Forge）与 Prism LiteLoader 组件导入。整合包与 Prism 导入会沿用包内图标，资源页安装还会用项目图标兜底。陶瓦联机显示延迟、版本、人数、MOTD 与在线玩家。皮肤：披风 3D 预览有厚度，账号页可隐藏披风，皮肤库披风页切换后不再空白；第三方皮肤站账号头像与类型标签修正，切换角色遇到令牌绑定会引导重新登录。关于页新增鸣谢、许可声明与统一反馈弹窗，自动整理环境信息并生成可直接粘贴的反馈正文。修复 NeoForge 26.1 版本误配、Oculus 分支误报重复、世界规则未汉化、微软令牌并发刷新失败、EasyTier 防火墙重复授权等问题。赞助权益与留言墙计划顺延到 1.7.9。"
 }

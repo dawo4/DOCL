@@ -1378,6 +1378,31 @@ pub async fn sponsors_list(
     Ok(crate::support::sponsors(&state.client).await)
 }
 
+/// 反馈弹窗的内容：环境信息与可直接粘贴的 Markdown。
+#[derive(serde::Serialize)]
+pub struct FeedbackPrepared {
+    pub context: crate::feedback::FeedbackContext,
+    pub markdown: String,
+}
+
+/// 收集环境信息并生成反馈正文。Java 检测与版本扫描可能较慢，放到阻塞线程。
+#[tauri::command]
+pub async fn feedback_prepare(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    kind: Option<String>,
+    log_url: Option<String>,
+) -> CmdResult<FeedbackPrepared> {
+    let cfg = state.config.lock().unwrap().clone();
+    let kind = kind.unwrap_or_else(|| "bug-other".into());
+    let context =
+        tauri::async_runtime::spawn_blocking(move || crate::feedback::collect(&cfg, version_id.as_deref()))
+            .await
+            .map_err(|error| err(format!("生成反馈信息失败：{error}")))?;
+    let markdown = crate::feedback::build_markdown(&context, &kind, log_url.as_deref());
+    Ok(FeedbackPrepared { context, markdown })
+}
+
 #[tauri::command]
 pub async fn mmc_import(
     app: AppHandle,
@@ -2353,6 +2378,92 @@ pub async fn authlib_login_select(
         selected: login.selected,
         account: Some(account),
     })
+}
+
+/// 令牌已绑定角色、皮肤站拒绝直接切换时，用邮箱密码重新认证后再绑定目标角色。
+#[tauri::command]
+pub async fn authlib_switch_profile_password(
+    state: State<'_, AppState>,
+    account_id: String,
+    profile_id: String,
+    username: String,
+    password: String,
+) -> CmdResult<auth::AccountView> {
+    let account = state
+        .accounts
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|item| item.id == account_id)
+        .cloned()
+        .ok_or_else(|| err("账号不存在"))?;
+    if account.kind != "authlib" {
+        return Err(err("只有第三方账号可以切换角色"));
+    }
+    let root = account
+        .authlib_url
+        .clone()
+        .ok_or_else(|| err("账号缺少认证服务器地址，请重新登录"))?;
+    let profile = account
+        .profiles
+        .iter()
+        .find(|item| item.id == profile_id)
+        .cloned()
+        .ok_or_else(|| err("角色不存在，请重新登录后再切换"))?;
+    if username.trim().is_empty() || password.is_empty() {
+        return Err(err("请填写皮肤站邮箱与密码"));
+    }
+
+    // 认证成功会吊销该账号的旧令牌，必须先把新令牌落盘：
+    // 即使后面绑定角色失败，账号也仍然可用，不会变成必须重新登录
+    let login = authlib::authenticate(&state.client, &root, username.trim(), &password)
+        .await
+        .map_err(err)?;
+    let mut updated = account.clone();
+    updated.name = login.name.clone();
+    updated.uuid = login.uuid.clone();
+    updated.access_token = login.access_token.clone();
+    updated.refresh_token = login.client_token.clone();
+    updated.profiles = login.profiles.clone();
+    persist_authlib_account(&state, &updated)?;
+
+    let already_bound = login
+        .selected
+        .as_ref()
+        .map(|item| item.id == profile.id)
+        .unwrap_or(false);
+    if !already_bound {
+        let bound = authlib::select_profile(
+            &state.client,
+            &root,
+            &login.access_token,
+            &login.client_token,
+            &profile,
+        )
+        .await
+        .map_err(|error| {
+            err(format!(
+                "已重新登录，但未能绑定目标角色：{error}。账号现在使用皮肤站默认角色，可去皮肤站把默认角色改成目标角色后再试"
+            ))
+        })?;
+        updated.name = bound.name;
+        updated.uuid = bound.uuid;
+        updated.access_token = bound.access_token;
+        updated.refresh_token = bound.client_token;
+        // refresh 只返回当前角色，角色列表保留登录时拿到的完整列表，
+        // 否则切换一次后多角色账号会只剩一个角色
+        persist_authlib_account(&state, &updated)?;
+    }
+    Ok(auth::AccountView::from(&updated))
+}
+
+/// 第三方账号更新后写回内存并落盘。
+fn persist_authlib_account(state: &AppState, account: &Account) -> CmdResult<()> {
+    let mut accounts = state.accounts.lock().unwrap();
+    if let Some(slot) = accounts.iter_mut().find(|item| item.id == account.id) {
+        *slot = account.clone();
+    }
+    auth::save_accounts(&accounts).map_err(err)
 }
 
 /// 在已保存的第三方账号里切换角色（不重新输入密码）。

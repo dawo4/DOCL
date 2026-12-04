@@ -2,10 +2,7 @@
 
 详细更新日志按版本归档在 `docs/changelog/`。`update.json` 只保留面向用户的精简发布说明。
 
-## 开发中
-
-- [1.7.8](docs/changelog/1.7.8.md)（开发中）
-
 ## 历史版本
 
+- [1.7.8](docs/changelog/1.7.8.md)
 - 1.7.7 及以前：见 [GitHub Releases](https://github.com/dawo4/DOCL/releases)

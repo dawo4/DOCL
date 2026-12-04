@@ -13,6 +13,7 @@ import {
   beginMsLogin,
   createOffline,
   installCfFile,
+  invalidateAvatarSkin,
   loadSelectedSkin,
   notify,
   refreshAccounts,
@@ -46,6 +47,13 @@ const thirdPickSelected = ref("");
 const thirdPickBusy = ref(false);
 /// 非空表示在已保存的账号里切换角色，为空表示登录后首次选择
 const thirdPickAccount = ref("");
+/// 皮肤站把令牌绑在当前角色上时，直接刷新会被拒绝；这里要求重新输入邮箱密码
+const reloginOpen = ref(false);
+const reloginAccountId = ref("");
+const reloginProfile = ref<AuthlibProfile | null>(null);
+const reloginUser = ref("");
+const reloginPass = ref("");
+const reloginBusy = ref(false);
 
 /// 常用皮肤站预设，点一下填入地址
 const thirdPresets = [
@@ -131,6 +139,7 @@ async function confirmThirdProfile() {
       );
       await refreshAccounts();
       await refreshConfig();
+      invalidateAvatarSkin(account.id);
       thirdPickOpen.value = false;
       notify(`已切换到角色 ${account.name}`);
     } else {
@@ -142,9 +151,64 @@ async function confirmThirdProfile() {
       await finishThirdLogin(result.account.name);
     }
   } catch (err) {
-    notify(String(err), "err");
+    const text = String(err);
+    // 令牌已经绑定到当前角色：皮肤站不允许直接改绑，转为重新登录再选择
+    if (
+      thirdPickAccount.value &&
+      /已被分配|already has a profile/i.test(text)
+    ) {
+      reloginAccountId.value = thirdPickAccount.value;
+      reloginProfile.value =
+        thirdPickProfiles.value.find((item) => item.id === thirdPickSelected.value) ?? null;
+      reloginUser.value = "";
+      reloginPass.value = "";
+      thirdPickOpen.value = false;
+      reloginOpen.value = true;
+      return;
+    }
+    notify(text, "err");
   } finally {
     thirdPickBusy.value = false;
+  }
+}
+
+function closeRelogin() {
+  if (reloginBusy.value) return;
+  reloginOpen.value = false;
+  reloginPass.value = "";
+}
+
+/// 重新登录并把账号绑定到目标角色；账号 id 与皮肤缓存保持不变
+async function submitRelogin() {
+  if (reloginBusy.value || !reloginAccountId.value) return;
+  if (!reloginProfile.value) {
+    notify("目标角色已失效，请关闭后重新选择", "err");
+    reloginOpen.value = false;
+    return;
+  }
+  if (!reloginUser.value.trim() || !reloginPass.value) {
+    notify("请填写皮肤站邮箱与密码", "err");
+    return;
+  }
+  reloginBusy.value = true;
+  try {
+    const account = await api.authlibSwitchProfilePassword(
+      reloginAccountId.value,
+      reloginProfile.value.id,
+      reloginUser.value.trim(),
+      reloginPass.value
+    );
+    // refreshAccounts 内部会重新加载选中账号的皮肤与披风
+    await refreshAccounts();
+    await refreshConfig();
+    invalidateAvatarSkin(account.id);
+    reloginOpen.value = false;
+    reloginPass.value = "";
+    notify(`已切换到角色 ${account.name}`);
+  } catch (err) {
+    notify(String(err), "err");
+  } finally {
+    reloginBusy.value = false;
   }
 }
 
@@ -731,6 +795,39 @@ onMounted(() => {
           @click="confirmThirdProfile"
         >
           {{ thirdPickBusy ? "处理中…" : "使用这个角色" }}
+        </WoodButton>
+      </div>
+    </WoodModal>
+
+    <WoodModal
+      v-if="reloginOpen"
+      title="重新登录并切换角色"
+      :width="440"
+      @close="closeRelogin"
+    >
+      <p class="offline-hint muted">
+        皮肤站不允许把当前令牌直接改绑到角色「{{ reloginProfile?.name || "" }}」。
+        请输入该皮肤站的邮箱与密码，重新登录后会绑定到目标角色。
+      </p>
+      <label class="offline-field">
+        <span class="offline-field__label">邮箱</span>
+        <WoodInput v-model="reloginUser" placeholder="皮肤站登录邮箱" />
+      </label>
+      <label class="offline-field">
+        <span class="offline-field__label">密码</span>
+        <WoodInput
+          v-model="reloginPass"
+          type="password"
+          placeholder="皮肤站密码"
+          @keyup.enter="submitRelogin"
+        />
+      </label>
+      <div class="offline-actions">
+        <WoodButton variant="ghost" :disabled="reloginBusy" @click="closeRelogin">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" sheen :disabled="reloginBusy" @click="submitRelogin">
+          {{ reloginBusy ? "登录中…" : "登录并切换" }}
         </WoodButton>
       </div>
     </WoodModal>

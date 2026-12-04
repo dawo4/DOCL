@@ -40,6 +40,11 @@ function headFromSkin(skin: string): Promise<string> {
   });
 }
 
+/// 微软与第三方皮肤站都能从后端取到皮肤；离线账号没有皮肤来源
+function hasSkinSource(kind: string) {
+  return kind === "microsoft" || kind === "authlib";
+}
+
 // 同一账号换肤后也要重新裁头像，不能只监听 id
 watch(
   () => `${props.account?.id ?? ""}|${props.account?.uuid ?? ""}|${store.accountSkin?.data_url ?? ""}`,
@@ -49,7 +54,7 @@ watch(
     localHead.value = "";
     const token = ++loadToken;
     const account = props.account;
-    if (!account || account.kind !== "microsoft") return;
+    if (!account || !hasSkinSource(account.kind)) return;
     // 启动器自己的皮肤获取失败时（网络差），再退回第三方 CDN
     const skin = await accountAvatarSkin(account.id);
     if (token !== loadToken || !skin) return;
@@ -61,6 +66,7 @@ watch(
 
 const sources = computed(() => {
   const account = props.account;
+  // CDN 只认 Mojang 的 UUID，第三方皮肤站的 UUID 查不到
   if (!account || account.kind !== "microsoft") return [] as string[];
   const size = Math.max(64, Math.round(props.size * 2));
   const uuid = encodeURIComponent(account.uuid);

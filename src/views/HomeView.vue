@@ -58,7 +58,9 @@ const statusLabel = computed(() => {
 
 const accountType = computed(() => {
   if (!account.value) return "未登录";
-  return account.value.kind === "microsoft" ? "微软账号" : "离线账号";
+  if (account.value.kind === "microsoft") return "微软账号";
+  if (account.value.kind === "authlib") return "第三方账号";
+  return "离线账号";
 });
 
 function openGameDir() {

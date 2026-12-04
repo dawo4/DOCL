@@ -477,6 +477,47 @@ export interface PreflightReport {
   issues: PreflightIssue[];
 }
 
+/// 反馈弹窗展示的环境信息
+export interface FeedbackVersion {
+  id: string;
+  display_name: string;
+  game_version: string;
+  loader: string;
+}
+
+export interface FeedbackJava {
+  major: number;
+  path: string;
+  source: string;
+}
+
+export interface FeedbackCrash {
+  headline: string;
+  source_kind: string;
+  game_version: string;
+  loader: string;
+  java_major: number;
+  mod_count: number;
+  matches: string[];
+}
+
+export interface FeedbackContext {
+  launcher_version: string;
+  os: string;
+  arch: string;
+  portable: boolean;
+  game_dir: string;
+  versions: FeedbackVersion[];
+  java: FeedbackJava[];
+  total_memory_mb: number;
+  crash: FeedbackCrash | null;
+}
+
+export interface FeedbackPrepared {
+  context: FeedbackContext;
+  markdown: string;
+}
+
 /// 下载源测速结果
 export interface SourceProbe {
   id: string;
@@ -1082,6 +1123,8 @@ export interface LittleSkinStatus {
   uid: number;
   redirect_uri: string;
   scope: string;
+  /// 已保存的 Client ID，重新填写凭据时预填
+  client_id: string;
 }
 
 export interface LittleSkinClosetItem {
@@ -1426,6 +1469,9 @@ export const api = {
   modpackRetryFile: (sourceJob: string, projectId: number, fileId: number, jobId?: string) =>
     invoke<RetryDownloads>("modpack_retry_file", { sourceJob, projectId, fileId, jobId }),
   playStats: () => invoke<PlayStats>("play_stats"),
+  /// 生成反馈环境信息与可直接粘贴的 Markdown
+  feedbackPrepare: (versionId?: string | null, kind?: string, logUrl?: string | null) =>
+    invoke<FeedbackPrepared>("feedback_prepare", { versionId, kind, logUrl }),
   updateCheck: (url: string) => invoke<UpdateInfo>("update_check", { url }),
   updateDownload: (url: string, version: string) =>
     invoke<string>("update_download", { url, version }),
@@ -1592,6 +1638,19 @@ export const api = {
   /// 在已保存的第三方账号里切换角色
   authlibSwitchProfile: (accountId: string, profileId: string) =>
     invoke<AccountView>("authlib_switch_profile", { accountId, profileId }),
+  /// 令牌已绑定角色时，用邮箱密码重新登录后再切换
+  authlibSwitchProfilePassword: (
+    accountId: string,
+    profileId: string,
+    username: string,
+    password: string
+  ) =>
+    invoke<AccountView>("authlib_switch_profile_password", {
+      accountId,
+      profileId,
+      username,
+      password,
+    }),
   removeAccount: (id: string) => invoke<void>("remove_account", { id }),
   selectAccount: (id: string) => invoke<void>("select_account", { id }),
   getAccountSkin: (accountId: string) =>

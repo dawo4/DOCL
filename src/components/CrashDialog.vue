@@ -11,7 +11,7 @@ import {
   type CrashRuleStatus,
   type RepairPreview,
 } from "../api";
-import { notify, openInstance, repairInstance, store } from "../store";
+import { notify, openFeedback, openInstance, repairInstance, store } from "../store";
 import AppIcon from "./AppIcon.vue";
 import WoodButton from "./WoodButton.vue";
 import WoodModal from "./WoodModal.vue";
@@ -21,6 +21,8 @@ const loading = ref(false);
 const exporting = ref(false);
 const sharing = ref(false);
 const shareConfirmOpen = ref(false);
+/// 本次分享得到的 mclo.gs 链接，用于一键生成反馈正文
+const lastSharedUrl = ref("");
 const repairing = ref(false);
 const error = ref("");
 
@@ -214,6 +216,8 @@ async function load() {
   }
   loading.value = true;
   error.value = "";
+  // 切换实例或重新打开时不能沿用上一次的分享链接
+  lastSharedUrl.value = "";
   void loadRuleStatus();
   try {
     report.value = await api.crashAnalyze(versionId, store.crashExitCode);
@@ -257,6 +261,7 @@ async function shareLog() {
   sharing.value = true;
   try {
     const url = await api.crashShare(versionId);
+    lastSharedUrl.value = url;
     try {
       await navigator.clipboard.writeText(url);
       notify(`分享链接已复制：${url}`);
@@ -268,6 +273,15 @@ async function shareLog() {
   } finally {
     sharing.value = false;
   }
+}
+
+/// 打开统一反馈弹窗，带上实例与本次分享的日志链接
+function openFeedbackDialog() {
+  openFeedback({
+    kind: "bug-crash",
+    versionId: store.crashVersionId,
+    logUrl: lastSharedUrl.value || null,
+  });
 }
 
 /// 一键修复：修清单、补文件、禁用重复与已知不兼容的模组
@@ -660,10 +674,15 @@ onMounted(() => {
             日志目录
           </WoodButton>
           <WoodButton
+            v-if="lastSharedUrl"
             variant="ghost"
             size="sm"
-            @click="openExternal('https://github.com/dawo4/DOCL/issues/new/choose')"
+            @click="openFeedbackDialog"
           >
+            <AppIcon name="alert" :size="13" />
+            生成反馈内容
+          </WoodButton>
+          <WoodButton variant="ghost" size="sm" @click="openFeedbackDialog">
             <AppIcon name="external" :size="13" />
             反馈问题
           </WoodButton>
