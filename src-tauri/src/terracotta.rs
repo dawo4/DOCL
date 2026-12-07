@@ -167,6 +167,18 @@ async fn download_package(
     Err(last_err.unwrap_or_else(|| anyhow!("没有可用的下载地址")))
 }
 
+/// 组件包是固定结构的 tar.gz，直接在内存里解压。
+/// 不再调用系统 `tar`：部分电脑 PATH 里的 tar 来自 Cygwin / BusyBox，
+/// 或者根本没有 tar，下载完成后会卡在「解压失败」。
+fn extract_package(bytes: &[u8], dir: &Path) -> Result<()> {
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .unpack(dir)
+        .with_context(|| format!("解压陶瓦联机组件失败：{}", dir.display()))?;
+    Ok(())
+}
+
 async fn ensure_binary(
     client: &reqwest::Client,
     progress: Option<&Arc<ProgressState>>,
@@ -187,29 +199,23 @@ async fn ensure_binary(
     if let Some(progress) = progress {
         progress.set_message("正在解压陶瓦联机组件…");
     }
-    let pkg = dir.join("terracotta-pkg.tar.gz");
-    std::fs::write(&pkg, &bytes)?;
-
-    let mut tar = Command::new("tar");
-    tar.current_dir(&dir)
-        .args(["-xzf", "terracotta-pkg.tar.gz", "-C", "."])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console(&mut tar);
-    let status = tar.status().context("调用 tar 解压失败")?;
-    if !status.success() {
-        bail!("解压陶瓦联机组件失败");
-    }
+    // 清掉旧版本可能残留的压缩包
+    let _ = std::fs::remove_file(dir.join("terracotta-pkg.tar.gz"));
+    // 把底层原因一并带进提示，用户反馈时能直接看到是权限、磁盘还是压缩包问题
+    extract_package(&bytes, &dir)
+        .map_err(|err| anyhow!("陶瓦联机组件解压失败（{err:#}），请检查磁盘权限或杀毒软件拦截"))?;
 
     let extracted = dir.join(PKG_EXE);
-    if !extracted.exists() {
-        bail!("陶瓦联机组件缺少可执行文件");
+    let meta = std::fs::metadata(&extracted).context("陶瓦联机组件缺少可执行文件")?;
+    if meta.len() < 1024 * 1024 {
+        bail!("陶瓦联机组件不完整，请重试或检查杀毒软件是否拦截了解压");
     }
     if target.exists() {
-        std::fs::remove_file(&target)?;
+        std::fs::remove_file(&target)
+            .context("无法替换旧的陶瓦联机组件，请先退出正在运行的陶瓦联机")?;
     }
-    std::fs::rename(&extracted, &target)?;
-    let _ = std::fs::remove_file(&pkg);
+    std::fs::rename(&extracted, &target)
+        .context("无法替换旧的陶瓦联机组件，请先退出正在运行的陶瓦联机")?;
     Ok(target)
 }
 
@@ -544,6 +550,37 @@ mod tests {
         for (index, prefix) in GH_PROXIES.iter().enumerate() {
             assert_eq!(urls[index + 1], format!("{prefix}{PKG_URL}"));
         }
+    }
+
+    /// 组件包用内置 tar 解析，不能再依赖系统命令
+    #[test]
+    fn extracts_package_without_system_tar() {
+        let dir = std::env::temp_dir().join(format!("docl-tc-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"fake terracotta exe";
+        let mut package = Vec::new();
+        {
+            let encoder =
+                flate2::write::GzEncoder::new(&mut package, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, PKG_EXE, &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        extract_package(&package, &dir).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(PKG_EXE)).unwrap().as_slice(),
+            &payload[..]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

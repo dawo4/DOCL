@@ -21,6 +21,9 @@ import {
 import defaultProfileCard from "../assets/profile-card.jpg";
 import defaultProfileHero from "../assets/profile-hero.jpg";
 import afdianLogo from "../assets/icons/afdian.png";
+import diamondBlock from "../assets/icons/tiers/diamond.png";
+import goldBlock from "../assets/icons/tiers/gold.png";
+import ironBlock from "../assets/icons/tiers/iron.png";
 import { SPONSORS as FALLBACK_SPONSORS, type Sponsor } from "../data/sponsors";
 import AppIcon from "../components/AppIcon.vue";
 import BrandLogo from "../components/BrandLogo.vue";
@@ -290,6 +293,7 @@ const AFDIAN_URL = "https://afdian.com/a/dawo4RyOKnmjj";
 
 async function selectTab(tab: SettingsTab) {
   settingsTab.value = tab;
+  sponsorListOpen.value = false;
   // 赞助墙名单在仓库里维护，进关于页时拉一次最新版本
   if (tab === "about") void loadSponsors();
   await nextTick();
@@ -298,15 +302,102 @@ async function selectTab(tab: SettingsTab) {
 
 /// 赞助墙：优先用远程名单，拉不到或为空时保留内置名单
 const sponsors = ref<Sponsor[]>([...FALLBACK_SPONSORS]);
+const sponsorIndex = ref(0);
+
+/// 上一次随机到的位置，避免连续两次进入关于页看到同一条
+let lastSponsorIndex = -1;
+
+function pickSponsorIndex(total: number) {
+  if (total <= 1) return 0;
+  let index = Math.floor(Math.random() * total);
+  if (index === lastSponsorIndex) index = (index + 1) % total;
+  lastSponsorIndex = index;
+  return index;
+}
 
 async function loadSponsors() {
   const items = await fetchSponsors();
   if (items.length) sponsors.value = items;
+  // 每次进入关于页随机选一条展示；完整名单仍按置顶 → 日期倒序
+  sponsorIndex.value = pickSponsorIndex(sponsors.value.length);
 }
 
 /// 取昵称首字做头像；emoji 由两个 UTF-16 码元组成，不能直接 charAt
 function sponsorInitial(name: string) {
   return Array.from(name)[0] ?? "?";
+}
+
+/// 回声洞式单条卡片：一次只展示一条，置顶优先，其余按时间倒序
+const sponsorListOpen = ref(false);
+
+function sponsorTime(item: Sponsor) {
+  const value = item.date ?? "";
+  // YYYY-MM 补成 YYYY-MM-01，避免 Date.parse 在不同浏览器里解析不一致
+  const normalized = value.length === 7 ? `${value}-01` : value;
+  const time = Date.parse(normalized);
+  return Number.isNaN(time) ? 0 : time;
+}
+
+const sortedSponsors = computed(() =>
+  [...sponsors.value].sort((a, b) => {
+    if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+    return sponsorTime(b) - sponsorTime(a);
+  })
+);
+
+const currentSponsor = computed(
+  () => sortedSponsors.value[sponsorIndex.value] ?? null
+);
+
+function sponsorName(item: Sponsor) {
+  return item.anonymous ? "匿名支持者" : item.name || "支持者";
+}
+
+const TIER_ICONS: Record<string, string> = {
+  iron: ironBlock,
+  gold: goldBlock,
+  diamond: diamondBlock,
+};
+
+function sponsorTierLabel(item: Sponsor) {
+  if (item.tier === "diamond") return "长期支持者";
+  if (item.tier === "gold") return "进阶支持者";
+  if (item.tier === "iron") return "支持者";
+  return "";
+}
+
+function sponsorTierIcon(item: Sponsor) {
+  return item.tier ? TIER_ICONS[item.tier] ?? "" : "";
+}
+
+function nextSponsor() {
+  const total = sortedSponsors.value.length;
+  if (total < 2) return;
+  sponsorIndex.value = (sponsorIndex.value + 1) % total;
+}
+
+function previousSponsor() {
+  const total = sortedSponsors.value.length;
+  if (total < 2) return;
+  sponsorIndex.value = (sponsorIndex.value - 1 + total) % total;
+}
+
+/// 卡片支持键盘切换：Enter / 空格 / 右方向键下一条，左方向键上一条
+function onSponsorKey(event: KeyboardEvent) {
+  switch (event.key) {
+    case "Enter":
+    case " ":
+    case "ArrowRight":
+    case "ArrowDown":
+      event.preventDefault();
+      nextSponsor();
+      break;
+    case "ArrowLeft":
+    case "ArrowUp":
+      event.preventDefault();
+      previousSponsor();
+      break;
+  }
 }
 
 const LICENSE_URL = "https://github.com/dawo4/DOCL/blob/main/LICENSE";
@@ -895,6 +986,7 @@ const javaSources = [
   { value: "temurin", label: "Eclipse Temurin" },
   { value: "zulu", label: "Azul Zulu" },
   { value: "corretto", label: "Amazon Corretto" },
+  { value: "oracle", label: "Oracle JDK" },
 ];
 
 /// 接口读取失败时按各发行版的实际支持范围兜底
@@ -903,6 +995,7 @@ const fallbackMajors: Record<string, number[]> = {
   temurin: [8, 11, 16, 17, 21, 25],
   zulu: [8, 11, 16, 17, 21, 25],
   corretto: [8, 11, 17, 21, 25],
+  oracle: [17, 21, 25],
 };
 
 const javaOptions = ref(
@@ -1676,7 +1769,7 @@ async function removeJava(path: string, source: string) {
       <div class="setting setting--last">
         <div class="setting__label">
           <strong>下载 Java 运行时</strong>
-          <span>官方与常见 OpenJDK 发行版，不影响系统环境</span>
+          <span>官方与常见发行版；Oracle JDK 需遵守 OTN 许可</span>
         </div>
         <div class="setting__control">
           <div class="row">
@@ -2481,6 +2574,13 @@ async function removeJava(path: string, source: string) {
         <AppIcon name="alert" :size="14" />
         {{ updateError }}
         <WoodButton variant="ghost" size="sm" @click="checkUpdate">重试</WoodButton>
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          @click="openFeedback({ kind: 'bug-other', title: '启动器更新失败' })"
+        >
+          反馈
+        </WoodButton>
       </div>
 
       <div v-else-if="updateInfo" class="update-panel">
@@ -2594,18 +2694,56 @@ async function removeJava(path: string, source: string) {
         <div class="sponsor-wall">
           <div class="sponsor-wall__head">
             <strong>赞助墙</strong>
-            <span v-if="sponsors.length">共 {{ sponsors.length }} 位支持者</span>
+            <span v-if="sortedSponsors.length">共 {{ sortedSponsors.length }} 位支持者</span>
           </div>
-          <ul v-if="sponsors.length" class="sponsor-wall__list">
-            <li v-for="(item, index) in sponsors" :key="`${item.name}-${index}`" class="sponsor">
-              <span class="sponsor__avatar">{{ sponsorInitial(item.name) }}</span>
-              <div class="sponsor__text">
-                <strong>{{ item.name }}</strong>
-                <span v-if="item.message">{{ item.message }}</span>
-              </div>
-              <span v-if="item.date" class="sponsor__date mono">{{ item.date }}</span>
-            </li>
-          </ul>
+
+          <div v-if="currentSponsor" class="sponsor-cave-wrap">
+            <button
+              type="button"
+              class="sponsor-cave"
+              @click="nextSponsor"
+              @keydown="onSponsorKey"
+            >
+              <span class="sponsor-cave__body">
+                <span class="sponsor-cave__top">
+                  <strong>{{ sponsorName(currentSponsor) }}</strong>
+                  <span
+                    v-if="sponsorTierLabel(currentSponsor)"
+                    class="sponsor-tier"
+                    :class="`sponsor-tier--${currentSponsor.tier}`"
+                  >
+                    <img
+                      v-if="sponsorTierIcon(currentSponsor)"
+                      :src="sponsorTierIcon(currentSponsor)"
+                      class="sponsor-tier__icon"
+                      alt=""
+                    />
+                    {{ sponsorTierLabel(currentSponsor) }}
+                  </span>
+                  <span v-if="currentSponsor.pinned" class="sponsor-pin">置顶</span>
+                </span>
+                <span class="sponsor-cave__message" aria-live="polite">
+                  {{ currentSponsor.message || "感谢支持。" }}
+                </span>
+                <span class="sponsor-cave__meta">
+                  <span v-if="currentSponsor.date" class="mono">{{ currentSponsor.date }}</span>
+                  <span v-if="sortedSponsors.length > 1" class="sponsor-cave__hint">
+                    点击或按 Enter 换一条
+                  </span>
+                </span>
+              </span>
+            </button>
+            <div class="sponsor-cave__bar">
+              <span>留言由赞助者提供，不代表 DOCL 观点。</span>
+              <button
+                type="button"
+                class="sponsor-cave__all"
+                @click="sponsorListOpen = true"
+              >
+                查看全部 {{ sortedSponsors.length }} 位
+              </button>
+            </div>
+          </div>
           <p v-else class="sponsor-wall__empty">
             赞助墙还空着。愿意支持的话，你的名字会出现在这里。
           </p>
@@ -2670,6 +2808,52 @@ async function removeJava(path: string, source: string) {
       @save="saveTheme"
       @close="themeDialogOpen = false"
     />
+
+    <WoodModal
+      v-if="sponsorListOpen"
+      title="赞助者名单"
+      :width="560"
+      :z-index="130"
+      @close="sponsorListOpen = false"
+    >
+      <div class="sponsor-list">
+        <p class="sponsor-list__hint">
+          共 {{ sortedSponsors.length }} 位支持者 · 置顶在前，其余按时间倒序
+        </p>
+        <ul class="sponsor-list__items">
+          <li
+            v-for="(item, index) in sortedSponsors"
+            :key="`${item.name}-${index}`"
+            class="sponsor"
+          >
+            <div class="sponsor__text">
+              <strong>
+                {{ sponsorName(item) }}
+                <span
+                  v-if="sponsorTierLabel(item)"
+                  class="sponsor-tier"
+                  :class="`sponsor-tier--${item.tier}`"
+                >
+                  <img
+                    v-if="sponsorTierIcon(item)"
+                    :src="sponsorTierIcon(item)"
+                    class="sponsor-tier__icon"
+                    alt=""
+                  />
+                  {{ sponsorTierLabel(item) }}
+                </span>
+                <span v-if="item.pinned" class="sponsor-pin">置顶</span>
+              </strong>
+              <span v-if="item.message">{{ item.message }}</span>
+            </div>
+            <span v-if="item.date" class="sponsor__date mono">{{ item.date }}</span>
+          </li>
+        </ul>
+        <p class="sponsor-list__note">
+          留言由赞助者提供，不代表 DOCL 观点；需要撤回或修改请联系作者。
+        </p>
+      </div>
+    </WoodModal>
   </div>
 </template>
 
@@ -2883,19 +3067,6 @@ async function removeJava(path: string, source: string) {
   background: var(--panel);
 }
 
-.sponsor__avatar {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex-shrink: 0;
-  border: 1px solid var(--line-strong);
-  background: var(--moss-soft);
-  color: var(--moss);
-  font-size: var(--text-sm);
-  font-weight: 700;
-}
-
 .sponsor__text {
   display: flex;
   flex-direction: column;
@@ -2909,7 +3080,7 @@ async function removeJava(path: string, source: string) {
   color: var(--ink-soft);
 }
 
-.sponsor__text span {
+.sponsor__text > span {
   font-size: var(--text-sm);
   color: var(--muted);
   line-height: 1.5;
@@ -2927,6 +3098,190 @@ async function removeJava(path: string, source: string) {
   font-size: var(--text-sm);
   color: var(--muted);
   line-height: 1.6;
+}
+
+/* 回声洞式单条留言卡片 */
+.sponsor-cave-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sponsor-cave {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  height: 150px;
+  padding: 12px;
+  overflow: hidden;
+  text-align: left;
+  font: inherit;
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: var(--panel);
+  cursor: pointer;
+  transition: border-color var(--dur-2) ease, transform var(--dur-2) var(--ease-out-expo),
+    box-shadow var(--dur-2) ease;
+}
+
+.sponsor-cave:hover {
+  border-color: var(--moss);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(40, 28, 16, 0.08);
+}
+
+.sponsor-cave:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--moss) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.sponsor-cave__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sponsor-cave__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sponsor-cave__top strong {
+  font-size: var(--text-lg);
+  color: var(--walnut-deep);
+}
+
+.sponsor-cave__message {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: var(--text-base);
+  color: var(--ink-soft);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.sponsor-cave__meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.sponsor-cave__hint {
+  opacity: 0.8;
+}
+
+.sponsor-cave__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.sponsor-cave__all {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--moss);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sponsor-cave__all:hover {
+  color: var(--walnut);
+}
+
+.sponsor-tier {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.sponsor-tier__icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  image-rendering: pixelated;
+}
+
+.sponsor-tier--iron {
+  border-color: color-mix(in srgb, #8b98a3 55%, var(--line));
+  background: color-mix(in srgb, #8b98a3 12%, transparent);
+  color: #5f6b76;
+}
+
+.sponsor-tier--gold {
+  border-color: color-mix(in srgb, #b8862f 55%, var(--line));
+  background: color-mix(in srgb, #b8862f 12%, transparent);
+  color: #8a6318;
+}
+
+.sponsor-tier--diamond {
+  border-color: color-mix(in srgb, #3aa6b0 55%, var(--line));
+  background: color-mix(in srgb, #3aa6b0 12%, transparent);
+  color: #1f7a83;
+}
+
+.sponsor-pin {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.sponsor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sponsor-list__hint,
+.sponsor-list__note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.sponsor-list__items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: min(56vh, 460px);
+  overflow-y: auto;
+}
+
+.sponsor__text strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .about-block {

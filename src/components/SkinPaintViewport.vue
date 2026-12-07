@@ -51,6 +51,8 @@ const props = withDefaults(
     /// 图层眼睛：隐藏后不显示、也不可拾取
     baseVisible?: boolean;
     overlayVisible?: boolean;
+    /// 披风模式：只构建 10×16×1 的披风盒，用于 3D 绘制
+    cape?: boolean;
     /// 传 null 时铺满父容器
     height?: number | null;
   }>(),
@@ -62,6 +64,7 @@ const props = withDefaults(
     fillWhole: false,
     baseVisible: true,
     overlayVisible: true,
+    cape: false,
   }
 );
 
@@ -77,6 +80,7 @@ interface FaceEntry {
   rect: [number, number, number, number];
   flipX: boolean;
   flipY: boolean;
+  faceName: FaceName;
 }
 
 interface BoxEntry {
@@ -84,6 +88,8 @@ interface BoxEntry {
   mesh: Mesh;
   faces: FaceEntry[];
   materials: MeshStandardMaterial[];
+  /// 披风专用的补边色：侧边透明时用它垫底，箱体厚度才可见
+  edgeColor?: string;
 }
 
 const host = ref<HTMLDivElement | null>(null);
@@ -108,7 +114,14 @@ let docCtx: CanvasRenderingContext2D | null = null;
 let raycaster: Raycaster | null = null;
 let disposed = false;
 const dirty = new Set<string>();
-const orbit = { theta: 0.62, phi: 0.12, radius: 66 };
+/// 披风模式只构建这一块 10×16×1 的盒子
+const CAPE_BOX: BoxSpec = { id: "cape", part: "body", layer: "base", tx: 0, ty: 0, w: 10, h: 16, d: 1 };
+/// 披风模式镜头拉近并略微侧转，先看到外侧与厚度
+const orbit = {
+  theta: props.cape ? 0.55 : 0.62,
+  phi: 0.12,
+  radius: props.cape ? 40 : 66,
+};
 let orbiting = false;
 let painting = false;
 let activePointer = -1;
@@ -131,7 +144,7 @@ function docContext(): CanvasRenderingContext2D | null {
 
 /* ---------- 材质与贴图 ---------- */
 
-function buildBoxEntry(box: BoxSpec, grow: number): Mesh {
+function buildBoxEntry(box: BoxSpec, grow: number, edgeColor?: string): Mesh {
   const faces: FaceEntry[] = [];
   const materials = FACE_BY_GROUP.map((face) => {
     const [rx, ry, rw, rh] = faceRect(box, face);
@@ -158,7 +171,7 @@ function buildBoxEntry(box: BoxSpec, grow: number): Mesh {
       polygonOffsetUnits: overlay ? -1 : 0,
     });
     const { flipX, flipY } = faceFlip(face);
-    faces.push({ ctx, texture, rect: [rx, ry, rw, rh], flipX, flipY });
+    faces.push({ ctx, texture, rect: [rx, ry, rw, rh], flipX, flipY, faceName: face });
     return material;
   });
   const geometry = new THREE.BoxGeometry(box.w + grow, box.h + grow, box.d + grow);
@@ -166,7 +179,7 @@ function buildBoxEntry(box: BoxSpec, grow: number): Mesh {
   const mesh = new THREE.Mesh(geometry, materials);
   mesh.userData = { boxId: box.id, part: box.part, layer: box.layer };
   if (box.layer === "overlay") mesh.renderOrder = 2;
-  entries.push({ box, mesh, faces, materials });
+  entries.push({ box, mesh, faces, materials, edgeColor });
   meshMap.set(mesh, entries[entries.length - 1]);
   redrawBox(box.id);
   return mesh;
@@ -186,6 +199,13 @@ function redrawBox(id: string) {
       face.ctx.scale(face.flipX ? -1 : 1, face.flipY ? -1 : 1);
     }
     face.ctx.drawImage(source, rx, ry, rw, rh, 0, 0, rw, rh);
+    // 披风的侧边/上下边通常没画，补一层底色让厚度可见；只改显示用的面贴图，不动文档像素
+    if (entry.edgeColor && face.faceName !== "front" && face.faceName !== "back") {
+      face.ctx.globalCompositeOperation = "destination-over";
+      face.ctx.fillStyle = entry.edgeColor;
+      face.ctx.fillRect(0, 0, rw, rh);
+      face.ctx.globalCompositeOperation = "source-over";
+    }
     face.texture.needsUpdate = true;
   }
 }
@@ -218,9 +238,50 @@ function disposeScene() {
   legRightGroup = null;
 }
 
+/// 取披风正面的平均色并压暗，作为侧边补底色；空白披风返回 null
+function capeEdgeColor(source: HTMLCanvasElement): string | null {
+  const canvas = document.createElement("canvas");
+  canvas.width = 10;
+  canvas.height = 16;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(source, 1, 1, 10, 16, 0, 0, 10, 16);
+  const data = ctx.getImageData(0, 0, 10, 16).data;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let count = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue;
+    r += data[i];
+    g += data[i + 1];
+    b += data[i + 2];
+    count += 1;
+  }
+  if (!count) return null;
+  return `rgb(${Math.round((r / count) * 0.82)}, ${Math.round((g / count) * 0.82)}, ${Math.round(
+    (b / count) * 0.82
+  )})`;
+}
+
 function buildScene() {
   if (!scene) return;
   disposeScene();
+  if (props.cape) {
+    boxes = [CAPE_BOX];
+    const world = new THREE.Group();
+    // 盒子几何从顶部向下延伸 16 像素，抬高 8 像素让披风居中
+    world.position.y = 8;
+    world.add(
+      buildBoxEntry(CAPE_BOX, 0, props.source ? capeEdgeColor(props.source) ?? undefined : undefined)
+    );
+    worldGroup = world;
+    scene.add(world);
+    refreshPaintable();
+    redrawAll();
+    return;
+  }
   boxes = buildBoxes(props.model === "slim");
   const byId = (id: string) => {
     const box = boxes.find((item) => item.id === id);
@@ -273,8 +334,9 @@ function buildScene() {
 
 function refreshPaintable() {
   for (const entry of entries) {
-    const matchPart = props.part === "all" || entry.box.part === props.part;
-    const active = matchPart && entry.box.layer === props.layer;
+    const active = props.cape
+      ? entry.box.id === "cape"
+      : (props.part === "all" || entry.box.part === props.part) && entry.box.layer === props.layer;
     // 全显时所有部位/图层都不透明；否则非活动部分按透视开关处理
     const solid = active || props.showAll;
     // 图层眼睛关掉后整层不显示，也不参与拾取
@@ -326,6 +388,16 @@ interface Hit {
   y: number;
 }
 
+/// 披风的对称是正面 ↔ 背面，并在面内水平镜像
+function capeMirrorTexel(box: BoxSpec, face: FaceName, x: number, y: number): Hit | null {
+  const [rx, ry, rw, rh] = faceRect(box, face);
+  if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) return null;
+  if (face !== "front" && face !== "back") return null;
+  const target: FaceName = face === "front" ? "back" : "front";
+  const [tx, ty, tw] = faceRect(box, target);
+  return { box, face: target, x: tx + (tw - 1 - (x - rx)), y: ty + (y - ry) };
+}
+
 function hitAt(event: PointerEvent): Hit | null {
   if (!renderer || !camera || !raycaster) return null;
   const rect = renderer.domElement.getBoundingClientRect();
@@ -346,8 +418,9 @@ function hitAt(event: PointerEvent): Hit | null {
     if (!hit.uv || hit.faceIndex == null) continue;
     const entry = meshMap.get(hit.object);
     if (!entry) continue;
-    const active =
-      (props.part === "all" || entry.box.part === props.part) && entry.box.layer === props.layer;
+    const active = props.cape
+      ? entry.box.id === "cape"
+      : (props.part === "all" || entry.box.part === props.part) && entry.box.layer === props.layer;
     // 隐藏的图层不参与拾取；其它部位只是幽灵参考，也不参与
     if (!active || !layerOn(entry.box.layer)) continue;
     const face = FACE_BY_GROUP[Math.floor(hit.faceIndex / 2)];
@@ -370,7 +443,9 @@ function paintAt(hit: Hit) {
   for (const [x, y] of points) {
     stamp(ctx, hit.box, hit.face, x, y);
     if (!props.symmetry) continue;
-    const mirror = mirrorTexel(boxes, hit.box, hit.face, x, y);
+    const mirror = props.cape
+      ? capeMirrorTexel(hit.box, hit.face, x, y)
+      : mirrorTexel(boxes, hit.box, hit.face, x, y);
     if (mirror) stamp(ctx, mirror.box, mirror.face, mirror.x, mirror.y);
   }
   lastPoint = { boxId: hit.box.id, face: hit.face, x: hit.x, y: hit.y };
@@ -395,7 +470,9 @@ function fillAt(hit: Hit) {
   };
   fillRectAt(hit.box, hit.face, hit.x, hit.y);
   if (props.symmetry) {
-    const mirror = mirrorTexel(boxes, hit.box, hit.face, hit.x, hit.y);
+    const mirror = props.cape
+      ? capeMirrorTexel(hit.box, hit.face, hit.x, hit.y)
+      : mirrorTexel(boxes, hit.box, hit.face, hit.x, hit.y);
     if (mirror) fillRectAt(mirror.box, mirror.face, mirror.x, mirror.y);
   }
   flushTextures();

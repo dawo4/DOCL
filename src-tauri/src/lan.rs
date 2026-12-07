@@ -228,6 +228,16 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
         let mut addresses = Vec::new();
         let mut adapter = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !adapter.is_null() {
+            // IfOperStatusUp = 1；断开的 TAP / Wi-Fi Direct 网卡参与组播会返回 10022
+            if (*adapter).OperStatus != 1 {
+                adapter = (*adapter).Next;
+                continue;
+            }
+            // IF_TYPE_SOFTWARE_LOOPBACK = 24；跳过挂在回环上的代理/VPN 地址
+            if (*adapter).IfType == 24 {
+                adapter = (*adapter).Next;
+                continue;
+            }
             let mut unicast = (*adapter).FirstUnicastAddress;
             while !unicast.is_null() {
                 let sockaddr = (*unicast).Address.lpSockaddr;
@@ -236,7 +246,12 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
                     let raw = std::slice::from_raw_parts(sockaddr as *const u8, 16);
                     if u16::from_ne_bytes([raw[0], raw[1]]) == AF_INET {
                         let ip = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
-                        if !ip.is_loopback() && !addresses.contains(&ip) {
+                        // 169.254/16 是 APIPA，0.0.0.0 也不能用于加入组播
+                        if !ip.is_loopback()
+                            && !ip.is_link_local()
+                            && !ip.is_unspecified()
+                            && !addresses.contains(&ip)
+                        {
                             addresses.push(ip);
                         }
                     }
@@ -390,6 +405,7 @@ mod tests {
     fn scans_local_ipv4_interfaces() {
         let addresses = local_ipv4_addresses();
         assert!(addresses.iter().all(|ip| !ip.is_loopback()));
+        assert!(addresses.iter().all(|ip| !ip.is_link_local()));
     }
 
     /// 真实的组播回环：绑定端口、加入组播组后，要能收到同机发到组里的包

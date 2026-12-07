@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 读取 Windows「Internet 选项」里的系统代理，国内直连不到的 API
 /// （CurseForge、部分 Mojang 接口）需要走用户已配置的代理。
@@ -77,21 +79,95 @@ pub fn usable_system_proxy() -> Option<String> {
     system_proxy().filter(|address| proxy_reachable(address))
 }
 
-pub fn client() -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(concat!("DOCL/", env!("CARGO_PKG_VERSION"), " (Minecraft Launcher)"))
-        .connect_timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(16);
+/// 本地服务与国内镜像不走代理
+fn proxy_bypass(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost" | "127.0.0.1" | "::1" | "bmclapi2.bangbang93.com" | "bmclapi.bangbang93.com"
+    )
+}
 
-    if let Some(proxy) = system_proxy().filter(|address| proxy_reachable(address)) {
-        if let Ok(mut proxy) = reqwest::Proxy::all(&proxy) {
-            // 国内镜像与本地服务不需要走代理
-            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(
-                "bmclapi2.bangbang93.com,bmclapi.bangbang93.com,localhost,127.0.0.1",
-            ));
-            builder = builder.proxy(proxy);
+/// 代理可达性缓存：切换 VPN 后系统代理可能变化，每次请求都探测会阻塞，
+/// 这里按地址缓存 10 秒。
+fn proxy_reachable_cached(address: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    static PROBING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(10);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let probing = PROBING.get_or_init(|| Mutex::new(HashSet::new()));
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|map| map.get(address).copied());
+
+    match cached {
+        Some((reachable, checked)) if checked.elapsed() < TTL => reachable,
+        Some((reachable, _)) => {
+            // 缓存过期时返回旧值，同时交给后台线程刷新；
+            // 不能在 reqwest 的同步代理回调里做 DNS/TCP 探测并持锁，否则会阻塞 async worker
+            let should_probe = probing
+                .lock()
+                .map(|mut set| set.insert(address.to_string()))
+                .unwrap_or(false);
+            if should_probe {
+                let address = address.to_string();
+                std::thread::spawn(move || {
+                    let reachable = proxy_reachable(&address);
+                    if let Ok(mut map) = cache.lock() {
+                        map.insert(address.clone(), (reachable, Instant::now()));
+                    }
+                    if let Ok(mut set) = probing.lock() {
+                        set.remove(&address);
+                    }
+                });
+            }
+            reachable
+        }
+        None => {
+            // 首次没有缓存：同步探一次，保证第一批请求能用上代理；之后走后台刷新
+            let reachable = proxy_reachable(address);
+            if let Ok(mut map) = cache.lock() {
+                map.insert(address.to_string(), (reachable, Instant::now()));
+            }
+            reachable
         }
     }
+}
 
-    builder.build().expect("无法创建 HTTP 客户端")
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("DOCL/", env!("CARGO_PKG_VERSION"), " (Minecraft Launcher)"))
+        .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(16)
+        // VPN / 网络切换后旧连接会失效，缩短空闲复用窗口，尽快换新连接
+        .pool_idle_timeout(Duration::from_secs(20))
+        // 每请求读取系统代理：切换 VPN 改变代理端口或开关后无需重启启动器
+        .proxy(reqwest::Proxy::custom(|url| {
+            if proxy_bypass(url.host_str()?) {
+                return None;
+            }
+            let address = system_proxy()?;
+            if !proxy_reachable_cached(&address) {
+                return None;
+            }
+            reqwest::Url::parse(&address).ok()
+        }))
+        .build()
+        .expect("无法创建 HTTP 客户端")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_bypass;
+
+    #[test]
+    fn bypasses_local_and_mirror_hosts() {
+        assert!(proxy_bypass("localhost"));
+        assert!(proxy_bypass("127.0.0.1"));
+        assert!(proxy_bypass("::1"));
+        assert!(proxy_bypass("bmclapi2.bangbang93.com"));
+        assert!(proxy_bypass("bmclapi.bangbang93.com"));
+        assert!(!proxy_bypass("api.github.com"));
+        assert!(!proxy_bypass("cdn.jsdelivr.net"));
+    }
 }

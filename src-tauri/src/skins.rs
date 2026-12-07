@@ -595,14 +595,14 @@ pub async fn upload_skin(
     // 刷新可能轮换 refresh_token：先落盘，避免后续上传失败时新令牌丢失
     auth::persist(&refreshed).context("保存刷新后的登录凭据失败")?;
     let mut response =
-        put_skin(client, &refreshed.access_token, &bytes, model).await?;
+        post_skin(client, &refreshed.access_token, &bytes, model).await?;
     // 本地记录的过期时间可能有偏差，或令牌刚被吊销：强制换一次再试
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         refreshed = auth::refresh_forced(client, &refreshed)
             .await
             .context("登录凭据已失效，请重新登录微软账号")?;
         auth::persist(&refreshed).context("保存刷新后的登录凭据失败")?;
-        response = put_skin(client, &refreshed.access_token, &bytes, model).await?;
+        response = post_skin(client, &refreshed.access_token, &bytes, model).await?;
     }
     let status = response.status();
     if status.is_success() {
@@ -622,7 +622,7 @@ pub async fn upload_skin(
     bail!("{base}：{detail}")
 }
 
-async fn put_skin(
+async fn post_skin(
     client: &reqwest::Client,
     token: &str,
     bytes: &[u8],
@@ -634,8 +634,9 @@ async fn put_skin(
     let form = reqwest::multipart::Form::new()
         .text("variant", model.to_string())
         .part("file", part);
+    // Mojang 的皮肤上传接口要求 POST；用 PUT 会返回 405 Method Not Allowed
     client
-        .put("https://api.minecraftservices.com/minecraft/profile/skins")
+        .post("https://api.minecraftservices.com/minecraft/profile/skins")
         .bearer_auth(token)
         .multipart(form)
         .send()

@@ -64,7 +64,7 @@ const textures: Texture[] = [];
 const materials: Material[] = [];
 const geometries: BufferGeometry[] = [];
 
-let rotationY = props.view === "back" ? Math.PI - 0.35 : 0.45;
+let rotationY = props.view === "back" ? Math.PI - 0.55 : 0.45;
 let rotationX = 0.05;
 let dragging = false;
 let lastX = 0;
@@ -399,18 +399,68 @@ async function build() {
     try {
       const source = await canvasFromSource(props.cape);
       if (token !== buildToken || disposed || !scene) return;
-      // 披风展开图（64×32）：正面 10×16、背面 10×16，四周还有 1 像素的边
-      const capeFace = (region: [number, number, number, number]) => {
+      // 披风展开图（64×32）：正面 10×16、背面 10×16，四周还有 1 像素的边。
+      // 大多数披风不画这圈边，直接用透明像素贴侧面会让箱体看起来像一张纸；
+      // 这里用正面平均色给侧面和上下边补底，3D 预览的厚度才看得出来。
+      const makeCapeFace = (region: [number, number, number, number]) => {
         const [x, y, width, height] = region;
         const canvas = document.createElement("canvas");
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext("2d");
+        let average: [number, number, number] | null = null;
         if (ctx) {
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(source, x, y, width, height, 0, 0, width, height);
+          try {
+            const data = ctx.getImageData(0, 0, width, height).data;
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            let count = 0;
+            for (let i = 0; i < data.length; i += 4) {
+              if (data[i + 3] === 0) continue;
+              r += data[i];
+              g += data[i + 1];
+              b += data[i + 2];
+              count += 1;
+            }
+            if (count) average = [r / count, g / count, b / count];
+          } catch {
+            // 远程披风跨域时画布被污染，读不到像素；下面用中性边色兜底
+            average = null;
+          }
         }
-        const texture = new THREE.CanvasTexture(canvas);
+        return { canvas, average };
+      };
+      const front = makeCapeFace([1, 1, 10, 16]);
+      // 空白披风用半透明中性边色，既能看到厚度，又不会变成一块实心绿板
+      const edgeColor = front.average
+        ? `rgb(${Math.round(front.average[0] * 0.82)}, ${Math.round(
+            front.average[1] * 0.82
+          )}, ${Math.round(front.average[2] * 0.82)})`
+        : "rgba(60, 45, 30, 0.55)";
+      // BoxGeometry 材质顺序：+X / -X / +Y / -Y / +Z / -Z
+      const capeFaces = [
+        makeCapeFace([11, 1, 1, 16]), // 左侧边
+        makeCapeFace([0, 1, 1, 16]), // 右侧边
+        makeCapeFace([1, 0, 10, 1]), // 上边
+        makeCapeFace([11, 0, 10, 1]), // 下边
+        front, // 外侧
+        makeCapeFace([12, 1, 10, 16]), // 内侧
+      ];
+      const capeMaterials = capeFaces.map((face, index) => {
+        // 正反面（4/5）保留原图，其余四边补一层同色底，避免厚度透明
+        if (edgeColor && index !== 4 && index !== 5) {
+          const ctx = face.canvas.getContext("2d");
+          if (ctx) {
+            ctx.globalCompositeOperation = "destination-over";
+            ctx.fillStyle = edgeColor;
+            ctx.fillRect(0, 0, face.canvas.width, face.canvas.height);
+            ctx.globalCompositeOperation = "source-over";
+          }
+        }
+        const texture = new THREE.CanvasTexture(face.canvas);
         texture.magFilter = THREE.NearestFilter;
         texture.minFilter = THREE.NearestFilter;
         texture.colorSpace = THREE.SRGBColorSpace;
@@ -424,16 +474,7 @@ async function build() {
         });
         materials.push(material);
         return material;
-      };
-      // BoxGeometry 材质顺序：+X / -X / +Y / -Y / +Z / -Z
-      const capeMaterials = [
-        capeFace([11, 1, 1, 16]), // 左侧边
-        capeFace([0, 1, 1, 16]), // 右侧边
-        capeFace([1, 0, 10, 1]), // 上边
-        capeFace([11, 0, 10, 1]), // 下边
-        capeFace([1, 1, 10, 16]), // 外侧
-        capeFace([12, 1, 10, 16]), // 内侧
-      ];
+      });
       // 游戏里的披风是 10×16×1 的薄盒，不是一张平面，侧面才有厚度
       const geometry = new THREE.BoxGeometry(10, 16, 1);
       // 顶部对齐肩部，向下垂
@@ -571,7 +612,7 @@ watch(
   () => props.view,
   (view) => {
     if (dragging) return;
-    rotationY = view === "back" ? Math.PI - 0.35 : 0.45;
+    rotationY = view === "back" ? Math.PI - 0.55 : 0.45;
     rotationX = 0.05;
   }
 );

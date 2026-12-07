@@ -117,6 +117,10 @@ export const APRIL_FOOLS_IDS: ReadonlySet<string> = new Set([
   "1.RV-Pre1",
   "20w14infinite",
   "3D Shareware v1.34",
+  "22w13oneBlockAtATime",
+  "23w13a_or_b",
+  "24w14potato",
+  "25w14craftmine",
 ]);
 
 export type VersionFilter = "release" | "snapshot" | "legacy" | "april";

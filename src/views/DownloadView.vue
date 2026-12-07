@@ -4,6 +4,8 @@ import { api, type Favorite, type LoaderOption, type LoaderVersion } from "../ap
 import AppIcon from "../components/AppIcon.vue";
 import DownloadTasks from "../components/DownloadTasks.vue";
 import IconButton from "../components/IconButton.vue";
+import LoaderIcon from "../components/LoaderIcon.vue";
+import VersionIcon from "../components/VersionIcon.vue";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
 import CommunityView from "./CommunityView.vue";
@@ -118,6 +120,21 @@ const detailSummary = computed(() =>
 
 const detailInstalled = computed(
   () => !!store.installed.find((v) => v.id === detailId.value)
+);
+
+/// 版本列表图标：愚人节版优先，其次是快照 / 正式 / 远古
+function versionIconKind(item: { id: string; kind: string }) {
+  if (APRIL_FOOLS_IDS.has(item.id)) return "april";
+  if (item.kind === "snapshot") return "snapshot";
+  if (item.kind === "release") return "release";
+  return "legacy";
+}
+
+const detailIconKind = computed(() =>
+  versionIconKind({
+    id: detailId.value ?? "",
+    kind: detailSummary.value?.kind ?? "release",
+  })
 );
 
 const filtered = computed(() => {
@@ -340,11 +357,14 @@ function launchLoader(id: string | null) {
           </div>
 
           <section class="card card-pad vanilla-row">
-            <div>
-              <div class="section-title">原版客户端</div>
-              <p class="muted small">
-                安装基础版本后，才能在其上添加 Fabric、Quilt 等加载器。
-              </p>
+            <div class="vanilla-row__lead">
+              <VersionIcon :kind="detailIconKind" :size="36" />
+              <div>
+                <div class="section-title">原版客户端</div>
+                <p class="muted small">
+                  安装基础版本后，才能在其上添加 Fabric、Quilt 等加载器。
+                </p>
+              </div>
             </div>
             <div class="row">
               <WoodButton
@@ -395,7 +415,9 @@ function launchLoader(id: string | null) {
                   }"
                   @click="item.supported && toggleLoader(item.loader)"
                 >
-                  <span class="loader-row__badge">{{ item.label.slice(0, 1) }}</span>
+                  <span class="loader-row__badge">
+                    <LoaderIcon :loader="item.loader" :size="32" />
+                  </span>
                   <div class="loader-row__info">
                     <strong>{{ item.label }}</strong>
                     <span>
@@ -533,7 +555,9 @@ function launchLoader(id: string | null) {
                 :style="{ '--i': index }"
                 @click="openDetail(item.id)"
               >
-                <span class="version-row__mark" />
+                <span class="version-row__mark">
+                  <VersionIcon :kind="versionIconKind(item)" :size="32" />
+                </span>
                 <span class="version-row__main">
                   <strong class="version-row__id">{{ item.id }}</strong>
                   <span
@@ -773,6 +797,13 @@ function launchLoader(id: string | null) {
   gap: var(--space-7);
 }
 
+.vanilla-row__lead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
 .loader-panel {
   display: flex;
   flex-direction: column;
@@ -904,11 +935,9 @@ function launchLoader(id: string | null) {
   border-radius: 4px;
   display: grid;
   place-items: center;
-  background: var(--moss-soft);
-  color: var(--moss);
-  font-family: var(--font-display);
-  font-size: var(--text-xl);
-  font-weight: 700;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  overflow: hidden;
   flex-shrink: 0;
 }
 
@@ -1055,7 +1084,7 @@ function launchLoader(id: string | null) {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-6);
-  padding: 11px 14px 11px 18px;
+  padding: 11px 14px 11px 52px;
   border-radius: 0;
   text-align: left;
   color: var(--ink);
@@ -1070,19 +1099,18 @@ function launchLoader(id: string | null) {
 
 .version-row__mark {
   position: absolute;
-  left: 6px;
+  left: 10px;
   top: 50%;
-  width: 5px;
-  height: 5px;
-  border-radius: 0;
-  background: var(--line-strong);
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
   transform: translateY(-50%);
-  transition: background var(--dur-2) ease, transform var(--dur-2) var(--ease-out-expo);
+  transition: transform var(--dur-2) var(--ease-out-expo);
 }
 
 .version-row:hover .version-row__mark {
-  background: var(--moss);
-  transform: translateY(-50%) scale(1.4);
+  transform: translateY(-50%) scale(1.08);
 }
 
 .version-row__main {

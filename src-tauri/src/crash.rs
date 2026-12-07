@@ -1347,6 +1347,23 @@ const RULES: &[Rule] = &[
         category: "mod",
     },
     Rule {
+        id: "jeb-empty-ingredient",
+        title: "Just Enough Breeding 繁殖配方数据错误",
+        summary: "Just Enough Breeding 读到输入材料为空的繁殖配方，反序列化时直接抛异常，客户端在加载配方时崩溃。",
+        patterns: &["has empty input ingredient"],
+        advice: &[
+            "把 Just Enough Breeding 更新到 2.2.0 或更高版本，2.2.0 已修复 Untamed Wilds 土豚等空 tag 配方。",
+            "替换后删除 mods 里的旧版 jar，不要同时保留两个版本。",
+            "如果仍报错，暂时移除 Just Enough Breeding 或对应 Mod 的兼容数据。",
+        ],
+        links: &[(
+            "Just Enough Breeding 版本列表",
+            "https://modrinth.com/mod/justenoughbreeding/versions",
+        )],
+        priority: 88,
+        category: "mod",
+    },
+    Rule {
         id: "ctov-lithostitched",
         title: "CTOV 缺少 Lithostitched",
         summary: "ChoiceTheorem's Overhauled Village 需要 Lithostitched 作为前置。",
@@ -1636,6 +1653,7 @@ fn phase_of(id: &str) -> u8 {
         | "fabric-solution"
         | "fabric-warnings"
         | "duplicate-mod-files"
+        | "jeb-empty-ingredient"
         | "manual-debug-crash" => 2,
         "mixin"
         | "mod-version-mismatch"
@@ -1697,6 +1715,8 @@ fn rule_context_ok(id: &str, lowered: &str) -> bool {
         "ferritecore-neighbor" => &["ferritecore"],
         "geckolib-oculus" => &["geckolib", "oculus"],
         "ctov-lithostitched" => &["ctov", "lithostitched"],
+        // 只认 JEB 的 BreedingRecipe 异常，避免其它配方的同义报错被归因到 JEB
+        "jeb-empty-ingredient" => &["breedingrecipe"],
         "epicfight-addon" => &["epicfight"],
         "modernfix-watchdog" => &["modernfix"],
         "connector-incompatible" => &["connector"],
@@ -2114,6 +2134,26 @@ fn version_chain_contains(cfg: &Config, version_id: &str, keyword: &str) -> bool
         .unwrap_or(false)
 }
 
+/// CTOV 规则只在该装却没装 Lithostitched 时成立。
+/// 崩溃报告和日志的 Mod 列表里本来就会同时出现两者，不能因此判成缺前置；
+/// 但日志若明确报 Lithostitched 缺失（例如装成了 Fabric 分支），仍要保留提示。
+fn drop_installed_dependency_matches(
+    matches: &mut Vec<CrashMatch>,
+    mods: &[ModFile],
+    text: &str,
+) {
+    let lowered = text.to_lowercase();
+    let explicitly_missing = lowered.contains("lithostitched")
+        && (lowered.contains("missing or unsupported mandatory dependencies")
+            || lowered.contains("missing required dependency")
+            || lowered.contains("mod file is missing")
+            || lowered.contains("requires any version of")
+            || lowered.contains("requires version"));
+    if mod_present(mods, &["lithostitched"]) && !explicitly_missing {
+        matches.retain(|item| item.id != "ctov-lithostitched");
+    }
+}
+
 /// 渲染类冲突规则必须能在实例里找到对应 Mod：
 /// Oculus / Iris 的兼容类名里就带 sodium，只看日志会误判成「OptiFine + Sodium 同时安装」。
 fn render_conflict_allowed(
@@ -2402,6 +2442,10 @@ fn expected_java(game_version: &str) -> u32 {
 }
 
 fn build_context(cfg: &Config, version_id: &str) -> CrashContext {
+    // 报告要按实例的实际启动设置计算 Java / 内存；直接读全局配置会把
+    // 实例里单独选的 Java 21 显示成自动选择的 Java 17
+    let effective = crate::instance::apply(cfg, version_id);
+    let cfg = &effective;
     let (game_version, loader) = install_context(cfg, version_id);
     let required = crate::install::resolve_detail(cfg, version_id)
         .map(|merged| merged.detail.required_java())
@@ -2966,9 +3010,12 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
     let needs_render_mods = matches
         .iter()
         .any(|item| item.id == "optifine-sodium" || item.id == "shadersmod-optifine");
+    // CTOV 的「缺 Lithostitched」同样要核对实例，不能只看日志里出现过两个 Mod 名
+    let needs_lithostitched_check = matches.iter().any(|item| item.id == "ctov-lithostitched");
     // 正常退出时不需要扫 mods（读几百个 jar 很慢），也不该给出可疑 Mod
     let mods = if clean_exit
         || (!needs_render_mods
+            && !needs_lithostitched_check
             && packages.is_empty()
             && modules.is_empty()
             && !combined.contains("Suspected Mod"))
@@ -2985,6 +3032,9 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
         matches.retain(|item| {
             render_conflict_allowed(&item.id, has_optifine, has_sodium, has_shadersmod)
         });
+    }
+    if needs_lithostitched_check {
+        drop_installed_dependency_matches(&mut matches, &mods, &combined);
     }
     let mut suspects = locate_by_packages(&mods, &packages);
     if suspects.len() < 3 {
@@ -3575,6 +3625,39 @@ com.mojang.authlib.exceptions.AuthenticationException: Failed to authenticate";
         let matches = matches_in(text);
         assert_eq!(matches[0].id, "loader-incomplete");
         assert_eq!(matches[0].priority, 90);
+    }
+
+    /// JEB 2.1.1 的 Untamed Wilds 土豚配方输入为空，反序列化时直接抛异常
+    #[test]
+    fn detects_just_enough_breeding_empty_ingredient() {
+        let text = "java.lang.IllegalStateException: BreedingRecipe justenoughbreeding:breeding/untamedwilds/aardvark/untamedwilds/aardvark has empty input ingredient.\n\tat com.christofmeg.justenoughbreeding.recipe.BreedingRecipe.validateRequired(BreedingRecipe.java:60)";
+        let matches = matches_in(text);
+        let hit = matches
+            .iter()
+            .find(|item| item.id == "jeb-empty-ingredient")
+            .expect("应命中 JEB 空输入配方规则");
+        assert_eq!(hit.phase, 2);
+        assert!(!hit.evidence.is_empty());
+    }
+
+    /// 已装 Lithostitched 时，CTOV 规则不能因为日志里同时出现两个 Mod 名就误报
+    #[test]
+    fn ctov_rule_is_dropped_when_lithostitched_installed() {
+        let text = "ChoiceTheorem's Overhauled Village |ctov ... \n\t\tlithostitched-forge-1.20.1-1.4.11.jar |Lithostitched |lithostitched";
+        let mut matches = matches_in(text);
+        assert!(matches.iter().any(|item| item.id == "ctov-lithostitched"));
+        let mods = vec![mod_file("lithostitched-forge-1.20.1-1.4.11.jar")];
+        drop_installed_dependency_matches(&mut matches, &mods, text);
+        assert!(matches.iter().all(|item| item.id != "ctov-lithostitched"));
+
+        // 日志明确报缺 Lithostitched（例如装成了错误分支）时，即使找到了 jar 也保留提示
+        let mut missing = matches_in(text);
+        drop_installed_dependency_matches(
+            &mut missing,
+            &mods,
+            "Missing or unsupported mandatory dependencies: lithostitched",
+        );
+        assert!(missing.iter().any(|item| item.id == "ctov-lithostitched"));
     }
 
     /// 游戏没关干净时文件被另一个进程占用

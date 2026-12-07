@@ -2120,13 +2120,12 @@ async fn ensure_vanilla(
     game_version: &str,
     progress: Arc<ProgressState>,
 ) -> Result<()> {
-    if install::list_installed(cfg)
-        .iter()
-        .any(|item| item.id == game_version)
-    {
+    // 只看目录是否存在不够：下载中断可能留下 json 却没有客户端 jar，
+    // 后续 NeoForge 原生安装会报「缺少原版客户端」
+    if install::vanilla_client_ready(cfg, game_version) {
         return Ok(());
     }
-    progress.set_message(format!("正在安装原版 {game_version}…"));
+    progress.set_message(format!("正在补全原版 {game_version}…"));
     install::install_version(app, client, cfg, game_version, progress).await?;
     Ok(())
 }

@@ -12,6 +12,7 @@ import {
   type GameOptionsPreset,
   type PackUpdatePreview,
   type InstanceCheck,
+  type InstanceComponent,
   type ConfigEntry,
   type InstanceFile,
   type InstanceInfo,
@@ -36,6 +37,7 @@ const ConfigCodeEditor = defineAsyncComponent(
 );
 import IconButton from "../components/IconButton.vue";
 import InstanceGlyph from "../components/InstanceGlyph.vue";
+import LoaderIcon from "../components/LoaderIcon.vue";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
 import WoodModal from "../components/WoodModal.vue";
@@ -49,12 +51,16 @@ import {
   openCommunity,
   openCrashDialog,
   openFeedback,
+  openInstance,
   refreshInstanceMetas,
+  refreshVersions,
   reinstallLoader,
+  removeLoader,
   repairInstance,
   restoreRepairBackup,
   stopGame,
   store,
+  updateGameVersion,
   updateLoader,
   updateModpack,
 } from "../store";
@@ -68,6 +74,7 @@ import {
 
 type Tab =
   | "overview"
+  | "components"
   | "launch"
   | "gameopts"
   | "mods"
@@ -81,6 +88,7 @@ type Tab =
 
 const tabs: { key: Tab; label: string; icon: string }[] = [
   { key: "overview", label: "概览", icon: "cube" },
+  { key: "components", label: "自动安装", icon: "package" },
   { key: "launch", label: "启动设置", icon: "settings" },
   { key: "mods", label: "Mod", icon: "grid" },
   { key: "resourcepacks", label: "资源包", icon: "image" },
@@ -621,6 +629,7 @@ async function loadAll() {
     updateError.value = "";
     projectionMods.value = null;
     applyForm(detail);
+    if (tab.value === "components") void loadComponents();
   } catch (err) {
     notify(`读取版本信息失败：${String(err)}`, "err");
     store.page = "versions";
@@ -1004,6 +1013,7 @@ async function reinstallCurrentLoader() {
     if (done) {
       repairOpen.value = false;
       await refreshFiles();
+      if (tab.value === "components") void loadComponents();
     }
   } finally {
     reinstalling.value = false;
@@ -1017,16 +1027,92 @@ const loaderUpdateError = ref("");
 const loaderUpdateTarget = ref("");
 const loaderUpdateVersions = ref<LoaderVersion[]>([]);
 const updatingLoader = ref(false);
+/// 列表已按版本倒序：第一条是最新，recommended 是加载器推荐的稳定版
+const latestLoaderVersion = computed(() => loaderUpdateVersions.value[0]?.version ?? "");
+const recommendedLoaderVersion = computed(
+  () => loaderUpdateVersions.value.find((item) => item.recommended)?.version ?? ""
+);
 /// 版本列表按「游戏版本:加载器」缓存，切换实例后不会串用
 const loaderUpdateKey = ref("");
 
-// 切换实例时关掉更新弹窗，避免把 A 实例的选择应用到 B 实例
+/// 自动安装页：组件列表只读本地信息，不联网
+const components = ref<InstanceComponent[]>([]);
+const componentsLoading = ref(false);
+/// 快速切换实例时只认最后一次组件请求
+let componentsToken = 0;
+const isGameRunning = computed(
+  () => store.gameRunning && store.runningVersionId === store.instanceId
+);
+
+/// 只有普通原版 / Forge 系 / Fabric 系实例支持切换游戏版本
+const canUpdateGameVersion = computed(() => {
+  const value = info.value;
+  if (!value || value.category === "modpack") return false;
+  return ["", "vanilla", "forge", "neoforge", "fabric", "quilt"].includes(value.loader);
+});
+
+/// 更新 Minecraft 版本：新建实例并迁移内容
+const gameUpdateOpen = ref(false);
+const gameUpdateTarget = ref("");
+const gameUpdateQuery = ref("");
+const gameUpdateBusy = ref(false);
+const gameUpdateLoading = ref(false);
+const gameUpdateVersions = computed(() => {
+  const keyword = gameUpdateQuery.value.trim().toLowerCase();
+  return store.versions
+    .filter((item) => item.kind === "release" && item.id !== info.value?.game_version)
+    .filter((item) => !keyword || item.id.toLowerCase().includes(keyword))
+    .slice(0, 80);
+});
+
+// 切换实例时关掉更新弹窗并清空组件，避免把 A 实例的选择应用到 B 实例
 watch(
   () => store.instanceId,
   () => {
     loaderUpdateOpen.value = false;
+    gameUpdateOpen.value = false;
+    gameUpdateTarget.value = "";
+    gameUpdateQuery.value = "";
+    componentsToken += 1;
+    components.value = [];
+    if (tab.value === "components") void loadComponents();
   }
 );
+
+watch(tab, (value) => {
+  if (value === "components") void loadComponents();
+});
+
+async function loadComponents() {
+  const versionId = store.instanceId;
+  if (!versionId) return;
+  // 快速切换实例时只认最后一次请求
+  const token = ++componentsToken;
+  componentsLoading.value = true;
+  try {
+    const list = await api.instanceComponents(versionId);
+    if (token === componentsToken) components.value = list;
+  } catch (err) {
+    if (token === componentsToken) {
+      components.value = [];
+      notify(`读取组件信息失败：${String(err)}`, "err");
+    }
+  } finally {
+    if (token === componentsToken) componentsLoading.value = false;
+  }
+}
+
+function componentStatusLabel(status: string) {
+  const labels: Record<string, string> = {
+    ok: "已安装",
+    managed: "整合包管理",
+    incompatible: "不兼容",
+    unsupported: "暂不支持",
+    missing: "未安装",
+    available: "可叠加",
+  };
+  return labels[status] ?? status;
+}
 
 async function openLoaderUpdate() {
   const value = info.value;
@@ -1075,6 +1161,60 @@ async function applyLoaderUpdate() {
     }
   } finally {
     updatingLoader.value = false;
+  }
+}
+
+/// 更新 Minecraft 版本：先选目标版本，再走「新建实例 + 迁移内容」
+async function openGameUpdate() {
+  if (!info.value || isGameRunning.value || !canUpdateGameVersion.value) return;
+  gameUpdateOpen.value = true;
+  gameUpdateTarget.value = "";
+  gameUpdateQuery.value = "";
+  if (!store.versions.length) {
+    gameUpdateLoading.value = true;
+    try {
+      await refreshVersions();
+    } finally {
+      gameUpdateLoading.value = false;
+    }
+  }
+}
+
+/// 移除加载器：转为原版实例，保留 mods / 存档 / 配置
+async function removeCurrentLoader() {
+  const versionId = store.instanceId;
+  if (!versionId || isGameRunning.value) {
+    notify("请先关闭游戏，再移除加载器", "err");
+    return;
+  }
+  const ok = await confirm(
+    "会移除当前加载器并转为原版，mods、存档与配置保留；依赖加载器的 mods 将无法加载。继续吗？",
+    { title: "移除加载器", kind: "warning" }
+  );
+  if (!ok) return;
+  const done = await removeLoader(versionId);
+  if (done) {
+    await loadAll();
+    if (tab.value === "components") void loadComponents();
+  }
+}
+
+async function applyGameUpdate() {
+  const versionId = store.instanceId;
+  if (!versionId || !gameUpdateTarget.value || gameUpdateBusy.value) return;
+  if (isGameRunning.value) {
+    notify("请先关闭游戏，再更新 Minecraft 版本", "err");
+    return;
+  }
+  gameUpdateBusy.value = true;
+  try {
+    const created = await updateGameVersion(versionId, gameUpdateTarget.value);
+    if (!created) return;
+    gameUpdateOpen.value = false;
+    notify(`已创建 Minecraft ${gameUpdateTarget.value} 实例，原实例保留`);
+    openInstance(created);
+  } finally {
+    gameUpdateBusy.value = false;
   }
 }
 
@@ -1803,6 +1943,7 @@ async function applyPackUpdate() {
     packUpdateOpen.value = false;
     if (!result) return;
     await refreshFiles();
+    if (tab.value === "components") void loadComponents();
     const parts: string[] = [];
     if (result.downloaded) parts.push(`更新 ${result.downloaded} 个文件`);
     if (result.removed) parts.push(`删除 ${result.removed} 个旧文件`);
@@ -2133,6 +2274,102 @@ function launchOrStop() {
             </div>
           </section>
         </template>
+
+        <!-- 自动安装 / 组件 -->
+        <section v-else-if="tab === 'components'" class="card card-pad group reveal">
+          <div class="group-head">
+            <div class="group-titles">
+              <div class="section-title">自动安装</div>
+            </div>
+            <span class="group-line" />
+          </div>
+
+          <p class="muted small">
+            这里管理当前实例的组件；安装新的加载器实例请到下载页，各实例互相隔离。
+          </p>
+
+          <p v-if="componentsLoading" class="component-loading muted small">正在读取组件…</p>
+          <ul v-else class="component-list">
+            <li
+              v-for="item in components"
+              :key="item.id"
+              class="component"
+              :class="`component--${item.status}`"
+            >
+              <span class="component__icon">
+                <LoaderIcon
+                  :loader="item.kind === 'minecraft' ? 'minecraft' : item.id"
+                  :size="32"
+                />
+              </span>
+              <div class="component__body">
+                <div class="component__title">
+                  <strong>{{ item.label }}</strong>
+                  <span v-if="item.version" class="component__version mono">{{ item.version }}</span>
+                  <span class="component__state">
+                    {{ item.kind === "minecraft" ? "当前版本" : componentStatusLabel(item.status) }}
+                  </span>
+                </div>
+                <p v-if="item.note" class="component__note">{{ item.note }}</p>
+              </div>
+              <div class="component__actions">
+                <WoodButton
+                  v-if="item.action === 'update'"
+                  variant="soft"
+                  size="sm"
+                  :disabled="updatingLoader || isGameRunning"
+                  @click="openLoaderUpdate"
+                >
+                  更新
+                </WoodButton>
+                <WoodButton
+                  v-if="item.kind === 'loader' && item.action === 'update'"
+                  variant="ghost"
+                  size="sm"
+                  :disabled="isGameRunning || updatingLoader"
+                  @click="removeCurrentLoader"
+                >
+                  移除加载器
+                </WoodButton>
+                <WoodButton
+                  v-if="item.action === 'update_pack'"
+                  variant="soft"
+                  size="sm"
+                  :disabled="packUpdateBusy || isGameRunning"
+                  @click="openPackUpdate"
+                >
+                  更新整合包
+                </WoodButton>
+                <WoodButton
+                  v-if="item.kind === 'minecraft' && canUpdateGameVersion"
+                  variant="soft"
+                  size="sm"
+                  :disabled="isGameRunning || gameUpdateBusy"
+                  @click="openGameUpdate"
+                >
+                  更新版本
+                </WoodButton>
+                <WoodButton
+                  v-if="item.action === 'recheck'"
+                  variant="ghost"
+                  size="sm"
+                  :disabled="checking"
+                  @click="runSelfCheck"
+                >
+                  校验文件
+                </WoodButton>
+                <WoodButton
+                  v-if="item.status === 'missing'"
+                  variant="soft"
+                  size="sm"
+                  @click="store.page = 'download'"
+                >
+                  去下载页
+                </WoodButton>
+              </div>
+            </li>
+          </ul>
+        </section>
 
         <!-- 启动设置 -->
         <section v-else-if="tab === 'launch'" class="card card-pad group reveal">
@@ -2690,6 +2927,17 @@ function launchOrStop() {
             <WoodButton variant="ghost" size="sm" @click="checkModUpdates">
               重试
             </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              @click="openFeedback({
+                kind: 'bug-other',
+                versionId: store.instanceId,
+                title: 'Mod 更新检查失败',
+              })"
+            >
+              反馈
+            </WoodButton>
           </div>
           <div v-else-if="tab === 'mods' && modUpdates" class="update-panel">
             <header class="update-panel__head">
@@ -3194,6 +3442,14 @@ function launchOrStop() {
           当前 {{ loaderLabel }} {{ info?.loader_version || "未知" }} · 游戏版本
           {{ info?.game_version }}
         </p>
+        <p
+          v-if="!loaderUpdateLoading && loaderUpdateVersions.length"
+          class="muted small"
+        >
+          <template v-if="latestLoaderVersion">最新 {{ latestLoaderVersion }}</template>
+          <template v-if="recommendedLoaderVersion"> · 推荐 {{ recommendedLoaderVersion }}</template>
+          <template v-if="info?.loader_version === latestLoaderVersion"> （已是最新）</template>
+        </p>
         <p v-if="loaderUpdateLoading" class="muted small">正在获取可用版本…</p>
         <div v-else-if="loaderUpdateError" class="state state--error state--inline">
           <span class="state__icon"><AppIcon name="alert" :size="16" /></span>
@@ -3203,6 +3459,17 @@ function launchOrStop() {
             <div class="state__actions">
               <WoodButton variant="soft" size="sm" @click="loaderUpdateVersions = []; openLoaderUpdate()">
                 重试
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                @click="openFeedback({
+                  kind: 'bug-other',
+                  versionId: store.instanceId,
+                  title: '加载器版本列表读取失败',
+                })"
+              >
+                反馈
               </WoodButton>
             </div>
           </div>
@@ -3220,11 +3487,13 @@ function launchOrStop() {
           >
             <span class="mono">{{ version.version }}</span>
             <span v-if="version.version === info?.loader_version" class="tag">当前</span>
+            <span v-else-if="version.version === latestLoaderVersion" class="tag tag--grass">最新</span>
             <span v-else-if="version.recommended" class="tag tag--grass">推荐</span>
           </button>
         </div>
         <p class="muted small">
           更新只替换加载器清单与相关库，mods、存档和配置都保留；新加载器可能与旧模组不兼容。
+          更新前会备份当前版本，失败自动还原，只保留最近 1 份备份。
         </p>
       </div>
       <template #footer>
@@ -3240,6 +3509,54 @@ function launchOrStop() {
           @click="applyLoaderUpdate"
         >
           {{ updatingLoader ? "正在更新…" : "更新到此版本" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="gameUpdateOpen"
+      title="更新 Minecraft 版本"
+      :width="520"
+      @close="gameUpdateOpen = false"
+    >
+      <div class="check-body">
+        <p class="muted small">
+          当前：Minecraft {{ info?.game_version }} · {{ loaderLabel }}
+          {{ info?.loader_version || "" }}
+        </p>
+        <p class="muted small">
+          会新建一个目标版本实例，并复制 mods、存档、配置、资源包与光影；原实例保留，可随时切回。
+        </p>
+        <WoodInput
+          v-model="gameUpdateQuery"
+          placeholder="搜索目标版本，例如 1.21 / 1.20.1"
+        />
+        <p v-if="gameUpdateLoading" class="muted small">正在准备版本列表…</p>
+        <div v-else-if="gameUpdateVersions.length" class="loader-update game-update__list">
+          <button
+            v-for="item in gameUpdateVersions"
+            :key="item.id"
+            class="loader-update__item"
+            :class="{ 'loader-update__item--active': gameUpdateTarget === item.id }"
+            @click="gameUpdateTarget = item.id"
+          >
+            <span class="mono">{{ item.id }}</span>
+          </button>
+        </div>
+        <p v-else class="muted small">没有匹配的正式版。</p>
+        <p class="muted small">
+          新版本可能需要不同的 Java；mods 未必兼容，升级后请先测试。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="gameUpdateOpen = false">取消</WoodButton>
+        <WoodButton
+          variant="primary"
+          size="sm"
+          :disabled="gameUpdateBusy || !gameUpdateTarget"
+          @click="applyGameUpdate"
+        >
+          {{ gameUpdateBusy ? "正在创建…" : "创建新实例" }}
         </WoodButton>
       </template>
     </WoodModal>
@@ -5209,6 +5526,127 @@ function launchOrStop() {
   outline: none;
   border-color: var(--moss);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--moss) 20%, transparent);
+}
+
+/* 自动安装 / 组件页 */
+.component-loading {
+  padding: 20px 0;
+}
+
+.component-list {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.component {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+}
+
+.component__icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink-soft);
+}
+
+.component__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.component__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.component__version {
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.component__state {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.component__note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.component__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.component--ok .component__state {
+  border-color: color-mix(in srgb, var(--moss) 35%, var(--line));
+  background: var(--moss-soft);
+  color: var(--moss);
+}
+
+.component--available .component__state {
+  border-color: color-mix(in srgb, var(--moss) 30%, var(--line));
+  color: var(--moss);
+}
+
+.component--managed .component__state {
+  border-color: color-mix(in srgb, var(--amber) 40%, var(--line));
+  background: color-mix(in srgb, var(--amber) 14%, var(--panel));
+  color: var(--walnut);
+}
+
+.component--incompatible,
+.component--unsupported {
+  opacity: 0.62;
+}
+
+.component--missing {
+  border-style: dashed;
+}
+
+.game-update__list {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+@media (max-width: 720px) {
+  .component {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .component__actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
 }
 
 @media (max-width: 900px) {

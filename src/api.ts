@@ -333,6 +333,19 @@ export interface InstanceContext {
   loader: string;
 }
 
+/// 实例组件页的一行：Minecraft、当前加载器或其他加载器的兼容状态
+export interface InstanceComponent {
+  id: string;
+  label: string;
+  kind: "minecraft" | "loader" | string;
+  version: string;
+  /// ok / managed / incompatible / unsupported / missing / available
+  status: string;
+  note: string;
+  /// update / update_pack / recheck / none
+  action: string;
+}
+
 export interface BrokenFile {
   kind: string;
   name: string;
@@ -1025,6 +1038,9 @@ export interface SponsorItem {
   name: string;
   message: string;
   date: string;
+  tier: "iron" | "gold" | "diamond" | "";
+  pinned: boolean;
+  anonymous: boolean;
 }
 
 export interface SponsorsView {
@@ -1356,8 +1372,17 @@ export const api = {
     invoke<InstalledVersion>("reinstall_loader", { versionId, jobId }),
   updateLoader: (versionId: string, loaderVersion?: string, jobId?: string) =>
     invoke<InstalledVersion>("update_loader", { versionId, loaderVersion, jobId }),
+  /// 移除加载器并转为原版，保留 mods / 存档 / 配置
+  removeLoader: (versionId: string, jobId?: string) =>
+    invoke<InstalledVersion>("remove_loader", { versionId, jobId }),
+  /// 新建目标 Minecraft 版本实例并迁移内容，旧实例保留
+  updateGameVersion: (versionId: string, gameVersion: string, jobId?: string) =>
+    invoke<InstalledVersion>("update_game_version", { versionId, gameVersion, jobId }),
   instanceContext: (versionId: string) =>
     invoke<InstanceContext>("instance_context", { versionId }),
+  /// 实例组件列表；只读本地信息，不发起网络请求
+  instanceComponents: (versionId: string) =>
+    invoke<InstanceComponent[]>("instance_components", { versionId }),
   checkInstanceFiles: (versionId: string) =>
     invoke<InstanceCheck>("check_instance_files", { versionId }),
   repairInstance: (versionId: string, options?: RepairOptions, jobId?: string) =>

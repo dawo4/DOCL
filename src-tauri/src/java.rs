@@ -315,7 +315,7 @@ pub fn detect(cfg: &Config) -> Vec<JavaInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_vendor, pick_for_major, pick_runtime_component, JavaInfo};
+    use super::{detect_vendor, pick_for_major, pick_runtime_component, vendor_majors, JavaInfo};
     use crate::models::{RuntimeEntry, RuntimeManifestRef, RuntimeVersion};
 
     fn java(major: u32) -> JavaInfo {
@@ -350,6 +350,12 @@ mod tests {
         assert_eq!(detect_vendor(oracle), "Oracle JDK");
         let plain = "openjdk version \"17.0.8\"\nOpenJDK Runtime Environment (build 17.0.8+7)";
         assert_eq!(detect_vendor(plain), "OpenJDK");
+    }
+
+    #[test]
+    fn oracle_majors_are_limited_to_supported_lts() {
+        assert_eq!(vendor_majors("oracle"), vec![17, 21, 25]);
+        assert!(vendor_majors("temurin").contains(&21));
     }
 
     #[test]
@@ -485,6 +491,7 @@ pub fn vendor_majors(source: &str) -> Vec<u32> {
     match source {
         "temurin" | "zulu" => vec![8, 11, 16, 17, 21, 25],
         "corretto" => vec![8, 11, 17, 21, 25],
+        "oracle" => vec![17, 21, 25],
         _ => Vec::new(),
     }
 }
@@ -599,6 +606,7 @@ pub async fn install_runtime_vendor(
         "temurin" => install_temurin(app, cfg, major, progress).await,
         "zulu" => install_zulu(app, cfg, major, progress).await,
         "corretto" => install_corretto(app, cfg, major, progress).await,
+        "oracle" => install_oracle(app, cfg, major, progress).await,
         _ => install_runtime(app, cfg, major, progress).await,
     }
 }
@@ -696,6 +704,47 @@ async fn install_corretto(
             sha256: None,
             label: format!("Corretto Java {major}"),
             dir_name: format!("corretto-jdk-{major}"),
+        },
+    )
+    .await
+}
+
+/// Oracle JDK：官方归档直链。21 固定用 21.0.2，与 PCL 上能跑
+/// CustomSkinLoader 的版本一致；Oracle 的 latest 21 路径目前不可用。
+async fn install_oracle(
+    app: &AppHandle,
+    cfg: &Config,
+    major: u32,
+    progress: Arc<ProgressState>,
+) -> Result<JavaInfo> {
+    let (version, url) = match major {
+        17 => (
+            "17.0.12",
+            "https://download.oracle.com/java/17/archive/jdk-17.0.12_windows-x64_bin.zip",
+        ),
+        21 => (
+            "21.0.2",
+            "https://download.oracle.com/java/21/archive/jdk-21.0.2_windows-x64_bin.zip",
+        ),
+        25 => (
+            "25",
+            "https://download.oracle.com/java/25/latest/jdk-25_windows-x64_bin.zip",
+        ),
+        _ => bail!("Oracle JDK 暂只提供 Java 17 / 21 / 25 的 Windows x64 包"),
+    };
+    let client = crate::http::client();
+    progress.set_message(format!("正在查询 Oracle JDK {version}…"));
+    let size = remote_size(&client, url).await;
+    install_zip_runtime(
+        app,
+        cfg,
+        progress,
+        RuntimeZip {
+            url: url.to_string(),
+            size,
+            sha256: None,
+            label: format!("Oracle JDK {version}"),
+            dir_name: format!("oracle-jdk-{major}"),
         },
     )
     .await

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 
 const MANIFEST_URL: &str = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
@@ -629,14 +629,144 @@ pub async fn install_version(
 mod tests {
     use super::{
         alternate_installer_mirror, cernet_installer_mirror, clean_partial_loader_dir,
-        context_from, failure_message, liteloader_arguments, loader_version_from_id,
-        neoforge_matches_game, official_installer_url, owned_parents,
+        component_compatibility, context_from, copy_instance_content, copy_loader_backup,
+        failure_message, liteloader_arguments, loader_version_from_id, neoforge_matches_game,
+        official_installer_url, owned_parents, restore_loader_backup_files,
     };
     use crate::models::VersionDetail;
     use std::collections::HashSet;
 
     fn parse(value: serde_json::Value) -> VersionDetail {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// 组件页的加载器兼容矩阵：互斥组合与 1.12.2 特例
+    #[test]
+    fn component_compatibility_matrix() {
+        assert_eq!(
+            component_compatibility("neoforge", "forge", "1.21.1", false).0,
+            "incompatible"
+        );
+        assert_eq!(
+            component_compatibility("forge", "liteloader", "1.12.2", false).0,
+            "available"
+        );
+        assert_eq!(
+            component_compatibility("forge", "liteloader", "1.20.1", false).0,
+            "unsupported"
+        );
+        assert_eq!(
+            component_compatibility("forge", "optifine", "1.20.1", false).0,
+            "unsupported"
+        );
+        assert_eq!(
+            component_compatibility("neoforge", "fabric", "1.21.1", false).0,
+            "incompatible"
+        );
+        assert_eq!(
+            component_compatibility("neoforge", "forge", "1.21.1", true).0,
+            "incompatible"
+        );
+    }
+
+    /// 更新加载器前的备份能完整还原清单、补丁 jar 与 natives
+    #[test]
+    fn loader_backup_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "docl-loader-backup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let version_id = "1.21.1-forge-47.4.20";
+        let version_dir = root.join("versions").join(version_id);
+        std::fs::create_dir_all(version_dir.join("natives")).unwrap();
+        std::fs::write(version_dir.join(format!("{version_id}.json")), b"old-json").unwrap();
+        std::fs::write(version_dir.join(format!("{version_id}.jar")), b"old-jar").unwrap();
+        std::fs::write(version_dir.join("natives").join("a.dll"), b"old-native").unwrap();
+
+        let backup = root.join("backup");
+        copy_loader_backup(&version_dir, version_id, &backup).unwrap();
+        // 模拟更新中途写坏
+        std::fs::write(version_dir.join(format!("{version_id}.json")), b"new-json").unwrap();
+        std::fs::write(version_dir.join(format!("{version_id}.jar")), b"new-jar").unwrap();
+        std::fs::write(version_dir.join("natives").join("a.dll"), b"new-native").unwrap();
+
+        restore_loader_backup_files(&version_dir, version_id, &backup).unwrap();
+        assert_eq!(
+            std::fs::read(version_dir.join(format!("{version_id}.json"))).unwrap(),
+            b"old-json"
+        );
+        assert_eq!(
+            std::fs::read(version_dir.join(format!("{version_id}.jar"))).unwrap(),
+            b"old-jar"
+        );
+        assert_eq!(
+            std::fs::read(version_dir.join("natives").join("a.dll")).unwrap(),
+            b"old-native"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 升级游戏版本时只迁移用户内容，不复制启动文件
+    #[test]
+    fn copies_instance_content() {
+        let root = std::env::temp_dir().join(format!(
+            "docl-copy-content-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source");
+        let dest = root.join("dest");
+        std::fs::create_dir_all(source.join("mods")).unwrap();
+        std::fs::create_dir_all(source.join("saves").join("world")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(source.join("mods").join("a.jar"), b"mod").unwrap();
+        std::fs::write(source.join("saves").join("world").join("level.dat"), b"save").unwrap();
+        std::fs::write(source.join("options.txt"), b"opts").unwrap();
+        std::fs::create_dir_all(source.join("versions")).unwrap();
+        std::fs::write(source.join("versions").join("x.json"), b"no").unwrap();
+
+        copy_instance_content(&source, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("mods").join("a.jar")).unwrap(), b"mod");
+        assert_eq!(
+            std::fs::read(dest.join("saves").join("world").join("level.dat")).unwrap(),
+            b"save"
+        );
+        assert_eq!(std::fs::read(dest.join("options.txt")).unwrap(), b"opts");
+        assert!(!dest.join("versions").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 只有 json、没有客户端 jar 的半成品原版不能算可用
+    #[test]
+    fn vanilla_ready_requires_client_jar() {
+        let root = std::env::temp_dir().join(format!(
+            "docl-vanilla-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = crate::config::Config {
+            game_dir: root.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let dir = root.join("versions").join("1.21.1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.21.1.json"), "{}").unwrap();
+        assert!(!super::vanilla_client_ready(&cfg, "1.21.1"));
+        std::fs::write(dir.join("1.21.1.jar"), b"x").unwrap();
+        assert!(super::vanilla_client_ready(&cfg, "1.21.1"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 只把导入时新建的父版本算作自己的依赖；原本已装的版本不能跟着实例一起删
@@ -655,6 +785,49 @@ mod tests {
 
         let all_existing: HashSet<String> = chain.iter().cloned().collect();
         assert!(owned_parents(&chain, &all_existing, "我的整合包").is_empty());
+    }
+
+    /// 父版本被别的版本继承时不能删；把继承者排除后才允许清理
+    #[test]
+    fn is_referenced_respects_excluded_versions() {
+        let root = std::env::temp_dir().join(format!(
+            "docl-is-referenced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.game_dir = root.to_string_lossy().to_string();
+
+        let vanilla = "1.20.1";
+        let forge = "1.20.1-forge-47.4.20";
+        std::fs::create_dir_all(root.join("versions").join(vanilla)).unwrap();
+        std::fs::write(
+            root.join("versions").join(vanilla).join(format!("{vanilla}.json")),
+            br#"{"id":"1.20.1","type":"release"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("versions").join(forge)).unwrap();
+        std::fs::write(
+            root.join("versions").join(forge).join(format!("{forge}.json")),
+            br#"{"id":"1.20.1-forge-47.4.20","inheritsFrom":"1.20.1","mainClass":"x"}"#,
+        )
+        .unwrap();
+
+        // 被 Forge 继承时原版必须保留
+        assert!(super::is_referenced(&cfg, vanilla, &[]));
+        // 排除继承者后才允许清理（升级/移除加载器时的场景）
+        assert!(!super::is_referenced(
+            &cfg,
+            vanilla,
+            &[forge.to_string()]
+        ));
+        // 没有版本继承 Forge 自己
+        assert!(!super::is_referenced(&cfg, forge, &[]));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 年份版本 26.1 不能误配到 26.1.2 的 NeoForge
@@ -1387,6 +1560,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("inheritsFrom").is_none());
         assert_eq!(value["mainClass"], "cpw.mods.bootstraplauncher.BootstrapLauncher");
+        assert_eq!(value["clientVersion"], vanilla_id);
         assert_eq!(value["_docl"]["game_version"], vanilla_id);
         assert_eq!(value["_docl"]["loader"], "forge");
         let libs = value["libraries"].as_array().unwrap();
@@ -1403,6 +1577,30 @@ mod tests {
         assert!(loader.join("mods").join("a.jar").exists());
         assert!(loader.join("saves").join("world").join("level.dat").exists());
         assert!(!vanilla.exists());
+
+        // 模拟旧自包含实例：删掉 clientVersion 后再次修复，应自动补回，
+        // 且未建模字段（jar、releaseTime 等）不能被重写清单时丢掉
+        let mut missing: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let object = missing.as_object_mut().unwrap();
+        object.remove("clientVersion");
+        object.insert("jar".into(), serde_json::json!("99.99.99"));
+        object.insert(
+            "releaseTime".into(),
+            serde_json::json!("2024-01-01T00:00:00+00:00"),
+        );
+        std::fs::write(
+            loader.join(format!("{loader_id}.json")),
+            serde_json::to_vec(&missing).unwrap(),
+        )
+        .unwrap();
+        super::make_self_contained(&cfg, loader_id).unwrap();
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(loader.join(format!("{loader_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["clientVersion"], vanilla_id);
+        assert_eq!(restored["jar"], "99.99.99");
+        assert_eq!(restored["releaseTime"], "2024-01-01T00:00:00+00:00");
 
         // 再次合并不应破坏已经自包含的清单
         super::make_self_contained(&cfg, loader_id).unwrap();
@@ -1507,6 +1705,18 @@ pub fn is_installed(cfg: &Config, version_id: &str) -> bool {
         .join(version_id)
         .join(format!("{version_id}.json"))
         .exists()
+}
+
+/// 原版客户端是否真的可用：只有 json 不够，下载失败时 jar 可能缺失，
+/// 此时 Forge / NeoForge 的原生补丁会报「缺少原版客户端」。
+pub fn vanilla_client_ready(cfg: &Config, version_id: &str) -> bool {
+    let dir = cfg.game_root().join("versions").join(version_id);
+    if !dir.join(format!("{version_id}.json")).exists() {
+        return false;
+    }
+    std::fs::metadata(dir.join(format!("{version_id}.jar")))
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false)
 }
 
 /// 供启动流程复用：读取已安装版本的详情
@@ -1780,8 +1990,30 @@ pub fn resolve_version_dir(cfg: &Config, version_id: &str) -> PathBuf {
 /// 版本列表只留一个能独立启动的加载器版本。
 pub fn make_self_contained(cfg: &Config, version_id: &str) -> Result<()> {
     let merged = resolve_detail(cfg, version_id)?;
-    // 独立版本，或之前已经合并过
+    // 独立版本，或之前已经合并过；旧实例可能缺 clientVersion，顺手补上
     if merged.chain.len() <= 1 {
+        if merged.detail.client_version.is_none() {
+            let (game_version, _) = context_from(version_id, &merged.detail, &merged.chain);
+            if !game_version.is_empty() {
+                let json_path =
+                    resolve_version_dir(cfg, version_id).join(format!("{version_id}.json"));
+                // 只改原始 JSON 的一个键，避免把 VersionDetail 未建模的字段
+                //（jar、releaseTime 等）整体重写时丢掉
+                let bytes = std::fs::read(&json_path).with_context(|| {
+                    format!("读取自包含清单失败：{}", json_path.display())
+                })?;
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&bytes).context("解析自包含清单失败")?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "clientVersion".into(),
+                        serde_json::Value::String(game_version),
+                    );
+                }
+                crate::config::write_atomic(&json_path, &serde_json::to_vec_pretty(&value)?)
+                    .with_context(|| format!("补写自包含清单失败：{}", json_path.display()))?;
+            }
+        }
         return Ok(());
     }
     let version_dir = resolve_version_dir(cfg, version_id);
@@ -1812,6 +2044,12 @@ pub fn make_self_contained(cfg: &Config, version_id: &str) -> Result<()> {
     let mut detail = merged.detail;
     detail.id = version_id.to_string();
     detail.inherits_from = None;
+    // 自包含清单必须保留原版版本号：CustomSkinLoader 等 Mod 会读 clientVersion，
+    // 缺失时会退回 Legacy 分支并把 IImageBuffer 塞进 net.minecraft.client.renderer，
+    // 和 Forge 的 minecraft 模块产生导出冲突。
+    if !game_version.is_empty() {
+        detail.client_version = Some(game_version.clone());
+    }
     if jar_is_own {
         detail.downloads = None;
     }
@@ -1999,6 +2237,153 @@ pub struct LoaderOption {
     pub installed_id: Option<String>,
     pub supported: bool,
     pub note: String,
+}
+
+/// 实例组件页的一行：Minecraft、当前加载器，以及其他加载器的兼容状态。
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceComponent {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub version: String,
+    pub status: String,
+    pub note: String,
+    pub action: String,
+}
+
+/// 只读本地信息，不发起网络请求；加载器版本列表在点「更新」时再取。
+pub fn instance_components(cfg: &Config, version_id: &str) -> Result<Vec<InstanceComponent>> {
+    let info = crate::instance::info(cfg, version_id)?;
+    let mut list = vec![InstanceComponent {
+        id: "minecraft".into(),
+        label: "Minecraft".into(),
+        kind: "minecraft".into(),
+        version: info.game_version.clone(),
+        status: "ok".into(),
+        note: String::new(),
+        action: "recheck".into(),
+    }];
+
+    let managed = info.category == "modpack";
+    let current = info.loader.trim();
+    if current.is_empty() || current == "vanilla" {
+        list.push(InstanceComponent {
+            id: "loader".into(),
+            label: "加载器".into(),
+            kind: "loader".into(),
+            version: String::new(),
+            status: (if managed { "managed" } else { "missing" }).to_string(),
+            note: if managed {
+                "由整合包管理，更新请使用新版整合包".into()
+            } else {
+                "还没有安装加载器，可在下载页选择加载器安装".into()
+            },
+            action: (if managed { "update_pack" } else { "none" }).to_string(),
+        });
+        return Ok(list);
+    }
+
+    let updatable = !managed && matches!(current, "forge" | "neoforge" | "fabric" | "quilt");
+    list.push(InstanceComponent {
+        id: current.to_string(),
+        label: loader_display_name(current),
+        kind: "loader".into(),
+        version: info.loader_version.clone(),
+        status: if managed { "managed" } else { "ok" }.into(),
+        note: if managed {
+            "由整合包管理，更新请使用新版整合包".into()
+        } else if info.loader_version.trim().is_empty() {
+            "非标准加载器目录，建议重新导入或重装".into()
+        } else {
+            String::new()
+        },
+        action: if managed {
+            "update_pack".into()
+        } else if updatable {
+            "update".into()
+        } else {
+            "none".into()
+        },
+    });
+
+    for (id, label) in [
+        ("forge", "Forge"),
+        ("neoforge", "NeoForge"),
+        ("fabric", "Fabric"),
+        ("quilt", "Quilt"),
+        ("optifine", "OptiFine"),
+        ("liteloader", "LiteLoader"),
+        ("cleanroom", "Cleanroom"),
+    ] {
+        if id == current {
+            continue;
+        }
+        let (status, note) = component_compatibility(current, id, &info.game_version, managed);
+        list.push(InstanceComponent {
+            id: id.into(),
+            label: label.into(),
+            kind: "loader".into(),
+            version: String::new(),
+            status: status.into(),
+            note: note.into(),
+            action: "none".into(),
+        });
+    }
+    Ok(list)
+}
+
+/// 当前实例已有加载器时，另一个加载器能否再加入。
+/// 只用于组件页的状态提示，不参与安装决策。
+fn component_compatibility(
+    current: &str,
+    candidate: &str,
+    game_version: &str,
+    managed: bool,
+) -> (&'static str, &'static str) {
+    if managed {
+        return ("incompatible", "由整合包管理，不能单独添加加载器");
+    }
+    if matches!(candidate, "liteloader" | "cleanroom") && game_version != "1.12.2" {
+        return ("unsupported", "仅支持 1.12.2");
+    }
+    if candidate == "optifine" {
+        return ("unsupported", "暂未支持在启动器内安装");
+    }
+    // LiteLoader 可以与 1.12.2 的 Forge / NeoForge 叠加
+    if candidate == "liteloader"
+        && game_version == "1.12.2"
+        && matches!(current, "forge" | "neoforge")
+    {
+        return ("available", "可在下载页叠加安装");
+    }
+    if current == "liteloader"
+        && game_version == "1.12.2"
+        && matches!(candidate, "forge" | "neoforge")
+    {
+        return ("incompatible", "当前实例已包含 Forge / NeoForge");
+    }
+    let forge_like = |value: &str| matches!(value, "forge" | "neoforge" | "cleanroom");
+    let fabric_like = |value: &str| matches!(value, "fabric" | "quilt");
+    if (current == "forge" && candidate == "neoforge")
+        || (current == "neoforge" && candidate == "forge")
+    {
+        return ("incompatible", "Forge 与 NeoForge 不能同时安装");
+    }
+    if fabric_like(current) && fabric_like(candidate) {
+        return ("incompatible", "Fabric 与 Quilt 不能同时安装");
+    }
+    if (forge_like(current) && fabric_like(candidate))
+        || (fabric_like(current) && forge_like(candidate))
+    {
+        return ("incompatible", "Forge 系与 Fabric 系不能同时安装");
+    }
+    if current == "liteloader" || candidate == "liteloader" {
+        return ("incompatible", "LiteLoader 只能与 1.12.2 的 Forge / NeoForge 叠加");
+    }
+    if current == "cleanroom" || candidate == "cleanroom" {
+        return ("incompatible", "Cleanroom 是独立的 1.12.2 加载器");
+    }
+    ("incompatible", "与当前加载器不能同时安装")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3585,8 +3970,10 @@ pub async fn install_loader(
         };
         return crate::profile::install_cleanroom(app, client, cfg, &version, progress).await;
     }
-    if !is_installed(cfg, game_version) {
-        progress.set_message(format!("正在安装原版 {game_version}…"));
+    // 旧安装可能只留下 json 而缺少客户端 jar（例如上次下载中断），
+    // 必须补全，否则 Forge / NeoForge 原生补丁会直接失败
+    if !vanilla_client_ready(cfg, game_version) {
+        progress.set_message(format!("正在补全原版 {game_version}…"));
         install_version(app, client, cfg, game_version, progress.clone()).await?;
     }
 
@@ -3991,30 +4378,536 @@ pub async fn update_loader(
 
     // 记下安装前的版本目录，用来判断新装的目录能否安全清理
     let before = version_ids(cfg);
+    // 更新前先备份旧清单 / 补丁 jar / natives；失败时还原，只保留最近 1 份
+    let backup = backup_loader_files(cfg, version_id)?;
     progress.set_message(format!("正在安装 {loader} {target}…"));
-    let installed = install_loader(
-        app,
-        client,
-        cfg,
-        &game_version,
-        &loader,
-        Some(&target),
-        progress.clone(),
-    )
-    .await?;
-    if installed.id == version_id {
-        // 目标版本号与原目录同名，安装器已在原目录里原地重装，无需接管
-        return Ok(installed);
+    let outcome: Result<InstalledVersion> = async {
+        let installed = install_loader(
+            app,
+            client,
+            cfg,
+            &game_version,
+            &loader,
+            Some(&target),
+            progress.clone(),
+        )
+        .await?;
+        if installed.id == version_id {
+            // 目标版本号与原目录同名，安装器已在原目录里原地重装，无需接管
+            return Ok(installed);
+        }
+
+        // 新清单接管到原实例：改写 id 后落盘，补丁 jar 一起替换
+        adopt_loader_profile(cfg, &installed.id, version_id)?;
+        resolve_detail(cfg, version_id).context("更新后的加载器清单无法解析")?;
+        // 只清理本次新建、且只有加载器产物的目录；已有实例目录一律保留
+        if !before.contains(&installed.id) {
+            remove_pristine_loader_dir(cfg, &installed.id);
+        }
+        finish_loader_install(cfg, &game_version, version_id)
+    }
+    .await;
+
+    match outcome {
+        Ok(version) => Ok(version),
+        Err(error) => {
+            // 安装器可能在返回错误前已经写出清单/目录；按安装前快照做差集清理，
+            // 不能只依赖成功返回的 id，否则半成品目录会留在版本列表里。
+            let leftovers: Vec<String> = version_ids(cfg)
+                .difference(&before)
+                .cloned()
+                .collect();
+            for id in leftovers {
+                remove_pristine_loader_dir(cfg, &id);
+            }
+            match restore_loader_files(cfg, version_id, &backup) {
+                Ok(()) => Err(error.context("更新失败，已还原更新前的加载器文件")),
+                Err(restore_error) => Err(error.context(format!(
+                    "更新失败，且自动还原失败：{restore_error}。备份目录：{}",
+                    backup.display()
+                ))),
+            }
+        }
+    }
+}
+
+/// 把实例内容复制到新实例；不碰 versions / libraries / assets 等启动文件。
+fn copy_instance_content(source: &Path, dest: &Path) -> Result<()> {
+    for name in [
+        "mods",
+        "mods-disabled",
+        "config",
+        "saves",
+        "resourcepacks",
+        "shaderpacks",
+        "datapacks",
+        "schematics",
+    ] {
+        let from = source.join(name);
+        if from.is_dir() {
+            copy_dir_all(&from, &dest.join(name))?;
+        }
+    }
+    for name in ["options.txt", "servers.dat"] {
+        let from = source.join(name);
+        if from.is_file() {
+            std::fs::create_dir_all(dest)?;
+            std::fs::copy(&from, dest.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn discard_new_instance(cfg: &Config, version_id: &str) {
+    let _ = crate::instance::remove(cfg, version_id);
+    let _ = std::fs::remove_dir_all(cfg.game_root().join("versions").join(version_id));
+}
+
+fn sanitize_upgrade_id(value: &str) -> String {
+    let mut cleaned = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            cleaned.push(ch);
+        } else {
+            cleaned.push('-');
+        }
+    }
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "instance".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 升级后的实例用「旧 id + 目标版本」作为新 id，避免覆盖已有实例
+fn unique_upgrade_id(cfg: &Config, version_id: &str, target: &str) -> String {
+    let base = format!("{}-{}", sanitize_upgrade_id(version_id), target);
+    let existing = version_ids(cfg);
+    let mut id = base.clone();
+    let mut index = 2;
+    while existing.contains(&id) {
+        id = format!("{base}-{index}");
+        index += 1;
+    }
+    id
+}
+
+/// 只复制启动所需的清单 / jar / natives，不复制 mods、存档等内容。
+fn clone_version_launch_files(
+    cfg: &Config,
+    source_id: &str,
+    new_id: &str,
+    game_version: &str,
+    loader: &str,
+) -> Result<()> {
+    let source_dir = cfg.game_root().join("versions").join(source_id);
+    let target_dir = cfg.game_root().join("versions").join(new_id);
+    let source_json = source_dir.join(format!("{source_id}.json"));
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&source_json).context("读取目标版本清单失败")?)
+            .context("解析目标版本清单失败")?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("目标版本清单格式不正确"))?;
+    object.insert(
+        "id".into(),
+        serde_json::Value::String(new_id.to_string()),
+    );
+    let source = object
+        .get("_docl")
+        .and_then(|meta| meta.get("source"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    object.insert(
+        "_docl".into(),
+        serde_json::json!({
+            "game_version": game_version,
+            "loader": if loader.is_empty() { "vanilla" } else { loader },
+            "source": source,
+        }),
+    );
+    object.insert(
+        "clientVersion".into(),
+        serde_json::Value::String(game_version.to_string()),
+    );
+    if object.get("jar").and_then(|value| value.as_str()) == Some(source_id) {
+        object.insert(
+            "jar".into(),
+            serde_json::Value::String(new_id.to_string()),
+        );
     }
 
-    // 新清单接管到原实例：改写 id 后落盘，补丁 jar 一起替换
-    adopt_loader_profile(cfg, &installed.id, version_id)?;
-    resolve_detail(cfg, version_id).context("更新后的加载器清单无法解析")?;
-    // 只清理本次新建、且只有加载器产物的目录；已有实例目录一律保留
-    if !before.contains(&installed.id) {
-        remove_pristine_loader_dir(cfg, &installed.id);
+    std::fs::create_dir_all(&target_dir)?;
+    crate::config::write_atomic(
+        &target_dir.join(format!("{new_id}.json")),
+        &serde_json::to_vec_pretty(&value)?,
+    )?;
+    let source_jar = source_dir.join(format!("{source_id}.jar"));
+    if source_jar.exists() {
+        std::fs::copy(&source_jar, target_dir.join(format!("{new_id}.jar")))?;
     }
-    finish_loader_install(cfg, &game_version, version_id)
+    let natives = source_dir.join("natives");
+    if natives.exists() {
+        copy_dir_all(&natives, &target_dir.join("natives"))?;
+    }
+    // 新清单可能包含父版本的原生库，补一次解压，避免启动缺少 dll/so
+    let detail: crate::models::VersionDetail =
+        serde_json::from_value(value).context("新实例清单无法解析")?;
+    ensure_natives(cfg, new_id, &detail)?;
+    Ok(())
+}
+
+/// 目标原版已存在时，加载器安装会把它当父版本合并删除。
+/// 先把它移到临时目录，安装结束后再恢复，避免误删用户已有实例。
+struct TargetVanillaGuard {
+    target_dir: PathBuf,
+    temp_dir: PathBuf,
+}
+
+impl TargetVanillaGuard {
+    fn move_aside(cfg: &Config, target: &str) -> Result<Self> {
+        let target_dir = cfg.game_root().join("versions").join(target);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let temp_dir = cfg
+            .game_root()
+            .join("versions")
+            .join(format!(".docl-target-{target}-{stamp}"));
+        std::fs::rename(&target_dir, &temp_dir).context("暂存目标原版失败")?;
+        Ok(Self { target_dir, temp_dir })
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.temp_dir.exists() {
+            return Ok(());
+        }
+        if self.target_dir.exists() {
+            std::fs::remove_dir_all(&self.target_dir)?;
+        }
+        std::fs::rename(&self.temp_dir, &self.target_dir).context("恢复目标原版失败")?;
+        Ok(())
+    }
+}
+
+impl Drop for TargetVanillaGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// 升级实例的 Minecraft 版本：按目标版本新建一个独立实例，
+/// 再把 mods / 存档 / 配置等内容复制过去；旧实例保留，失败只清理新实例。
+pub async fn update_game_version(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    cfg: &Config,
+    version_id: &str,
+    target_game_version: &str,
+    progress: Arc<ProgressState>,
+) -> Result<InstalledVersion> {
+    let target = target_game_version.trim();
+    if target.is_empty() {
+        bail!("请选择目标 Minecraft 版本");
+    }
+    let info = crate::instance::info(cfg, version_id)?;
+    if info.category == "modpack" {
+        bail!("整合包实例请用新版整合包更新，不支持单独切换游戏版本");
+    }
+    if target == info.game_version {
+        bail!("目标版本与当前版本相同");
+    }
+    let loader = info.loader.trim();
+    if !matches!(
+        loader,
+        "" | "vanilla" | "forge" | "neoforge" | "fabric" | "quilt"
+    ) {
+        bail!("{loader} 暂不支持原地升级游戏版本，请新建实例");
+    }
+
+    // 目标版本必须在官方清单里，避免把实例指向一个不存在的版本
+    let manifest = fetch_manifest(client, cfg.use_mirror()).await?;
+    if !manifest.versions.iter().any(|entry| entry.id == target) {
+        bail!("Minecraft {target} 不存在");
+    }
+
+    let before = version_ids(cfg);
+    let target_was_present = before.contains(target);
+    let vanilla_loader = loader == "vanilla" || loader.is_empty();
+
+    // 目标目录存在时先确认它确实是原版：
+    // - 完整原版：复用（原版升级）或暂存后恢复（加载器升级）
+    // - 残缺原版：补装/修复，但不能用旧残缺目录覆盖新装结果
+    // - 加载器 / 整合包 / 自定义版本：拒绝，避免把用户的同名版本当成原版覆盖
+    let target_is_vanilla = target_was_present
+        && instance_context(cfg, target)
+            .map(|(game, target_loader)| game == target && target_loader == "vanilla")
+            .unwrap_or(false);
+    if target_was_present && !target_is_vanilla {
+        bail!("目标版本目录 {target} 已存在且不是原版，请换一个目标版本或先重命名该目录");
+    }
+    let target_ready = target_is_vanilla && vanilla_client_ready(cfg, target);
+
+    // 目标原版已存在时先挪走，避免 install_loader 把它当父版本合并删除
+    let mut guard = if target_ready && !vanilla_loader {
+        Some(TargetVanillaGuard::move_aside(cfg, target)?)
+    } else {
+        None
+    };
+
+    progress.set_message(format!("正在准备 Minecraft {target}…"));
+    let install_result: Result<Option<InstalledVersion>> = if vanilla_loader {
+        if target_ready {
+            Ok(None)
+        } else {
+            install_version(app, client, cfg, target, progress.clone())
+                .await
+                .map(Some)
+        }
+    } else {
+        install_loader(app, client, cfg, target, loader, None, progress.clone())
+            .await
+            .map(Some)
+    };
+
+    let installed = match install_result {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(guard) = guard.as_mut() {
+                return Err(match guard.restore() {
+                    Ok(()) => error,
+                    Err(restore) => error.context(format!("安装失败，且恢复目标原版失败：{restore}")),
+                });
+            }
+            return Err(error);
+        }
+    };
+    if let Some(guard) = guard.as_mut() {
+        guard.restore().context("恢复目标原版失败")?;
+    }
+    let source_id = installed
+        .as_ref()
+        .map(|item| item.id.clone())
+        .unwrap_or_else(|| target.to_string());
+
+    // 新实例使用唯一 id，目标版本已存在也不用覆盖
+    let new_id = unique_upgrade_id(cfg, version_id, target);
+    if let Err(error) = clone_version_launch_files(cfg, &source_id, &new_id, target, loader) {
+        let _ = std::fs::remove_dir_all(cfg.game_root().join("versions").join(&new_id));
+        return Err(error.context("创建新实例失败"));
+    }
+
+    let old = crate::instance::get(cfg, version_id);
+    let base = old
+        .display_name
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| version_id.to_string());
+    let category = if old.category.trim().is_empty() {
+        if vanilla_loader {
+            "vanilla".to_string()
+        } else {
+            "modded".to_string()
+        }
+    } else {
+        old.category.clone()
+    };
+    let meta = crate::instance::InstanceMeta {
+        display_name: Some(format!("{base} · {target}")),
+        description: format!("由 {version_id} 升级到 Minecraft {target}；原实例保留"),
+        icon: if old.icon.trim().is_empty() {
+            "grass".to_string()
+        } else {
+            old.icon.clone()
+        },
+        category,
+        favorite: false,
+        isolated: Some(true),
+        memory_mb: old.memory_mb,
+        memory_mode: old.memory_mode,
+        java_path: old.java_path,
+        java_args: old.java_args,
+        game_args: old.game_args,
+        pre_launch: old.pre_launch,
+        disable_launch_wrapper: old.disable_launch_wrapper,
+        disable_lwjgl_unsafe: old.disable_lwjgl_unsafe,
+        prefer_gpu: old.prefer_gpu,
+        window_width: old.window_width,
+        window_height: old.window_height,
+        fullscreen: old.fullscreen,
+        owned_deps: Some(Vec::new()),
+    };
+    if let Err(error) = crate::instance::save(cfg, &new_id, &meta) {
+        discard_new_instance(cfg, &new_id);
+        return Err(error.context("写入新实例信息失败"));
+    }
+
+    let source = crate::instance::game_dir(cfg, version_id);
+    let dest = crate::instance::game_dir(cfg, &new_id);
+    if source != dest {
+        progress.set_message("正在迁移 mods / 存档 / 配置…");
+        let source_for_copy = source.clone();
+        let dest_for_copy = dest.clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            copy_instance_content(&source_for_copy, &dest_for_copy)
+        })
+        .await
+        .unwrap_or_else(|error| Err(anyhow!("迁移内容失败：{error}")));
+        if let Err(error) = copied {
+            discard_new_instance(cfg, &new_id);
+            return Err(error.context("升级失败，已清理新建的实例"));
+        }
+    }
+
+    // 本次为升级临时安装的源版本，复制完启动文件后清理；已有版本一律保留
+    if let Some(item) = installed.as_ref() {
+        if !before.contains(&item.id) && !is_referenced(cfg, &item.id, &[new_id.clone()]) {
+            remove_pristine_loader_dir(cfg, &item.id);
+        }
+    }
+    // 目标原版是本次新装、且没有被任何版本（包括刚创建的 new_id）继承时才清理。
+    // 这里不能把 new_id 排除在引用检查外：new_id 的清单可能仍保留 inheritsFrom=target。
+    let target_needed = resolve_detail(cfg, &new_id)
+        .map(|merged| merged.chain.iter().any(|part| part == target))
+        // 读不到新清单时保守保留目标，避免把新实例的父版本删掉
+        .unwrap_or(true);
+    if !target_was_present && !target_needed && !is_referenced(cfg, target, &[]) {
+        let _ = std::fs::remove_dir_all(cfg.game_root().join("versions").join(target));
+    }
+
+    list_installed(cfg)
+        .into_iter()
+        .find(|item| item.id == new_id)
+        .ok_or_else(|| anyhow!("升级完成，但读取新实例信息失败"))
+}
+
+/// 移除加载器：把实例清单 / 补丁 jar / natives 换回原版，
+/// mods、存档与配置保留；原版目录是新装时在成功后清理。
+pub async fn remove_loader(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    cfg: &Config,
+    version_id: &str,
+    progress: Arc<ProgressState>,
+) -> Result<InstalledVersion> {
+    let info = crate::instance::info(cfg, version_id)?;
+    if info.category == "modpack" {
+        bail!("整合包实例不能移除加载器，请重新导入原版整合包");
+    }
+    let loader = info.loader.trim();
+    if !matches!(loader, "forge" | "neoforge" | "fabric" | "quilt") {
+        bail!("{loader} 暂不支持移除加载器");
+    }
+    let game_version = info.game_version.clone();
+    let before = version_ids(cfg);
+    let vanilla_was_present = before.contains(&game_version);
+    let backup = backup_loader_files(cfg, version_id)?;
+
+    progress.set_message(format!("正在准备原版 {game_version}…"));
+    let outcome: Result<()> = async {
+        if !vanilla_client_ready(cfg, &game_version) {
+            install_version(app, client, cfg, &game_version, progress.clone()).await?;
+        }
+        // 源目录必须是真正的原版，避免把另一个加载器清单套过来
+        let (source_game, source_loader) = instance_context(cfg, &game_version)?;
+        if source_game != game_version || source_loader != "vanilla" {
+            bail!("{game_version} 不是可用的原版版本");
+        }
+        let source_dir = cfg.game_root().join("versions").join(&game_version);
+        let target_dir = cfg.game_root().join("versions").join(version_id);
+        let mut value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(source_dir.join(format!("{game_version}.json")))
+                .context("读取原版清单失败")?,
+        )
+        .context("解析原版清单失败")?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("原版清单格式不正确"))?;
+        object.insert("id".into(), serde_json::Value::String(version_id.to_string()));
+        object.insert(
+            "clientVersion".into(),
+            serde_json::Value::String(game_version.clone()),
+        );
+        object.remove("inheritsFrom");
+        let source = object
+            .get("_docl")
+            .and_then(|meta| meta.get("source"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        object.insert(
+            "_docl".into(),
+            serde_json::json!({
+                "game_version": game_version,
+                "loader": "vanilla",
+                "source": source,
+            }),
+        );
+
+        // 先换 jar 与 natives，再写清单；失败时旧清单仍能启动
+        std::fs::create_dir_all(&target_dir)?;
+        std::fs::copy(
+            source_dir.join(format!("{game_version}.jar")),
+            target_dir.join(format!("{version_id}.jar")),
+        )
+        .context("复制原版客户端失败")?;
+        let natives = source_dir.join("natives");
+        let target_natives = target_dir.join("natives");
+        if target_natives.exists() {
+            std::fs::remove_dir_all(&target_natives)?;
+        }
+        if natives.exists() {
+            copy_dir_all(&natives, &target_natives)?;
+        }
+        crate::config::write_atomic(
+            &target_dir.join(format!("{version_id}.json")),
+            &serde_json::to_vec_pretty(&value)?,
+        )?;
+
+        let detail: crate::models::VersionDetail =
+            serde_json::from_value(value.clone()).context("原版清单无法解析")?;
+        ensure_natives(cfg, version_id, &detail)?;
+
+        let mut meta = crate::instance::get(cfg, version_id);
+        meta.category = "vanilla".into();
+        meta.owned_deps = Some(Vec::new());
+        crate::instance::save(cfg, version_id, &meta)?;
+        Ok(())
+    }
+    .await;
+
+    match outcome {
+        Ok(()) => {
+            if !vanilla_was_present && !is_referenced(cfg, &game_version, &[version_id.to_string()]) {
+                let _ = std::fs::remove_dir_all(cfg.game_root().join("versions").join(&game_version));
+            }
+            list_installed(cfg)
+                .into_iter()
+                .find(|item| item.id == version_id)
+                .ok_or_else(|| anyhow!("转换完成，但读取实例信息失败"))
+        }
+        Err(error) => {
+            let restore = restore_loader_files(cfg, version_id, &backup);
+            // 只有还原成功、且没有任何版本还继承这次新装的原版时，才能清理它；
+            // 还原后的加载器清单通常仍 inheritsFrom=game_version，删掉会让原实例直接断链
+            if restore.is_ok()
+                && !vanilla_was_present
+                && !is_referenced(cfg, &game_version, &[])
+            {
+                let _ = std::fs::remove_dir_all(
+                    cfg.game_root().join("versions").join(&game_version),
+                );
+            }
+            match restore {
+                Ok(()) => Err(error.context("移除加载器失败，已还原原实例")),
+                Err(restore_error) => Err(error.context(format!(
+                    "移除加载器失败，且自动还原失败：{restore_error}。备份目录：{}",
+                    backup.display()
+                ))),
+            }
+        }
+    }
 }
 
 /// 现有的版本目录 id 集合；导入前用它记录哪些父版本原本就存在。
@@ -4061,6 +4954,83 @@ fn adopt_loader_profile(cfg: &Config, from_id: &str, to_id: &str) -> Result<()> 
         serde_json::to_vec(&value)?,
     )?;
     Ok(())
+}
+
+/// 更新加载器前的备份目录：只保留最近 1 份
+fn loader_backup_root(version_id: &str) -> PathBuf {
+    crate::config::data_dir()
+        .join("backups")
+        .join("instance")
+        .join(version_id)
+}
+
+fn copy_loader_backup(version_dir: &Path, version_id: &str, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    let json = version_dir.join(format!("{version_id}.json"));
+    if json.exists() {
+        std::fs::copy(&json, dest.join(format!("{version_id}.json")))?;
+    }
+    let jar = version_dir.join(format!("{version_id}.jar"));
+    if jar.exists() {
+        std::fs::copy(&jar, dest.join(format!("{version_id}.jar")))?;
+    }
+    let natives = version_dir.join("natives");
+    if natives.exists() {
+        copy_dir_all(&natives, &dest.join("natives"))?;
+    }
+    Ok(())
+}
+
+fn restore_loader_backup_files(version_dir: &Path, version_id: &str, backup: &Path) -> Result<()> {
+    let json = version_dir.join(format!("{version_id}.json"));
+    let jar = version_dir.join(format!("{version_id}.jar"));
+    let backed_json = backup.join(format!("{version_id}.json"));
+    let backed_jar = backup.join(format!("{version_id}.jar"));
+    if backed_json.exists() {
+        std::fs::create_dir_all(version_dir)?;
+        std::fs::copy(&backed_json, &json)?;
+    }
+    if backed_jar.exists() {
+        std::fs::copy(&backed_jar, &jar)?;
+    } else {
+        let _ = std::fs::remove_file(&jar);
+    }
+    let natives = version_dir.join("natives");
+    if natives.exists() {
+        std::fs::remove_dir_all(&natives)?;
+    }
+    let backed_natives = backup.join("natives");
+    if backed_natives.exists() {
+        copy_dir_all(&backed_natives, &natives)?;
+    }
+    Ok(())
+}
+
+/// 更新前备份版本清单、补丁 jar 与 natives；旧备份直接覆盖，只留 1 份。
+fn backup_loader_files(cfg: &Config, version_id: &str) -> Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let root = loader_backup_root(version_id);
+    if root.exists() {
+        std::fs::remove_dir_all(&root)?;
+    }
+    let dir = root.join(stamp.to_string());
+    copy_loader_backup(
+        &cfg.game_root().join("versions").join(version_id),
+        version_id,
+        &dir,
+    )?;
+    Ok(dir)
+}
+
+fn restore_loader_files(cfg: &Config, version_id: &str, backup: &Path) -> Result<()> {
+    restore_loader_backup_files(
+        &cfg.game_root().join("versions").join(version_id),
+        version_id,
+        backup,
+    )
 }
 
 /// 目录里只有清单 / 补丁 jar / natives 时才算「纯加载器产物」，可以删；

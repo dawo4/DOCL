@@ -231,25 +231,40 @@ function close() {
   <WoodModal title="安装新版本" :width="600" @close="close">
     <div class="wizard">
       <section class="wizard__section">
-        <span class="wizard__label">1. 选择 Minecraft 版本</span>
+        <span class="wizard__label">
+          <span class="wizard__step" aria-hidden="true">1</span>
+          选择 Minecraft 版本
+        </span>
         <WoodInput v-model="query" placeholder="搜索版本号，例如 1.21 / 26.2" />
         <div class="wizard__versions">
           <button
             v-for="item in versionChoices"
             :key="item.id"
+            type="button"
             class="wizard__version"
             :class="{ 'wizard__version--active': item.id === mcVersion }"
+            :aria-pressed="item.id === mcVersion"
+            :aria-label="item.installed ? `${item.id}（已安装）` : item.id"
+            :title="item.installed ? '已安装' : undefined"
             @click="pickVersion(item.id)"
           >
-            <span class="mono">{{ item.id }}</span>
-            <em v-if="item.installed">已安装</em>
+            <span class="wizard__version-id mono">{{ item.id }}</span>
+            <AppIcon
+              v-if="item.installed"
+              name="check"
+              :size="10"
+              class="wizard__version-check"
+            />
           </button>
         </div>
         <p v-if="!versionChoices.length" class="wizard__hint">没有匹配的版本。</p>
       </section>
 
       <section class="wizard__section">
-        <span class="wizard__label">2. 选择加载器</span>
+        <span class="wizard__label">
+          <span class="wizard__step" aria-hidden="true">2</span>
+          选择加载器
+        </span>
         <WoodSelect v-model="loader" :options="loaderOptions" :disabled="busy || loadingLoaders" />
         <WoodSelect
           v-if="loader !== 'vanilla'"
@@ -264,7 +279,10 @@ function close() {
       </section>
 
       <section class="wizard__section">
-        <span class="wizard__label">3. 版本名称</span>
+        <span class="wizard__label">
+          <span class="wizard__step" aria-hidden="true">3</span>
+          版本名称
+        </span>
         <WoodInput
           v-model="name"
           placeholder="显示在版本列表里的名称"
@@ -294,55 +312,129 @@ function close() {
 .wizard {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 6px;
 }
 
 .wizard__section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
+  padding: 12px 0 6px;
+}
+
+.wizard__section:first-child {
+  padding-top: 0;
+}
+
+.wizard__section + .wizard__section {
+  border-top: 1px solid var(--line);
 }
 
 .wizard__label {
-  font-size: var(--text-sm);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-lg);
   font-weight: 700;
-  color: var(--ink-soft);
+  color: var(--walnut-deep);
+}
+
+.wizard__step {
+  display: inline-grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  flex-shrink: 0;
+  border-radius: 2px;
+  border: 1px solid color-mix(in srgb, var(--moss) 30%, transparent);
+  background: var(--moss-soft);
+  color: var(--moss);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 800;
+  line-height: 1;
 }
 
 .wizard__versions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
   gap: 6px;
-  max-height: 150px;
+  max-height: 164px;
   overflow-y: auto;
+  padding: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.wizard__versions::-webkit-scrollbar {
+  width: 8px;
+}
+
+.wizard__versions::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border: 2px solid transparent;
+  border-radius: 99px;
+  background-clip: padding-box;
+}
+
+.wizard__versions::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .wizard__version {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 8px;
   border: 1px solid var(--line);
+  border-radius: 2px;
   background: var(--panel-2);
   color: var(--ink-soft);
   font-size: var(--text-sm);
+  transition: border-color var(--dur-1) ease, background var(--dur-1) ease,
+    color var(--dur-1) ease, transform var(--dur-1) ease;
 }
 
-.wizard__version em {
-  font-style: normal;
-  font-size: var(--text-xs);
+.wizard__version:hover {
+  border-color: var(--line-strong);
+  background: var(--hover);
+  color: var(--walnut-deep);
+  transform: translateY(-1px);
+}
+
+.wizard__version:active {
+  transform: translateY(0);
+}
+
+.wizard__version:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--moss) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.wizard__version-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.wizard__version-check {
+  flex-shrink: 0;
   color: var(--moss);
 }
 
 .wizard__version--active {
   border-color: var(--moss);
-  color: var(--walnut-deep);
   background: var(--moss-soft);
+  color: var(--walnut-deep);
+  box-shadow: inset 0 1px 2px rgba(94, 123, 73, 0.16);
 }
 
 .wizard__hint {
   margin: 0;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--muted);
   line-height: 1.6;
 }

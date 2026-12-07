@@ -76,6 +76,8 @@ const docs: Record<DocMode, DocState> = {
 const capeLoading = ref(false);
 /// 从披风切回皮肤时恢复原来的 3D/2D 视图
 let previousMode: "3d" | "2d" = "3d";
+/// 从披风切回皮肤时恢复原来的图层
+let previousLayer: "base" | "overlay" = "base";
 /// 2D 缩放：fit 表示按窗口自适应，其余为每贴图像素放大的倍率
 const zoom = ref<"fit" | 1 | 2 | 4>("fit");
 /// 自适应时算出的每像素尺寸（CSS 像素）
@@ -382,6 +384,8 @@ function bumpDoc() {
 function onViewportCommit() {
   pushHistory();
   refreshDisplay();
+  // 让 2D 画布与穿着预览同步 3D 里的落笔
+  bumpDoc();
 }
 
 function onViewportPick(value: string) {
@@ -816,6 +820,58 @@ async function importCapeFile() {
   }
 }
 
+/// 把一面镜像复制到另一面，保证从另一面看图案方向一致
+function copyCapeFace(from: 0 | 1, to: 0 | 1) {
+  const canvas = docs.cape.canvas;
+  if (!canvas) return;
+  const target = canvas.getContext("2d");
+  if (!target) return;
+  const [sx, sy, sw, sh] = CAPE_FACES[from];
+  const [dx, dy] = CAPE_FACES[to];
+  const temp = document.createElement("canvas");
+  temp.width = sw;
+  temp.height = sh;
+  const tempCtx = temp.getContext("2d");
+  if (!tempCtx) return;
+  tempCtx.imageSmoothingEnabled = false;
+  tempCtx.translate(sw, 0);
+  tempCtx.scale(-1, 1);
+  tempCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  target.imageSmoothingEnabled = false;
+  target.clearRect(dx, dy, sw, sh);
+  target.drawImage(temp, dx, dy);
+  pushHistory();
+  refreshDisplay();
+  bumpDoc();
+  notify(from === 0 ? "已把正面镜像复制到背面" : "已把背面镜像复制到正面");
+}
+
+/// 交换正面与背面的贴图
+function swapCapeFaces() {
+  const canvas = docs.cape.canvas;
+  if (!canvas) return;
+  const target = canvas.getContext("2d");
+  if (!target) return;
+  const [fx, fy, fw, fh] = CAPE_FACES[0];
+  const [bx, by, bw, bh] = CAPE_FACES[1];
+  if (fw !== bw || fh !== bh) return;
+  const temp = document.createElement("canvas");
+  temp.width = fw;
+  temp.height = fh;
+  const tempCtx = temp.getContext("2d");
+  if (!tempCtx) return;
+  tempCtx.imageSmoothingEnabled = false;
+  tempCtx.drawImage(canvas, fx, fy, fw, fh, 0, 0, fw, fh);
+  target.clearRect(fx, fy, fw, fh);
+  target.drawImage(canvas, bx, by, bw, bh, fx, fy, fw, fh);
+  target.clearRect(bx, by, bw, bh);
+  target.drawImage(temp, bx, by);
+  pushHistory();
+  refreshDisplay();
+  bumpDoc();
+  notify("已交换正面与背面");
+}
+
 async function exportCapeFile() {
   if (!docs.cape.canvas) return;
   const path = await saveCapeDialog(`${props.account.name}-cape.png`);
@@ -857,14 +913,17 @@ async function switchDoc(next: DocMode) {
     }
     void refreshCapes();
     previousMode = mode.value;
-    // 披风没有 3D 绘制视图，统一用 2D 画布 + 穿着预览
-    mode.value = "2d";
+    previousLayer = layer.value;
+    // 默认进入 3D 绘制：先看整体与厚度，需要逐像素时再切 2D
+    mode.value = "3d";
+    layer.value = "base";
   }
   part.value = "all";
   docMode.value = next;
   await nextTick();
   bindActive();
   if (next === "skin") {
+    layer.value = previousLayer;
     mode.value = previousMode;
     await nextTick();
   }
@@ -1142,11 +1201,11 @@ const partOptions = [
             </button>
           </div>
           <p v-if="docMode === 'cape'" class="muted small cape-note">
-            可保存到本地披风库；第三方账号的披风需到皮肤站网页上传。
+            3D 可拖拽旋转查看厚度，2D 适合逐像素精修；正反面可镜像复制。第三方账号的披风需到皮肤站网页上传。
           </p>
         </section>
 
-        <section v-if="docMode === 'skin'" class="side-block">
+        <section class="side-block">
           <div class="side-title">模式与模型</div>
           <div class="seg-row">
             <button
@@ -1164,7 +1223,7 @@ const partOptions = [
               2D 精修
             </button>
           </div>
-          <div class="seg-row">
+          <div v-if="docMode === 'skin'" class="seg-row">
             <button
               class="tool tool--wide"
               :class="{ 'tool--active': model === 'classic' }"
@@ -1180,6 +1239,9 @@ const partOptions = [
               纤细
             </button>
           </div>
+          <p v-else class="muted small">
+            3D 可旋转查看披风厚度；2D 适合逐像素精修。
+          </p>
         </section>
 
         <section class="side-block">
@@ -1220,6 +1282,40 @@ const partOptions = [
             @click="fillWhole = !fillWhole"
           >
             <span class="switch__dot" />整块填充
+          </button>
+        </section>
+
+        <section v-if="docMode === 'cape'" class="side-block">
+          <div class="side-title">披风选项</div>
+          <button
+            class="switch"
+            :class="{ 'switch--on': symmetry }"
+            title="绘制时把像素镜像同步到另一面"
+            @click="symmetry = !symmetry"
+          >
+            <span class="switch__dot" />正反面对称
+          </button>
+          <p v-if="mode === '2d'" class="muted small">
+            左侧为正面（外侧），右侧为背面（贴身）。
+          </p>
+          <div class="tool-row">
+            <button
+              class="tool tool--wide"
+              title="把正面镜像复制到背面"
+              @click="copyCapeFace(0, 1)"
+            >
+              正面 → 背面
+            </button>
+            <button
+              class="tool tool--wide"
+              title="把背面镜像复制到正面"
+              @click="copyCapeFace(1, 0)"
+            >
+              背面 → 正面
+            </button>
+          </div>
+          <button class="tool tool--wide" title="交换正面与背面的贴图" @click="swapCapeFaces">
+            交换正反
           </button>
         </section>
 
@@ -1359,8 +1455,9 @@ const partOptions = [
       </aside>
 
       <section class="card editor-main">
-        <div v-if="docMode === 'skin' && mode === '3d'" class="stage-wrap">
+        <div v-if="mode === '3d'" class="stage-wrap">
           <SkinPaintViewport
+            :key="docMode"
             :source="docSource"
             :version="docVersion"
             :model="model"
@@ -1368,19 +1465,21 @@ const partOptions = [
             :color="color"
             :brush-size="brushSize"
             :symmetry="symmetry"
-            :part="part"
-            :layer="layer"
+            :part="docMode === 'cape' ? 'all' : part"
+            :layer="docMode === 'cape' ? 'base' : layer"
             :ghost="ghost"
             :show-all="showAll"
-            :walk="walk"
+            :walk="docMode === 'skin' ? walk : false"
             :fill-whole="fillWhole"
-            :base-visible="layerVisible.base"
-            :overlay-visible="layerVisible.overlay"
+            :base-visible="docMode === 'cape' ? true : layerVisible.base"
+            :overlay-visible="docMode === 'cape' ? true : layerVisible.overlay"
+            :cape="docMode === 'cape'"
             :height="null"
             @commit="onViewportCommit"
             @pick="onViewportPick"
           />
           <button
+            v-if="docMode === 'skin'"
             class="tool preview-toggle"
             :class="{ 'tool--active': showAll }"
             title="所有部位和内外层都不透明显示，用来完整预览皮肤"
@@ -1389,12 +1488,12 @@ const partOptions = [
             <img class="preview-toggle__icon" :src="diamondImg" alt="" />
             预览
           </button>
-          <p v-if="!layerVisible[layer]" class="stage-blocked">
+          <p v-if="docMode === 'skin' && !layerVisible[layer]" class="stage-blocked">
             当前图层已隐藏，点亮眼睛后才能绘制
           </p>
         </div>
 
-        <div v-show="docMode === 'cape' || mode === '2d'" class="canvas-wrap">
+        <div v-show="mode === '2d'" class="canvas-wrap">
           <div ref="canvasScroll" class="canvas-scroll">
             <div
               class="canvas-stack"

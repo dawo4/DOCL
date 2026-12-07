@@ -25,6 +25,7 @@ import {
   forgetServer,
   launchServer,
   notify,
+  openFeedback,
   rememberServer,
   selectedAccount,
   selectedVersion,
@@ -36,6 +37,9 @@ type Tab = "hall" | "lan" | "room" | "direct" | "recent" | "server";
 
 const tab = ref<Tab>("lan");
 const lan = ref<LanView>({ rooms: [], error: null });
+/// 只有用户主动进入局域网页或点重新扫描时才展示组播错误，
+/// 避免启动时后台扫描失败弹出与当前操作无关的红条
+const lanErrorArmed = ref(false);
 const hall = ref<HallRoom[]>([]);
 const hallLoading = ref(false);
 const hallError = ref("");
@@ -515,7 +519,8 @@ function usedLabel(lastUsed: number) {
   ).padStart(2, "0")}`;
 }
 
-async function refreshLan() {
+async function refreshLan(armError = false) {
+  if (armError) lanErrorArmed.value = true;
   try {
     lan.value = await api.lanRooms();
   } catch (err) {
@@ -525,6 +530,15 @@ async function refreshLan() {
     now.value = Math.floor(Date.now() / 1000);
   }
 }
+
+function openLanTab() {
+  tab.value = "lan";
+  lanErrorArmed.value = true;
+}
+
+watch(tab, (value) => {
+  if (value !== "lan") lanErrorArmed.value = false;
+});
 
 async function refreshHall() {
   if (hallLoading.value) return;
@@ -1125,6 +1139,8 @@ function onDevMpTab(event: Event) {
 onMounted(() => {
   if (import.meta.env.DEV) window.addEventListener("docl-dev-mp-tab", onDevMpTab);
   loadRecents();
+  // 默认就停在局域网页：首次扫描失败也要显示错误和「反馈」入口
+  if (tab.value === "lan") lanErrorArmed.value = true;
   void refreshLan();
   void loadServerVersions();
   void refreshServer();
@@ -1174,7 +1190,7 @@ onBeforeUnmount(() => {
           <button
             class="mp-nav"
             :class="{ 'mp-nav--active': tab === 'lan' }"
-            @click="tab = 'lan'"
+            @click="openLanTab"
           >
             <AppIcon name="globe" :size="16" />
             <span>局域网发现</span>
@@ -1337,16 +1353,28 @@ onBeforeUnmount(() => {
         <div>
           <div class="section-title">局域网世界</div>
         </div>
-        <IconButton icon="refresh" label="刷新房间" :size="32" @click="refreshLan" />
+        <IconButton
+          icon="refresh"
+          label="刷新房间"
+          :size="32"
+          @click="refreshLan(true)"
+        />
       </div>
 
       <p class="muted small mp-hint">
         在游戏里对局域网开放后，同一网络下的世界会自动出现在这里；穿透联机后续接入。
       </p>
 
-      <div v-if="lan.error" class="mp-alert">
+      <div v-if="lan.error && lanErrorArmed" class="mp-alert">
         <AppIcon name="log" :size="14" />
-        {{ lan.error }}
+        <span class="mp-alert__text">{{ lan.error }}</span>
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          @click="openFeedback({ kind: 'bug-other', title: '局域网发现失败' })"
+        >
+          反馈
+        </WoodButton>
       </div>
 
       <div v-if="scanning" class="mp-empty">
@@ -1367,7 +1395,7 @@ onBeforeUnmount(() => {
             防火墙里允许 DOCL 访问专用网络。
           </span>
         </div>
-        <WoodButton variant="ghost" size="sm" @click="refreshLan">重新扫描</WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="refreshLan(true)">重新扫描</WoodButton>
       </div>
       <div v-else class="mp-list">
         <div v-for="room in lan.rooms" :key="room.id" class="mp-room">
@@ -1420,11 +1448,25 @@ onBeforeUnmount(() => {
       <div v-else-if="tcError" class="tc-alert">
         <span class="tc-alert__text">{{ tcError }}</span>
         <WoodButton variant="ghost" size="sm" @click="prepareTc">重试</WoodButton>
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          @click="openFeedback({ kind: 'bug-other', title: '陶瓦联机组件准备失败' })"
+        >
+          反馈
+        </WoodButton>
       </div>
 
       <div v-else-if="tc?.error" class="tc-alert">
         <span class="tc-alert__text">{{ tc.error }}</span>
         <WoodButton variant="ghost" size="sm" @click="prepareTc">重试</WoodButton>
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          @click="openFeedback({ kind: 'bug-other', title: '陶瓦联机状态异常' })"
+        >
+          反馈
+        </WoodButton>
       </div>
 
       <template v-else-if="tc?.running">
@@ -1544,6 +1586,13 @@ onBeforeUnmount(() => {
             @click="retryTc"
           >
             重新加入
+          </WoodButton>
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            @click="openFeedback({ kind: 'bug-other', title: '陶瓦联机异常' })"
+          >
+            反馈
           </WoodButton>
           <WoodButton variant="ghost" size="sm" @click="leaveTc">返回</WoodButton>
         </div>
@@ -2113,6 +2162,7 @@ onBeforeUnmount(() => {
 .mp-alert {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-3);
   padding: 9px 12px;
   border-radius: 0;
@@ -2122,6 +2172,11 @@ onBeforeUnmount(() => {
   box-shadow: inset 0 1px 2px rgba(90, 40, 30, 0.12);
   color: var(--danger);
   font-size: var(--text-base);
+}
+
+.mp-alert__text {
+  flex: 1;
+  min-width: 0;
 }
 
 .mp-empty {
@@ -2240,6 +2295,7 @@ onBeforeUnmount(() => {
 .tc-alert {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-4);
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--danger) 34%, var(--line-strong));

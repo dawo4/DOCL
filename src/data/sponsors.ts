@@ -5,12 +5,18 @@
 ///
 /// 只写赞助者同意公开的名字/昵称；留言与日期可留空，不写金额。
 export interface Sponsor {
-  /// 显示名，可用昵称
+  /// 显示名，可用昵称；匿名支持者留空
   name: string;
   /// 可选留言
   message?: string;
   /// 支持时间，YYYY-MM-DD 或 YYYY-MM
   date?: string;
+  /// iron / gold / diamond；空字符串表示未标注档位
+  tier?: "iron" | "gold" | "diamond" | "";
+  /// 置顶展示
+  pinned?: boolean;
+  /// 匿名支持者：前端显示为「匿名支持者」
+  anonymous?: boolean;
 }
 
 export const SPONSORS: Sponsor[] = [];

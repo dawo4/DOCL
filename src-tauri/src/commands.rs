@@ -651,6 +651,57 @@ pub async fn reinstall_loader(
 }
 
 #[tauri::command]
+pub async fn update_game_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version_id: String,
+    game_version: String,
+    job_id: Option<String>,
+) -> CmdResult<InstalledVersion> {
+    if state.child_pid.lock().unwrap().is_some() {
+        return Err(err("请先关闭游戏，再更新 Minecraft 版本"));
+    }
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(
+        &state,
+        job_id,
+        "install",
+        format!("准备升级到 {game_version}…"),
+    );
+    download::reset_failed_batch(&progress.job);
+    let result = install::update_game_version(
+        &app,
+        &state.client,
+        &cfg,
+        &version_id,
+        &game_version,
+        progress.clone(),
+    )
+    .await;
+    finish_job(&state, &app, &progress);
+    result.map_err(err)
+}
+
+#[tauri::command]
+pub async fn remove_loader(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version_id: String,
+    job_id: Option<String>,
+) -> CmdResult<InstalledVersion> {
+    if state.child_pid.lock().unwrap().is_some() {
+        return Err(err("请先关闭游戏，再移除加载器"));
+    }
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "准备移除加载器…".to_string());
+    download::reset_failed_batch(&progress.job);
+    let result =
+        install::remove_loader(&app, &state.client, &cfg, &version_id, progress.clone()).await;
+    finish_job(&state, &app, &progress);
+    result.map_err(err)
+}
+
+#[tauri::command]
 pub async fn update_loader(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1788,6 +1839,15 @@ pub fn instance_context(
         game_version,
         loader,
     })
+}
+
+#[tauri::command]
+pub fn instance_components(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<Vec<install::InstanceComponent>> {
+    let cfg = state.config.lock().unwrap().clone();
+    install::instance_components(&cfg, &version_id).map_err(err)
 }
 
 #[derive(serde::Serialize)]

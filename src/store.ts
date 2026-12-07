@@ -947,7 +947,7 @@ export async function reinstallLoader(versionId: string) {
     message: "准备重装加载器…",
     doneMessage: "加载器已重装",
     errorPrefix: "重装加载器失败",
-    key: `reload:${versionId}`,
+    key: `mutate:${versionId}`,
     run: async (jobId) => {
       await api.reinstallLoader(versionId, jobId);
       await refreshInstalled();
@@ -958,6 +958,49 @@ export async function reinstallLoader(versionId: string) {
   return result === true;
 }
 
+/// 升级 Minecraft 版本：新建目标版本实例并迁移内容，旧实例保留
+export async function updateGameVersion(versionId: string, gameVersion: string) {
+  let created = "";
+  const result = await enqueueJob<boolean>({
+    title: "更新 Minecraft 版本",
+    stage: "install",
+    message: `准备升级到 ${gameVersion}…`,
+    doneMessage: "新版本实例已创建",
+    errorPrefix: "更新 Minecraft 版本失败",
+    key: `mutate:${versionId}`,
+    run: async (jobId) => {
+      const installed = await api.updateGameVersion(versionId, gameVersion, jobId);
+      created = installed.id;
+      await refreshInstalled();
+      await refreshInstanceMetas();
+      await selectVersion(installed.id);
+      await refreshConfig();
+      return true;
+    },
+  });
+  return result ? created : "";
+}
+
+/// 移除加载器：转为原版实例，mods / 存档 / 配置保留
+export async function removeLoader(versionId: string) {
+  const result = await enqueueJob<boolean>({
+    title: "移除加载器",
+    stage: "install",
+    message: "准备移除加载器…",
+    doneMessage: "已转为原版实例",
+    errorPrefix: "移除加载器失败",
+    key: `mutate:${versionId}`,
+    run: async (jobId) => {
+      await api.removeLoader(versionId, jobId);
+      await refreshInstalled();
+      await refreshInstanceMetas();
+      await refreshConfig();
+      return true;
+    },
+  });
+  return result;
+}
+
 /// 升级加载器版本：实例 id 与目录不变，mods / 存档 / 配置都不搬动
 export async function updateLoader(versionId: string, loaderVersion?: string) {
   const result = await enqueueJob<boolean>({
@@ -966,7 +1009,7 @@ export async function updateLoader(versionId: string, loaderVersion?: string) {
     message: "准备更新加载器…",
     doneMessage: "加载器已更新",
     errorPrefix: "更新加载器失败",
-    key: `loadup:${versionId}`,
+    key: `mutate:${versionId}`,
     run: async (jobId) => {
       await api.updateLoader(versionId, loaderVersion, jobId);
       await refreshInstalled();

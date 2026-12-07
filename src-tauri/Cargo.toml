@@ -1,6 +1,6 @@
 [package]
 name = "mc-launcher"
-version = "1.7.8"
+version = "1.7.9"
 description = "DOCL - Minecraft 第三方启动器"
 authors = ["deepseekwork"]
 license = "AGPL-3.0-only"
@@ -40,3 +40,4 @@ base64 = "0.22"
 socket2 = "0.6"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+tar = "0.4"

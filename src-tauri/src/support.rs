@@ -151,6 +151,12 @@ pub struct Sponsor {
     pub name: String,
     pub message: String,
     pub date: String,
+    /// iron / gold / diamond；空字符串表示未标注档位
+    pub tier: String,
+    /// 置顶展示
+    pub pinned: bool,
+    /// 匿名支持者：不向前端发送真实昵称
+    pub anonymous: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -189,7 +195,11 @@ fn save_cache(file: &SponsorsFile) {
 
 fn load_cache() -> Option<SponsorsFile> {
     let bytes = std::fs::read(cache_path()).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let mut file: SponsorsFile = serde_json::from_slice(&bytes).ok()?;
+    // 旧版本缓存没有 tier / anonymous 字段，读出来后也要重新归一化，
+    // 避免匿名支持者的真实昵称从旧缓存直接下发
+    file.sponsors = normalize(file.sponsors);
+    Some(file)
 }
 
 /// 名字、留言、日期都来自公开名单：截断长度、跳过空名字，避免脏数据撑破界面
@@ -197,14 +207,30 @@ fn normalize(items: Vec<Sponsor>) -> Vec<Sponsor> {
     items
         .into_iter()
         .filter_map(|item| {
-            let name: String = item.name.trim().chars().take(24).collect();
-            if name.is_empty() {
+            // 匿名支持者不把真实昵称带到前端与缓存里
+            let anonymous = item.anonymous;
+            let name: String = if anonymous {
+                String::new()
+            } else {
+                item.name.trim().chars().take(24).collect()
+            };
+            if name.is_empty() && !anonymous {
                 return None;
             }
+            // 兼容旧写法：supporter → 铁块，plus → 金块；新数据可用 iron / gold / diamond
+            let tier = match item.tier.trim().to_ascii_lowercase().as_str() {
+                "diamond" => "diamond",
+                "gold" | "plus" => "gold",
+                "iron" | "supporter" => "iron",
+                _ => "",
+            };
             Some(Sponsor {
                 name,
                 message: item.message.trim().chars().take(80).collect(),
                 date: item.date.trim().chars().take(16).collect(),
+                tier: tier.to_string(),
+                pinned: item.pinned,
+                anonymous,
             })
         })
         .take(200)
@@ -354,6 +380,33 @@ mod tests {
         .unwrap();
         assert_eq!(long.sponsors[0].name.chars().count(), 24);
         assert_eq!(long.sponsors[0].message.chars().count(), 80);
+    }
+
+    /// 档位、置顶、匿名字段：未知档位归空，匿名记录不暴露真实昵称
+    #[test]
+    fn parses_sponsor_tier_and_privacy_fields() {
+        let parsed = parse_sponsors(
+            r#"{"sponsors":[
+                {"name":"小明","tier":"diamond","pinned":true},
+                {"name":"小红","tier":"plus"},
+                {"name":"小刚","tier":"unknown"},
+                {"name":"真名","anonymous":true,"tier":"supporter"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.sponsors.len(), 4);
+        assert_eq!(parsed.sponsors[0].tier, "diamond");
+        assert!(parsed.sponsors[0].pinned);
+        assert!(!parsed.sponsors[0].anonymous);
+        // 旧写法 plus / supporter 仍兼容到金块 / 铁块
+        assert_eq!(parsed.sponsors[1].tier, "gold");
+        assert_eq!(parsed.sponsors[2].tier, "");
+        assert!(!parsed.sponsors[2].pinned);
+
+        let anonymous = &parsed.sponsors[3];
+        assert!(anonymous.anonymous);
+        assert!(anonymous.name.is_empty());
+        assert_eq!(anonymous.tier, "iron");
     }
 
     #[test]

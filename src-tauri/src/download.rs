@@ -542,6 +542,10 @@ const SLOW_SOURCE_BYTES_PER_SEC: u64 = 256 * 1024;
 /// 速度探测窗口，太短容易被网络抖动误判
 const SLOW_PROBE_WINDOW: Duration = Duration::from_secs(6);
 
+/// 写盘缓冲。网络分块通常只有几 KB，直接逐块 await 写文件会让
+/// 几十个并发下载各自排队进阻塞线程池，磁盘越忙后面越慢。
+const WRITE_BUFFER: usize = 256 * 1024;
+
 /// 临时性失败（5xx / 超时）：换源并等待后仍有较大概率成功，
 /// 退避时间比 4xx 长，避免服务端短暂不可用时三次连撞。
 #[derive(Debug)]
@@ -662,8 +666,11 @@ async fn open_stream(
     Ok(resp)
 }
 
-/// 首选源 2 秒没拿到响应时，并发试另一个源，先连上的算赢。
+/// 首选源 4 秒没拿到响应时，并发试另一个源，先连上的算赢。
 /// 竞速只发生在连接/响应头阶段：输的一方还没开始写文件，丢弃即可。
+/// 2 秒太激进：源站繁忙时每个文件都会多打一条重复请求，反而把源站拖得更慢。
+const HEDGE_DELAY: Duration = Duration::from_secs(4);
+
 async fn open_hedged(
     client: &reqwest::Client,
     primary: &str,
@@ -672,7 +679,7 @@ async fn open_hedged(
     resume_from: u64,
 ) -> Result<(reqwest::Response, String)> {
     let mut primary_fut = Box::pin(open_stream(client, primary, label, resume_from));
-    match tokio::time::timeout(Duration::from_secs(2), &mut primary_fut).await {
+    match tokio::time::timeout(HEDGE_DELAY, &mut primary_fut).await {
         Ok(result) => result.map(|resp| (resp, primary.to_string())),
         Err(_) => {
             let Some(alternate) = alternate else {
@@ -789,6 +796,7 @@ async fn fetch_to_file(
     let probe_start = Instant::now();
     let mut probe_bytes = 0u64;
     let mut probed = false;
+    let mut write_buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
     loop {
         if progress.is_cancelled() {
             // 保留 .part，下次重试可以续传
@@ -821,7 +829,11 @@ async fn fetch_to_file(
             }
         };
         hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        write_buffer.extend_from_slice(&chunk);
+        if write_buffer.len() >= WRITE_BUFFER {
+            file.write_all(&write_buffer).await?;
+            write_buffer.clear();
+        }
         tracker.add(chunk.len() as u64);
         throttle(chunk.len() as u64).await;
 
@@ -846,6 +858,10 @@ async fn fetch_to_file(
                 }
             }
         }
+    }
+    if !write_buffer.is_empty() {
+        file.write_all(&write_buffer).await?;
+        write_buffer.clear();
     }
     file.flush().await?;
     drop(file);
@@ -1072,14 +1088,33 @@ async fn store_in_cache(task: &FileTask) {
     if let Some(parent) = cached.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    if tokio::fs::hard_link(&task.dest, &cached).await.is_ok() {
-        return;
-    }
-    let _ = tokio::fs::copy(&task.dest, &cached).await;
+    // 只做同盘硬链接。跨盘 copy 会把每个文件再完整写一遍，
+    // 文件越多越和下载抢磁盘，反而让后面越来越慢；缓存拿不到同盘硬链接就放弃。
+    let _ = tokio::fs::hard_link(&task.dest, &cached).await;
+}
+
+/// 缓存清理节流：单文件下载（例如逐个安装 Mod）也会走到这里，
+/// 每下完一个文件就扫一遍缓存目录，缓存条目越多越慢，表现为越下越慢。
+const PRUNE_INTERVAL: Duration = Duration::from_secs(120);
+static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn prune_due(now: Instant, last: Option<Instant>) -> bool {
+    last.map(|time| now.duration_since(time) >= PRUNE_INTERVAL)
+        .unwrap_or(true)
 }
 
 /// 每批任务结束后清理一次缓存，避免无限增长
 pub async fn prune_download_cache() {
+    let now = Instant::now();
+    {
+        let Ok(mut last) = LAST_PRUNE.lock() else {
+            return;
+        };
+        if !prune_due(now, *last) {
+            return;
+        }
+        *last = Some(now);
+    }
     let dir = crate::config::data_dir().join("download-cache");
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return;
@@ -1330,6 +1365,54 @@ pub fn reset_failed_batch(job: &str) {
     list.retain(|item| item.job != job);
 }
 
+/// 自适应并发：连续失败才降速，连续成功就逐步恢复。
+/// 旧的「每 16 个结果看一次失败率」有两个问题：
+/// 1. 少量偶发失败会把并发直接砍半；
+/// 2. 批次末尾不足 16 个文件时永远等不到恢复，表现为「后面越下越慢」。
+struct AdaptiveLimit {
+    limit: usize,
+    max: usize,
+    ok_streak: u32,
+    fail_streak: u32,
+}
+
+impl AdaptiveLimit {
+    /// 再降也不低于这个值，避免一次网络抖动把大整合包拖成单线程
+    const MIN: usize = 4;
+    /// 连续失败达到这个数才降速
+    const FAIL_DROP: u32 = 4;
+    /// 连续成功达到这个数就恢复一档
+    const OK_RECOVER: u32 = 8;
+    const STEP: usize = 4;
+
+    fn new(max: usize) -> Self {
+        Self {
+            limit: max,
+            max,
+            ok_streak: 0,
+            fail_streak: 0,
+        }
+    }
+
+    fn on_success(&mut self) {
+        self.fail_streak = 0;
+        self.ok_streak += 1;
+        if self.limit < self.max && self.ok_streak >= Self::OK_RECOVER {
+            self.limit = (self.limit + Self::STEP).min(self.max);
+            self.ok_streak = 0;
+        }
+    }
+
+    fn on_failure(&mut self) {
+        self.ok_streak = 0;
+        self.fail_streak += 1;
+        if self.fail_streak >= Self::FAIL_DROP {
+            self.limit = (self.limit / 2).max(Self::MIN).min(self.max);
+            self.fail_streak = 0;
+        }
+    }
+}
+
 pub async fn run_tasks(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -1385,18 +1468,16 @@ pub async fn run_tasks_reporting(
     let pending = tasks;
     let mut index = 0usize;
     let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut limit = conc;
+    let mut adaptive = AdaptiveLimit::new(conc);
     let mut failed: Vec<(String, String)> = Vec::new();
     let mut failed_tasks: Vec<FileTask> = Vec::new();
     let mut cancel_err: Option<anyhow::Error> = None;
-    let mut recent_ok = 0u32;
-    let mut recent_fail = 0u32;
 
     loop {
         // 暂停时不再派发新文件，等在途任务自然停下
         progress.wait_if_paused().await;
         // 按当前并发上限补满在途任务
-        while in_flight.len() < limit && index < pending.len() {
+        while in_flight.len() < adaptive.limit && index < pending.len() {
             let task = pending[index].clone();
             index += 1;
             let client = client.clone();
@@ -1425,9 +1506,7 @@ pub async fn run_tasks_reporting(
             }
             next = in_flight.next() => {
                 match next {
-                    Some((_, Ok(()))) => {
-                        recent_ok += 1;
-                    }
+                    Some((_, Ok(()))) => adaptive.on_success(),
                     Some((task, Err(err))) => {
                         if progress.is_cancelled() {
                             cancel_err = Some(err);
@@ -1435,20 +1514,9 @@ pub async fn run_tasks_reporting(
                         }
                         failed.push((task.label.clone(), err.to_string()));
                         failed_tasks.push(task);
-                        recent_fail += 1;
+                        adaptive.on_failure();
                     }
                     None => {}
-                }
-                // 自适应并发：失败率高就减半，稳定成功再慢慢加回上限
-                if recent_ok + recent_fail >= 16 {
-                    let rate = recent_fail as f64 / (recent_ok + recent_fail) as f64;
-                    if rate > 0.2 {
-                        limit = (limit / 2).max(4).min(conc);
-                    } else if rate < 0.05 {
-                        limit = (limit + 4).min(conc);
-                    }
-                    recent_ok = 0;
-                    recent_fail = 0;
                 }
             }
         }
@@ -1565,6 +1633,77 @@ mod tests {
         let batch = take_failed_batch(Some("job-merge")).unwrap();
         assert_eq!(batch.tasks.len(), 2);
         assert_eq!(batch.concurrency, 6);
+    }
+
+    /// 零星失败不应该把并发砍半，连续失败才降速
+    #[test]
+    fn adaptive_limit_only_drops_after_consecutive_failures() {
+        let mut adaptive = AdaptiveLimit::new(16);
+        adaptive.on_failure();
+        adaptive.on_failure();
+        adaptive.on_failure();
+        assert_eq!(adaptive.limit, 16, "零星失败不应降并发");
+
+        adaptive.on_success();
+        adaptive.on_failure();
+        adaptive.on_failure();
+        adaptive.on_failure();
+        assert_eq!(adaptive.limit, 16, "成功会重置连续失败计数");
+
+        adaptive.on_failure();
+        assert_eq!(adaptive.limit, 8);
+    }
+
+    /// 批次末尾不足 16 个文件时也要能恢复并发，不能一直卡在低并发
+    #[test]
+    fn adaptive_limit_recovers_at_the_tail() {
+        let mut adaptive = AdaptiveLimit::new(16);
+        for _ in 0..AdaptiveLimit::FAIL_DROP {
+            adaptive.on_failure();
+        }
+        assert_eq!(adaptive.limit, 8);
+
+        for _ in 0..AdaptiveLimit::OK_RECOVER {
+            adaptive.on_success();
+        }
+        assert_eq!(adaptive.limit, 12, "连续成功后应恢复一档");
+
+        for _ in 0..AdaptiveLimit::OK_RECOVER {
+            adaptive.on_success();
+        }
+        assert_eq!(adaptive.limit, 16);
+    }
+
+    /// 逐个下载资源时不能每完成一个文件就扫一遍缓存目录
+    #[test]
+    fn prune_is_throttled_between_small_batches() {
+        let now = Instant::now();
+        assert!(prune_due(now, None));
+        assert!(!prune_due(now, Some(now)));
+        assert!(prune_due(
+            now,
+            now.checked_sub(PRUNE_INTERVAL + Duration::from_secs(1))
+        ));
+    }
+
+    /// 降速有下限、恢复有上限
+    #[test]
+    fn adaptive_limit_stays_within_bounds() {
+        let mut narrow = AdaptiveLimit::new(2);
+        for _ in 0..20 {
+            narrow.on_failure();
+        }
+        assert_eq!(narrow.limit, 2);
+
+        let mut wide = AdaptiveLimit::new(64);
+        for _ in 0..AdaptiveLimit::FAIL_DROP {
+            wide.on_failure();
+        }
+        assert_eq!(wide.limit, 32);
+        for _ in 0..100 {
+            wide.on_success();
+        }
+        assert_eq!(wide.limit, 64);
     }
 
     /// 极简 HTTP/1.1 测试服务：按请求文本返回固定响应，用完即断
