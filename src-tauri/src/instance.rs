@@ -77,6 +77,16 @@ pub fn save(cfg: &Config, version_id: &str, meta: &InstanceMeta) -> Result<()> {
     save_map(&map)
 }
 
+/// 设置页只回传可编辑字段，保存时保留导入时记录的依赖和隔离状态。
+pub(crate) fn preserve_managed(incoming: &mut InstanceMeta, existing: &InstanceMeta) {
+    if incoming.owned_deps.is_none() {
+        incoming.owned_deps = existing.owned_deps.clone();
+    }
+    if incoming.isolated.is_none() {
+        incoming.isolated = existing.isolated;
+    }
+}
+
 pub fn remove(cfg: &Config, version_id: &str) -> Result<()> {
     let mut map = load_map();
     let mut changed = map.remove(&meta_key(cfg, version_id)).is_some();
@@ -1531,5 +1541,22 @@ mod tests {
             owned_dependencies("我的整合包", &meta),
             vec!["1.21".to_string()]
         );
+    }
+
+    /// 设置页只提交可编辑字段，保存时不能把导入记录的依赖清空
+    #[test]
+    fn settings_save_keeps_owned_deps() {
+        let existing = InstanceMeta {
+            owned_deps: Some(vec!["1.7.10-Forge10.13.4.1614-1.7.10".into(), "1.7.10".into()]),
+            isolated: Some(true),
+            ..Default::default()
+        };
+        let mut incoming = InstanceMeta {
+            display_name: Some("GTNH 2.9.2".into()),
+            ..Default::default()
+        };
+        preserve_managed(&mut incoming, &existing);
+        assert_eq!(incoming.owned_deps, existing.owned_deps);
+        assert_eq!(incoming.isolated, Some(true));
     }
 }

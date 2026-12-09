@@ -46,6 +46,7 @@ import WoodToggle from "../components/WoodToggle.vue";
 import WorldSettingsModal from "../components/WorldSettingsModal.vue";
 import {
   exportModpack,
+  installLoader,
   launchVersion,
   notify,
   openCommunity,
@@ -1073,6 +1074,10 @@ watch(
     gameUpdateOpen.value = false;
     gameUpdateTarget.value = "";
     gameUpdateQuery.value = "";
+    loaderInstallOpen.value = false;
+    loaderInstallError.value = "";
+    loaderInstallVersions.value = [];
+    loaderInstallVersion.value = "";
     componentsToken += 1;
     components.value = [];
     if (tab.value === "components") void loadComponents();
@@ -1102,7 +1107,9 @@ async function loadComponents() {
   }
 }
 
-function componentStatusLabel(status: string) {
+function componentStatusLabel(item: InstanceComponent) {
+  // 原版实例：可安装的加载器行统一显示「未安装」
+  if (item.action === "install_loader") return "未安装";
   const labels: Record<string, string> = {
     ok: "已安装",
     managed: "整合包管理",
@@ -1111,7 +1118,91 @@ function componentStatusLabel(status: string) {
     missing: "未安装",
     available: "可叠加",
   };
-  return labels[status] ?? status;
+  return labels[item.status] ?? item.status;
+}
+
+/// 原版实例直接安装加载器：安装后加载器与原版合并成一个自包含版本
+const loaderInstallOpen = ref(false);
+const loaderInstallLoader = ref("");
+const loaderInstallLabel = ref("");
+const loaderInstallVersions = ref<LoaderVersion[]>([]);
+const loaderInstallVersion = ref("");
+const loaderInstallLoading = ref(false);
+const loaderInstallBusy = ref(false);
+const loaderInstallError = ref("");
+
+async function openLoaderInstall(loader: string) {
+  const value = info.value;
+  if (!value || isGameRunning.value || !loader) return;
+  loaderInstallOpen.value = true;
+  loaderInstallLoader.value = loader;
+  loaderInstallLabel.value = loaderName(loader);
+  loaderInstallVersions.value = [];
+  loaderInstallVersion.value = "";
+  loaderInstallError.value = "";
+  loaderInstallLoading.value = true;
+  try {
+    const list = await api.loaderVersions(value.game_version, loader);
+    // 快速关闭或切换加载器时只认最后一次请求
+    if (loaderInstallLoader.value !== loader) return;
+    loaderInstallVersions.value = list;
+    const preferred = list.find((item) => item.recommended) ?? list[0];
+    loaderInstallVersion.value = preferred?.version ?? "";
+  } catch (err) {
+    if (loaderInstallLoader.value !== loader) return;
+    loaderInstallError.value = `获取加载器版本失败：${String(err)}`;
+  } finally {
+    if (loaderInstallLoader.value === loader) loaderInstallLoading.value = false;
+  }
+}
+
+async function installLoaderNow() {
+  const value = info.value;
+  if (
+    !value ||
+    !loaderInstallLoader.value ||
+    !loaderInstallVersion.value ||
+    loaderInstallBusy.value
+  ) {
+    return;
+  }
+  if (isGameRunning.value) {
+    notify("请先关闭游戏，再安装加载器", "err");
+    return;
+  }
+  loaderInstallBusy.value = true;
+  loaderInstallError.value = "";
+  try {
+    // Cleanroom 是自包含清单，无法与原版合并，只能作为独立版本安装
+    const standalone = loaderInstallLoader.value === "cleanroom";
+    const installed = await installLoader(
+      value.game_version,
+      loaderInstallLoader.value,
+      loaderInstallVersion.value,
+      !standalone
+    );
+    if (!installed) {
+      loaderInstallError.value = "加载器安装未完成，请查看下载任务里的原因";
+      return;
+    }
+    loaderInstallOpen.value = false;
+    // 原实例仍存在说明没有合并（Cleanroom 或原版被其他版本继承）
+    const remains = store.installed.some((item) => item.id === value.id);
+    if (!remains) {
+      // 合并后原实例目录已被清理，当前页要跟到新版本，避免继续操作一个不存在的实例
+      store.instanceId = installed.id;
+      await loadAll();
+    }
+    notify(
+      remains
+        ? `已安装 ${loaderInstallLabel.value}，原实例保留`
+        : `已安装 ${loaderInstallLabel.value}，已合并为新版本`
+    );
+  } catch (err) {
+    loaderInstallError.value = String(err);
+  } finally {
+    loaderInstallBusy.value = false;
+  }
 }
 
 async function openLoaderUpdate() {
@@ -2285,7 +2376,7 @@ function launchOrStop() {
           </div>
 
           <p class="muted small">
-            这里管理当前实例的组件；安装新的加载器实例请到下载页，各实例互相隔离。
+            这里管理当前实例的组件；原版实例可以直接选择加载器安装，安装后与原版合并为一个版本。
           </p>
 
           <p v-if="componentsLoading" class="component-loading muted small">正在读取组件…</p>
@@ -2307,7 +2398,7 @@ function launchOrStop() {
                   <strong>{{ item.label }}</strong>
                   <span v-if="item.version" class="component__version mono">{{ item.version }}</span>
                   <span class="component__state">
-                    {{ item.kind === "minecraft" ? "当前版本" : componentStatusLabel(item.status) }}
+                    {{ item.kind === "minecraft" ? "当前版本" : componentStatusLabel(item) }}
                   </span>
                 </div>
                 <p v-if="item.note" class="component__note">{{ item.note }}</p>
@@ -2359,7 +2450,16 @@ function launchOrStop() {
                   校验文件
                 </WoodButton>
                 <WoodButton
-                  v-if="item.status === 'missing'"
+                  v-if="item.kind === 'loader' && item.action === 'install_loader'"
+                  variant="soft"
+                  size="sm"
+                  :disabled="isGameRunning"
+                  @click="openLoaderInstall(item.id)"
+                >
+                  安装
+                </WoodButton>
+                <WoodButton
+                  v-if="item.status === 'missing' && item.action !== 'install_loader'"
                   variant="soft"
                   size="sm"
                   @click="store.page = 'download'"
@@ -3225,6 +3325,52 @@ function launchOrStop() {
       @close="worldSettingsFolder = null"
       @saved="onWorldSettingsSaved"
     />
+
+    <WoodModal
+      v-if="loaderInstallOpen"
+      :title="`安装 ${loaderInstallLabel}`"
+      :width="420"
+      @close="loaderInstallOpen = false"
+    >
+      <div class="check-body">
+        <p v-if="loaderInstallLoader === 'cleanroom'" class="muted small">
+          Cleanroom 是自包含清单，会安装为独立版本，原实例保留。
+        </p>
+        <p v-else class="muted small">
+          将安装到 Minecraft {{ info?.game_version }}；安装后加载器与原版合并为一个版本，mods、存档与设置会一起带过去。如果原版仍被其他版本继承，会保留原版并创建独立版本。
+        </p>
+        <p v-if="loaderInstallLoading" class="muted small">正在获取可用版本…</p>
+        <p v-else-if="loaderInstallError" class="loader-install__error">{{ loaderInstallError }}</p>
+        <p v-else-if="!loaderInstallVersions.length" class="muted small">
+          没有找到适配当前游戏版本的 {{ loaderInstallLabel }}。
+        </p>
+        <div v-else class="loader-update">
+          <button
+            v-for="version in loaderInstallVersions"
+            :key="version.version"
+            class="loader-update__item"
+            :class="{ 'loader-update__item--active': loaderInstallVersion === version.version }"
+            @click="loaderInstallVersion = version.version"
+          >
+            <span class="mono">{{ version.version }}</span>
+            <span v-if="version.recommended" class="tag tag--grass">推荐</span>
+          </button>
+        </div>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="loaderInstallBusy" @click="loaderInstallOpen = false">
+          取消
+        </WoodButton>
+        <WoodButton
+          variant="primary"
+          size="sm"
+          :disabled="loaderInstallBusy || loaderInstallLoading || !loaderInstallVersion"
+          @click="installLoaderNow"
+        >
+          {{ loaderInstallBusy ? "正在安装…" : "安装到此版本" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
 
     <WoodModal
       v-if="checkOpen"
@@ -5658,5 +5804,12 @@ function launchOrStop() {
     min-height: 160px;
     max-height: 240px;
   }
+}
+
+.loader-install__error {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: #b4483c;
+  overflow-wrap: anywhere;
 }
 </style>

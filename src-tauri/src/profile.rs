@@ -26,6 +26,18 @@ const LITELOADER_UID: &str = "com.mumfrey.liteloader";
 const LITELOADER_SNAPSHOTS: &str =
     "https://repo.mumfrey.com/content/repositories/snapshots/com/mumfrey/liteloader/";
 
+/// 已有文件是否真的可复用：清单给了 SHA1 就按 SHA1 校验，
+/// 否则只看长度。旧版 Forge 清单里的库长度缺失，只有 SHA1 能挡住残缺文件。
+async fn download_up_to_date(dest: &Path, size: u64, sha1: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(dest) else {
+        return false;
+    };
+    if size > 0 && meta.len() != size {
+        return false;
+    }
+    download::sha1_matches(dest, sha1).await
+}
+
 /// 按一份版本清单安装成可启动的版本。
 ///
 /// 清单里的路径与下载地址都来自外部，落盘前统一校验；
@@ -91,11 +103,7 @@ async fn install_profile_files(
     if detail.inherits_from.is_none() {
         if let Some(dl) = detail.downloads.as_ref().and_then(|d| d.client.as_ref()) {
             let dest = version_dir.join(format!("{version_id}.jar"));
-            let up_to_date = dest.exists()
-                && (dl.size == 0
-                    || std::fs::metadata(&dest)
-                        .map(|m| m.len() == dl.size)
-                        .unwrap_or(false));
+            let up_to_date = download_up_to_date(&dest, dl.size, &dl.sha1).await;
             if !up_to_date {
                 progress.set_message("正在下载游戏本体…");
                 download::run_tasks(
@@ -146,11 +154,7 @@ async fn install_profile_files(
             bail!("库 {} 的下载地址不是 https：{}", lib.name, dl.url);
         }
         let dest = game_root.join("libraries").join(relative);
-        let up_to_date = dest.exists()
-            && (dl.size == 0
-                || std::fs::metadata(&dest)
-                    .map(|m| m.len() == dl.size)
-                    .unwrap_or(false));
+        let up_to_date = download_up_to_date(&dest, dl.size, &dl.sha1).await;
         if up_to_date {
             continue;
         }
@@ -652,6 +656,7 @@ fn installed_from_detail(cfg: &Config, version_id: &str) -> Result<InstalledVers
         java_major: merged.detail.required_java(),
         game_version,
         loader,
+        warning: None,
     })
 }
 

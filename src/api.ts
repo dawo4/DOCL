@@ -66,6 +66,8 @@ export interface ServerPack {
   /// 包里没有启动文件，开服时需要自动安装加载器
   needs_install: boolean;
   loader_version: string;
+  /// 启动脚本里写的 -Xmx（MB）；缺省跟随启动器全局内存
+  memory_mb?: number;
 }
 
 export interface ServerOptions {
@@ -78,6 +80,8 @@ export interface ServerOptions {
   accept_eula: boolean;
   /// 开服人自己的游戏 ID，开启白名单时自动写入
   player_name: string;
+  /// 手动指定内存（MB）；不填跟随整合包脚本或启动器全局
+  memory_mb?: number;
 }
 
 export interface ServerSnapshot {
@@ -300,6 +304,8 @@ export interface InstalledVersion {
   loader: string;
   /// 仅作为整合包父版本存在
   dependency: boolean;
+  /// 安装成功但后续步骤（如独立化）失败时的提示
+  warning?: string;
 }
 
 export interface LoaderOption {
@@ -342,7 +348,7 @@ export interface InstanceComponent {
   /// ok / managed / incompatible / unsupported / missing / available
   status: string;
   note: string;
-  /// update / update_pack / recheck / none
+  /// update / update_pack / recheck / install_loader / none
   action: string;
 }
 
@@ -1363,8 +1369,20 @@ export const api = {
     invoke<LoaderOption[]>("loader_options", { versionId }),
   loaderVersions: (versionId: string, loader: string) =>
     invoke<LoaderVersion[]>("loader_versions", { versionId, loader }),
-  installLoader: (versionId: string, loader: string, loaderVersion?: string, jobId?: string) =>
-    invoke<InstalledVersion>("install_loader", { versionId, loader, loaderVersion, jobId }),
+  installLoader: (
+    versionId: string,
+    loader: string,
+    loaderVersion?: string,
+    jobId?: string,
+    merge?: boolean
+  ) =>
+    invoke<InstalledVersion>("install_loader", {
+      versionId,
+      loader,
+      loaderVersion,
+      jobId,
+      merge,
+    }),
   /// 安装外部传入的 version.json（Cleanroom 安装包等），B1 只提供命令，界面入口后续接
   installProfileArchive: (path: string, versionId?: string, jobId?: string) =>
     invoke<InstalledVersion>("install_profile_archive", { path, versionId, jobId }),

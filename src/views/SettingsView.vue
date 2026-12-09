@@ -32,6 +32,7 @@ import IconButton from "../components/IconButton.vue";
 import ThemeEditor from "../components/ThemeEditor.vue";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
+import WoodModal from "../components/WoodModal.vue";
 import WoodSelect from "../components/WoodSelect.vue";
 import WoodSlider from "../components/WoodSlider.vue";
 import WoodToggle from "../components/WoodToggle.vue";

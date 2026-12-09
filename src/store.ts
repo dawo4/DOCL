@@ -904,7 +904,8 @@ export function installVersion(id: string) {
 export function installLoader(
   versionId: string,
   loader: string,
-  loaderVersion?: string
+  loaderVersion?: string,
+  merge?: boolean
 ) {
   return enqueueJob({
     title: `${versionId} · ${loader}${loaderVersion ? ` ${loaderVersion}` : ""}`,
@@ -916,7 +917,7 @@ export function installLoader(
     run: async (jobId) => {
       let installed: InstalledVersion;
       try {
-        installed = await api.installLoader(versionId, loader, loaderVersion, jobId);
+        installed = await api.installLoader(versionId, loader, loaderVersion, jobId, merge);
       } catch (err) {
         // Cleanroom 等自包含加载器缺 Java 时后端返回 NEED_JAVA:<大版本>，
         // 交给统一的 Java 弹窗，不自动重试安装（避免连着两次大下载）
@@ -932,6 +933,7 @@ export function installLoader(
         }
         throw err;
       }
+      if (installed.warning) notify(installed.warning, "err");
       await refreshInstalled();
       await refreshConfig();
       return installed;

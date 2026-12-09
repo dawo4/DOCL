@@ -9,7 +9,7 @@
 use crate::config::Config;
 use crate::download::{self, FileTask, ProgressState};
 use crate::install;
-use crate::models::Library;
+use crate::models::{Library, VersionDetail};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
@@ -103,6 +103,86 @@ pub fn installer_usable(installer_path: &Path) -> bool {
         Err(_) => 0,
     };
     size > 64
+}
+
+/// 旧版安装器（Forge 1.7.10 / 1.8.x 等）内嵌的版本清单。
+pub struct LegacyProfile {
+    pub detail: VersionDetail,
+    pub game_version: String,
+    /// 安装器里的 universal jar 条目名（相对压缩包根）
+    pub embedded_jar: Option<String>,
+}
+
+/// 旧版安装器只支持 `--installServer`，客户端安装只能在 GUI 里点，
+/// 传给官方安装器的 `--installClient` 会直接报“无法识别的选项”。
+/// 这里把 `install_profile.json` 的 `versionInfo` 当作版本清单直接安装。
+pub fn legacy_profile(installer_path: &Path) -> Option<LegacyProfile> {
+    let bytes = read_entry(installer_path, "install_profile.json").ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let version_info = value.get("versionInfo")?;
+    let mut detail: VersionDetail = serde_json::from_value(version_info.clone()).ok()?;
+    if detail.id.trim().is_empty() {
+        return None;
+    }
+    let game_version = value
+        .get("install")
+        .and_then(|install| install.get("minecraft"))
+        .and_then(serde_json::Value::as_str)
+        .or(detail.inherits_from.as_deref())?
+        .trim()
+        .to_string();
+    if game_version.is_empty() {
+        return None;
+    }
+    if detail.inherits_from.is_none() {
+        detail.inherits_from = Some(game_version.clone());
+    }
+    // 旧清单只给部分库写了 maven 根地址，其余沿用 Mojang 库源；
+    // 早期 Forge 清单还有 http 地址，下载管线只接受 https
+    for lib in &mut detail.libraries {
+        // checksums[0] 是客户端 jar 的 SHA1，用来校验/修复已存在的损坏文件
+        if lib.sha1.is_none() {
+            lib.sha1 = lib
+                .checksums
+                .as_ref()
+                .and_then(|list| list.first())
+                .filter(|value| value.len() == 40)
+                .cloned();
+        }
+        if let Some(url) = lib.url.as_mut() {
+            if let Some(rest) = url.strip_prefix("http://") {
+                *url = format!("https://{rest}");
+            }
+        } else if lib.downloads.is_none() {
+            lib.url = Some("https://libraries.minecraft.net/".into());
+        }
+    }
+    let embedded_jar = value
+        .get("install")
+        .and_then(|install| install.get("filePath"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    Some(LegacyProfile {
+        detail,
+        game_version,
+        embedded_jar,
+    })
+}
+
+/// 把旧版安装器内嵌的 universal jar 解到库目录；仓库里该文件带 `-universal`
+/// 后缀，而旧清单坐标没有 classifier，直接按坐标下载会 404。
+pub fn extract_embedded_jar(installer_path: &Path, entry: &str, dest: &Path) -> Result<()> {
+    let bytes = read_entry(installer_path, entry)?;
+    if bytes.is_empty() {
+        bail!("安装器内的 {entry} 为空");
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, bytes)?;
+    Ok(())
 }
 
 pub async fn install(
@@ -751,5 +831,61 @@ mod tests {
             3
         ));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 旧版 Forge 安装器没有 processors / json，但有 install + versionInfo
+    #[test]
+    fn legacy_profile_reads_version_info() {
+        let dir = std::env::temp_dir().join("docl-legacy-profile-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("forge-1.7.10-installer.jar");
+        let _ = std::fs::remove_file(&path);
+        write_zip(
+            &path,
+            &[(
+                "install_profile.json",
+                r#"{
+                    "install": {
+                        "minecraft": "1.7.10",
+                        "filePath": "forge-1.7.10-universal.jar"
+                    },
+                    "versionInfo": {
+                        "id": "1.7.10-Forge10.13.4.1614-1.7.10",
+                        "inheritsFrom": "1.7.10",
+                        "mainClass": "net.minecraft.launchwrapper.Launch",
+                        "minecraftArguments": "--tweakClass cpw.mods.fml.common.launcher.FMLTweaker",
+                        "libraries": [
+                            {"name": "net.minecraftforge:forge:1.7.10-10.13.4.1614-1.7.10", "url": "https://maven.minecraftforge.net/"},
+                            {"name": "net.minecraft:launchwrapper:1.12", "serverreq": true},
+                            {"name": "net.minecraft:legacy:1.0", "url": "http://files.minecraftforge.net/maven/"},
+                            {"name": "org.scala-lang:scala-library:2.11.1", "url": "https://maven.minecraftforge.net/", "checksums": ["0e11da23da3eabab9f4777b9220e60d44c1aab6a", "1e4df76e835201c6eabd43adca89ab11f225f134"]}
+                        ]
+                    }
+                }"#,
+            )],
+        );
+
+        let legacy = super::legacy_profile(&path).unwrap();
+        assert_eq!(legacy.game_version, "1.7.10");
+        assert_eq!(legacy.detail.id, "1.7.10-Forge10.13.4.1614-1.7.10");
+        assert_eq!(legacy.embedded_jar.as_deref(), Some("forge-1.7.10-universal.jar"));
+        assert_eq!(legacy.detail.libraries.len(), 4);
+        assert_eq!(
+            legacy.detail.libraries[1].url.as_deref(),
+            Some("https://libraries.minecraft.net/")
+        );
+        assert_eq!(
+            legacy.detail.libraries[0].url.as_deref(),
+            Some("https://maven.minecraftforge.net/")
+        );
+        assert_eq!(
+            legacy.detail.libraries[2].url.as_deref(),
+            Some("https://files.minecraftforge.net/maven/")
+        );
+        assert_eq!(
+            legacy.detail.libraries[3].sha1.as_deref(),
+            Some("0e11da23da3eabab9f4777b9220e60d44c1aab6a")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

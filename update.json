@@ -1,6 +1,6 @@
 {
-  "version": "1.7.8",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.8/DOCL_1.7.8_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.8/DOCL_1.7.8_portable.zip",
-  "notes": "新增 PCL 式安装向导：一次选择 Minecraft 版本、加载器与名称即可安装；加载器与原版自动合并为一个自包含版本，版本列表只保留一个条目，删除时一起清理，原版存档、mods、配置与设置都会迁移过来。新增 LiteLoader 1.12.2 支持（可叠加 Forge）与 Prism LiteLoader 组件导入。整合包与 Prism 导入会沿用包内图标，资源页安装还会用项目图标兜底。陶瓦联机显示延迟、版本、人数、MOTD 与在线玩家。皮肤：披风 3D 预览有厚度，账号页可隐藏披风，皮肤库披风页切换后不再空白；第三方皮肤站账号头像与类型标签修正，切换角色遇到令牌绑定会引导重新登录。关于页新增鸣谢、许可声明与统一反馈弹窗，自动整理环境信息并生成可直接粘贴的反馈正文。修复 NeoForge 26.1 版本误配、Oculus 分支误报重复、世界规则未汉化、微软令牌并发刷新失败、EasyTier 防火墙重复授权等问题。赞助权益与留言墙计划顺延到 1.7.9。"
+  "version": "1.7.9",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.7.9/DOCL_1.7.9_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.7.9/DOCL_1.7.9_portable.zip",
+  "notes": "新增「自动安装」组件页：可查看并更新加载器、升级 Minecraft、移除加载器转回原版，也能在原版实例上一键安装 Forge / NeoForge / Fabric / Quilt；更新前自动备份，失败自动还原。整合包与 Prism 导入进一步兼容 GTNH：支持 LWJGL3 / 2.9.4 补丁、-libraries、旧版 Forge 1.7.10 原生安装与依赖库校验，导入后不再残留原版 / 加载器父版本。修复 Forge 1.17+ 回退官方安装器被误判「缺少补丁版客户端」、一键修复反复下载损坏库、natives 空目录导致缺 DLL、加载器更新 / 升级 / 移除过程中的多处清单与目录问题。皮肤披风新增 3D 绘制、正反镜像与交换，修复按钮重叠和预览背面偏暗。下载与网络：系统代理切换即时生效、批量下载后段降速与跨盘缓存复制优化、Forge 1.7.10 / 1.8.x 地址修复，新增 Oracle JDK 源。关于页赞助墙改为单条卡片并支持档位徽章。联机支持 GTNH Java 17+ 服务端启动与服务端脚本内存读取。"
 }

@@ -1,14 +1,16 @@
 //! Prism / MultiMC 实例导入。
 //!
 //! MMC 实例由 `mmc-pack.json` 的组件列表叠加 `patches/<uid>.json` 组成。
-//! 导入时**不合并 patch**：Forge / NeoForge / Fabric / Quilt 只从组件读版本号，
-//! 交给 DOCL 自己的安装器；Cleanroom 的 patch 只有包内自带时才走官方 installer。
-//! 缺失的 patch 只用来识别加载器（组件 uid 已够用时不再联网）。
+//! Forge / NeoForge / Fabric / Quilt 只从组件读版本号，交给 DOCL 自己的安装器；
+//! 安装完成后把包内补丁合并进实例清单（libraries / mainClass / tweakers / jvmArgs），
+//! 让 GTNH 这类依赖 lwjgl3ify 的实例也能直接启动。
+//! Cleanroom 的 patch 只有包内自带时才走官方 installer。
 
 use crate::config::Config;
 use crate::download::ProgressState;
 use crate::install;
 use crate::instance::{self, InstanceMeta};
+use crate::models::{ArgValue, DoclMeta, JavaVersion, Library};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -177,6 +179,612 @@ impl Source {
             .count() as u32
     }
 }
+
+/* ---------- Prism 补丁合成 ---------- */
+
+/// 包内 `patches/*.json` 叠加后的结果。
+/// 按 `order` 升序应用：后出现的 mainClass 覆盖前面的，库与参数累加。
+#[derive(Default)]
+struct PatchPlan {
+    main_class: Option<String>,
+    libraries: Vec<Value>,
+    jvm_args: Vec<String>,
+    tweakers: Vec<String>,
+    /// 补丁里的基础启动参数（1.7.10 的 minecraftArguments）。
+    /// Prism 的语义是后出现的非空值整体覆盖，这里保持同样顺序。
+    base_arguments: Option<String>,
+    asset_index: Option<Value>,
+    /// 补丁声明的兼容 Java 大版本，取最小值作为启动要求
+    java_major: Option<u32>,
+    /// 包内是否用 LWJGL3 替换了 LWJGL2
+    has_lwjgl3: bool,
+    /// org.lwjgl 组件会替换原版 LWJGL2
+    replaces_lwjgl2: bool,
+    /// 按补丁顺序执行的库增删操作，避免「先全删再全加」破坏 order
+    library_ops: Vec<LibraryOp>,
+    /// `+minecraftArguments` 覆盖基础启动参数（非标准，Prism 会判为不支持）
+    game_arguments: Option<String>,
+    /// 非 net.minecraft 补丁提供的 minecraftArguments；
+    /// 现代版本用它覆盖 arguments.game，而不是被忽略
+    arguments_override: Option<String>,
+    /// `+gameArgs` 追加的游戏参数（非标准扩展，按 + 前缀惯例合并）
+    extra_game_args: Vec<String>,
+    /// 补丁里出现、当前没有处理逻辑的 +/- 字段，导入时提示
+    unsupported: Vec<String>,
+    /// `MMC-hint: local` 的库：jar 在实例根目录的 libraries/ 下
+    local_libraries: Vec<String>,
+    traits: Vec<String>,
+}
+
+#[derive(Clone)]
+enum LibraryOp {
+    Add(Value),
+    Remove(String),
+    RemoveContains(String),
+}
+
+impl PatchPlan {
+    fn is_empty(&self) -> bool {
+        self.libraries.is_empty()
+            && self.main_class.is_none()
+            && self.jvm_args.is_empty()
+            && self.tweakers.is_empty()
+            && self.game_arguments.is_none()
+            && self.extra_game_args.is_empty()
+            && self.library_ops.is_empty()
+    }
+}
+
+fn read_patch_plan(source: &Source) -> PatchPlan {
+    let mut patches: Vec<(i64, String, Value)> = Vec::new();
+    for name in source.names() {
+        let relative = source.relative(name);
+        let Some(file) = relative.strip_prefix("patches/") else {
+            continue;
+        };
+        if file.contains('/') || !file.ends_with(".json") {
+            continue;
+        }
+        let Ok(Some(bytes)) = source.read(relative) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let order = value.get("order").and_then(Value::as_i64).unwrap_or(0);
+        let stem = file.trim_end_matches(".json").to_string();
+        patches.push((order, stem, value));
+    }
+    patches.sort_by_key(|(order, _, _)| *order);
+
+    let mut plan = PatchPlan::default();
+    for (_, stem, patch) in patches {
+        // net.minecraft 组件就是原版本身，它的 minecraftArguments 与已装版本的
+        // arguments 等价；现代版本不需要再拿旧式字符串覆盖一遍
+        let is_base = stem == "net.minecraft"
+            || patch.get("uid").and_then(Value::as_str) == Some("net.minecraft");
+        // 加载器组件由 DOCL 自己安装，Prism 的补丁参数（尤其是 ForgeWrapper 的
+        // --launchTarget）不能套到 DOCL 的启动链上
+        let component_uid = patch
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or(stem.as_str());
+        let is_loader = matches!(
+            component_uid,
+            "net.minecraftforge"
+                | "net.neoforged"
+                | "net.fabricmc.fabric-loader"
+                | "org.quiltmc.quilt-loader"
+                | "com.mumfrey.liteloader"
+        );
+        // 包内自带的 LWJGL 组件也要像从 Prism meta 补拉时一样标记替换，
+        // 否则旧版 natives 会先被拷进实例，启动时不再解压新组件的 natives
+        if component_uid == "org.lwjgl" || stem == "org.lwjgl" {
+            plan.replaces_lwjgl2 = true;
+        }
+        if component_uid == "org.lwjgl3" || stem == "org.lwjgl3" {
+            plan.has_lwjgl3 = true;
+        }
+        for key in ["mainClass", "+mainClass"] {
+            if let Some(main) = patch
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                plan.main_class = Some(main.to_string());
+            }
+        }
+        for key in ["libraries", "+libraries"] {
+            let Some(list) = patch.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for lib in list {
+                if !lib.is_object() {
+                    continue;
+                }
+                if let Some(name) = lib.get("name").and_then(Value::as_str) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("org.lwjgl:")
+                        && lower
+                            .split(':')
+                            .nth(2)
+                            .map(|version| version.starts_with('3'))
+                            .unwrap_or(false)
+                    {
+                        plan.has_lwjgl3 = true;
+                    }
+                    if lib
+                        .get("MMC-hint")
+                        .and_then(Value::as_str)
+                        .map(|hint| hint.eq_ignore_ascii_case("local"))
+                        .unwrap_or(false)
+                    {
+                        plan.local_libraries.push(name.to_string());
+                    }
+                }
+                plan.libraries.push(lib.clone());
+                plan.library_ops.push(LibraryOp::Add(lib.clone()));
+            }
+        }
+        if let Some(args) = patch
+            .get("+minecraftArguments")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|args| !args.is_empty())
+        {
+            plan.game_arguments = Some(args.to_string());
+            if !is_base && !is_loader {
+                plan.arguments_override = Some(args.to_string());
+            }
+        }
+        // `+gameArgs` 不是 Prism 字段，但按 `+` 前缀的惯例当作「追加游戏参数」，
+        // 同时兼容字符串和数组两种写法
+        if let Some(value) = patch.get("+gameArgs") {
+            match value {
+                Value::String(raw) => plan.extra_game_args.extend(crate::launch::split_args(raw)),
+                Value::Array(list) => {
+                    for arg in list {
+                        if let Some(arg) = arg.as_str() {
+                            plan.extra_game_args.push(arg.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(args) = patch.get("+jvmArgs").and_then(Value::as_array) {
+            for arg in args {
+                if let Some(arg) = arg.as_str() {
+                    plan.jvm_args.push(arg.to_string());
+                }
+            }
+        }
+        if let Some(list) = patch.get("+tweakers").and_then(Value::as_array) {
+            let mut incoming: Vec<String> = Vec::new();
+            for tweaker in list {
+                if let Some(tweaker) = tweaker.as_str() {
+                    if !incoming.iter().any(|item| item == tweaker) {
+                        incoming.push(tweaker.to_string());
+                    }
+                }
+            }
+            // 与 Prism 一致：再次出现的 tweaker 会被移到序列末尾
+            plan.tweakers.retain(|item| !incoming.contains(item));
+            plan.tweakers.extend(incoming);
+        }
+        if let Some(list) = patch.get("+traits").and_then(Value::as_array) {
+            for trait_name in list {
+                if let Some(trait_name) = trait_name.as_str() {
+                    plan.traits.push(trait_name.to_string());
+                }
+            }
+        }
+        if let Some(list) = patch.get("-libraries").and_then(Value::as_array) {
+            for lib in list {
+                if let Some(name) = lib.get("name").and_then(Value::as_str) {
+                    plan.library_ops.push(LibraryOp::Remove(name.to_string()));
+                } else if let Some(part) = lib.get("nameContains").and_then(Value::as_str) {
+                    plan.library_ops
+                        .push(LibraryOp::RemoveContains(part.to_string()));
+                }
+            }
+        }
+        // 记录暂未处理的 ± 字段，导入时提示，而不是静默丢掉
+        if let Some(object) = patch.as_object() {
+            for key in object.keys() {
+                if !key.starts_with('+') && !key.starts_with('-') {
+                    continue;
+                }
+                if matches!(
+                    key.as_str(),
+                    "+libraries" | "-libraries" | "+mainClass" | "+jvmArgs" | "+tweakers"
+                        | "+traits" | "+minecraftArguments" | "+gameArgs"
+                ) {
+                    continue;
+                }
+                if !plan.unsupported.iter().any(|item| item == key) {
+                    plan.unsupported.push(key.clone());
+                }
+            }
+        }
+        // 与 Prism 一致：后出现的非空 minecraftArguments 整体覆盖前值。
+        // 非原版组件的覆盖串在现代版本里也要生效，单独记一份。
+        if let Some(args) = patch
+            .get("minecraftArguments")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|args| !args.is_empty())
+        {
+            plan.base_arguments = Some(args.to_string());
+            if !is_base && !is_loader {
+                plan.arguments_override = Some(args.to_string());
+            }
+        }
+        // Prism 只允许 net.minecraft 组件设置资源索引，加载器补丁不能改
+        if is_base {
+            if let Some(index) = patch.get("assetIndex") {
+                plan.asset_index = Some(index.clone());
+            }
+        }
+        if let Some(majors) = patch.get("compatibleJavaMajors").and_then(Value::as_array) {
+            if let Some(min) = majors.iter().filter_map(Value::as_u64).min() {
+                plan.java_major = Some(min as u32);
+            }
+        }
+    }
+    plan.jvm_args = dedup(plan.jvm_args);
+    plan
+}
+
+/// mmc-pack.json 里的组件 uid/version，用于补拉 Prism meta 的依赖补丁
+fn pack_components(source: &Source) -> Vec<(String, String)> {
+    let Ok(Some(bytes)) = source.read("mmc-pack.json") else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    value
+        .get("components")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| {
+                    let uid = item.get("uid").and_then(Value::as_str)?.trim().to_string();
+                    let version = item
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    (!uid.is_empty()).then_some((uid, version))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn fetch_component_patch(
+    client: &reqwest::Client,
+    uid: &str,
+    version: &str,
+) -> Option<Value> {
+    if !is_safe_uid(uid) || version.trim().is_empty() {
+        return None;
+    }
+    let url = format!("{PRISM_META}/{uid}/{version}.json");
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let text = response.text().await.ok()?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
+/// 包内没带 org.lwjgl / org.lwjgl3 补丁时，从 Prism meta 补拉，
+/// 让 1.7.10 的 LWJGL 2.9.4-nightly 这类依赖也能按 Prism 的版本启动。
+async fn augment_plan_with_dependencies(
+    client: &reqwest::Client,
+    source: &Source,
+    plan: &mut PatchPlan,
+    warnings: &mut Vec<String>,
+) {
+    for (uid, version) in pack_components(source) {
+        if uid != "org.lwjgl" && uid != "org.lwjgl3" {
+            continue;
+        }
+        if source
+            .read(&format!("patches/{uid}.json"))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        let Some(patch) = fetch_component_patch(client, &uid, &version).await else {
+            warnings.push(format!("{uid} {version} 的组件清单获取失败，将使用原版依赖"));
+            continue;
+        };
+        if uid == "org.lwjgl" {
+            plan.replaces_lwjgl2 = true;
+        }
+        if let Some(list) = patch.get("libraries").and_then(Value::as_array) {
+            for lib in list {
+                if lib.is_object() {
+                    plan.libraries.push(lib.clone());
+                    plan.library_ops.push(LibraryOp::Add(lib.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// 已存在的库是不是完整可读的 jar；残缺文件必须重新下载，否则启动时才会崩。
+fn jar_readable(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .is_some()
+}
+
+/// LWJGL2 的库坐标；Prism 用 org.lwjgl3 组件替换后，旧库必须从 classpath 移掉，
+/// 否则同一批 org.lwjgl 类会重复。
+fn is_lwjgl2(name: &str) -> bool {    let lower = name.to_ascii_lowercase();
+    lower.starts_with("org.lwjgl.lwjgl:")
+        || (lower.starts_with("org.lwjgl:")
+            && lower
+                .split(':')
+                .nth(2)
+                .map(|version| version.starts_with('2'))
+                .unwrap_or(false))
+}
+
+/// 现代版本：把补丁的游戏参数合进 `arguments.game`。
+/// `minecraftArguments` 是完整串，按 Prism 语义整体替换无规则参数；
+/// `+gameArgs` 是非标准扩展，按 `+` 前缀惯例追加。
+/// 原清单里的条件参数（demo / 自定义分辨率等）没有对应的旧式写法，保留。
+fn merge_modern_game_args(game: &mut Vec<ArgValue>, plan: &PatchPlan) {
+    if let Some(raw) = plan.arguments_override.as_ref() {
+        let mut merged: Vec<ArgValue> = crate::launch::split_args(raw)
+            .into_iter()
+            .map(ArgValue::Plain)
+            .collect();
+        merged.extend(
+            game.drain(..)
+                .filter(|arg| matches!(arg, ArgValue::Conditional { .. })),
+        );
+        *game = merged;
+    }
+    for arg in &plan.extra_game_args {
+        game.push(ArgValue::Plain(arg.clone()));
+    }
+    for tweaker in &plan.tweakers {
+        let exists = game.windows(2).any(|pair| {
+            matches!(&pair[0], ArgValue::Plain(value) if value == "--tweakClass")
+                && matches!(&pair[1], ArgValue::Plain(value) if value == tweaker)
+        });
+        if !exists {
+            game.push(ArgValue::Plain("--tweakClass".into()));
+            game.push(ArgValue::Plain(tweaker.clone()));
+        }
+    }
+}
+
+/// 旧版版本：把补丁参数写回 `minecraftArguments` 字符串。
+fn merge_legacy_game_args(base: Option<&str>, plan: &PatchPlan) -> Option<String> {
+    let mut args = plan
+        .game_arguments
+        .clone()
+        .or_else(|| plan.base_arguments.clone())
+        .or_else(|| base.map(str::to_string))
+        .unwrap_or_default();
+    for arg in &plan.extra_game_args {
+        if !args.is_empty() && !args.ends_with(' ') {
+            args.push(' ');
+        }
+        args.push_str(arg);
+    }
+    for tweaker in &plan.tweakers {
+        if !args.contains(tweaker.as_str()) {
+            args.push_str(&format!(" --tweakClass {tweaker}"));
+        }
+    }
+    (!args.trim().is_empty()).then_some(args)
+}
+
+/// 把 Prism 补丁合并进实例清单，写成不继承父版本的自包含版本：
+/// 库、主类、启动参数、Java 要求都来自补丁，客户端 jar 从加载器链复制过来。
+#[allow(clippy::too_many_arguments)]
+async fn compose_instance(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    cfg: &Config,
+    source: &Source,
+    instance_id: &str,
+    parent: &str,
+    preview: &MmcPreview,
+    plan: &PatchPlan,
+    warnings: &mut Vec<String>,
+    progress: Arc<ProgressState>,
+) -> Result<()> {
+    progress.set_message("正在应用 Prism 补丁…");
+    if !plan.unsupported.is_empty() {
+        warnings.push(format!(
+            "以下 Prism 补丁字段暂未处理：{}",
+            plan.unsupported.join("、")
+        ));
+    }
+    let merged = install::resolve_detail(cfg, parent)?;
+    let jar_id = merged
+        .jar_id
+        .clone()
+        .unwrap_or_else(|| preview.game_version.clone());
+    let mut detail = merged.detail;
+    detail.id = instance_id.to_string();
+    detail.inherits_from = None;
+    // 自包含清单不能保留原版下载信息，否则一键修复会覆盖复制过来的客户端
+    detail.downloads = None;
+    detail.docl = Some(DoclMeta {
+        game_version: preview.game_version.clone(),
+        loader: preview.loader.clone(),
+        source: Some("prism".into()),
+    });
+    // 自包含清单保留原版版本号，CustomSkinLoader 等 Mod 会读 clientVersion
+    detail.client_version = Some(preview.game_version.clone());
+
+    if plan.has_lwjgl3 || plan.replaces_lwjgl2 {
+        detail.libraries.retain(|lib| !is_lwjgl2(&lib.name));
+    }
+    for op in &plan.library_ops {
+        match op {
+            LibraryOp::Remove(name) => detail.libraries.retain(|lib| &lib.name != name),
+            LibraryOp::RemoveContains(part) => {
+                let part = part.to_ascii_lowercase();
+                detail
+                    .libraries
+                    .retain(|lib| !lib.name.to_ascii_lowercase().contains(&part));
+            }
+            LibraryOp::Add(raw) => {
+                let Ok(lib) = serde_json::from_value::<Library>(raw.clone()) else {
+                    continue;
+                };
+                if let Some(index) = detail.libraries.iter().position(|item| item.name == lib.name) {
+                    detail.libraries[index] = lib;
+                } else {
+                    detail.libraries.push(lib);
+                }
+            }
+        }
+    }
+    if let Some(main) = &plan.main_class {
+        detail.main_class = Some(main.clone());
+    }
+    if let Some(arguments) = detail.arguments.as_mut() {
+        merge_modern_game_args(&mut arguments.game, plan);
+    } else {
+        let legacy = merge_legacy_game_args(detail.minecraft_arguments.as_deref(), plan);
+        detail.minecraft_arguments = legacy;
+    }
+    if let Some(major) = plan.java_major {
+        detail.java_version = Some(JavaVersion {
+            component: "java-runtime".into(),
+            major_version: major,
+        });
+    }
+    if let Some(index) = &plan.asset_index {
+        if let Ok(parsed) = serde_json::from_value(index.clone()) {
+            detail.asset_index = Some(parsed);
+        }
+    }
+
+    // 补丁新增的库先从镜像 / 官方源补齐，否则启动会缺 classpath
+    let mut tasks = Vec::new();
+    for lib in &detail.libraries {
+        if !install::rules_allow(lib.rules.as_ref()) {
+            continue;
+        }
+        // 旧版 natives（LWJGL2 / jinput）走 classifier，也要单独下载
+        let artifact = if install::library_is_native(lib) {
+            install::library_native_download(lib)
+        } else {
+            install::library_artifact(lib)
+        };
+        if let Some((artifact, path)) = artifact {
+            let dest = cfg
+                .game_root()
+                .join("libraries")
+                .join(path.replace('/', "\\"));
+            // 上次中断/其他启动器留下的残缺 jar 也要重下，按“存在”跳过会在启动时才崩；
+            // 下载队列对无长度/无 SHA1 的文件也只看是否存在，所以先移走损坏文件
+            if !jar_readable(&dest) {
+                let _ = std::fs::remove_file(&dest);
+                tasks.push(crate::download::FileTask {
+                    url: artifact.url,
+                    dest,
+                    sha1: Some(artifact.sha1),
+                    size: artifact.size,
+                    label: lib.name.clone(),
+                });
+            }
+        }
+    }
+    if !tasks.is_empty() {
+        crate::download::run_tasks(
+            app,
+            client,
+            tasks,
+            cfg.concurrency as usize,
+            cfg.use_mirror(),
+            progress.clone(),
+        )
+        .await?;
+    }
+
+    // MMC-hint: local 的库：jar 在实例根目录的 libraries/ 下，按 Maven 路径放到启动器库目录
+    for name in &plan.local_libraries {
+        let Some(relative) = install::maven_path(name) else {
+            continue;
+        };
+        let Some(file) = relative.rsplit('/').next() else {
+            continue;
+        };
+        let bytes = match source.read(&format!("libraries/{file}"))? {
+            Some(bytes) => bytes,
+            None => {
+                // Prism 的本地库文件名偶尔与坐标不完全一致，按 artifact-version 再找一次
+                let parts: Vec<&str> = name.split(':').collect();
+                let artifact = parts.get(1).copied().unwrap_or_default();
+                let version = parts.get(2).copied().unwrap_or_default();
+                let needle = format!("{artifact}-{version}").to_ascii_lowercase();
+                let alternative = source.names().iter().find_map(|entry| {
+                    let relative = source.relative(entry);
+                    let file_name = relative.strip_prefix("libraries/")?;
+                    (file_name.ends_with(".jar")
+                        && file_name.to_ascii_lowercase().contains(&needle))
+                    .then(|| file_name.to_string())
+                });
+                let Some(alternative) = alternative else {
+                    // 缺本地库时直接失败，避免写出启动必崩的清单
+                    bail!("本地库 {name} 缺失（包内 libraries/ 找不到 {file}），无法启动");
+                };
+                match source.read(&format!("libraries/{alternative}"))? {
+                    Some(bytes) => bytes,
+                    None => bail!("本地库 {name} 读取失败（{alternative}）"),
+                }
+            }
+        };
+        let dest = cfg
+            .game_root()
+            .join("libraries")
+            .join(relative.replace('/', "\\"));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, bytes)?;
+    }
+
+    // 客户端 jar 从加载器链复制过来，实例不再依赖父版本
+    let from = install::resolve_version_dir(cfg, &jar_id).join(format!("{jar_id}.jar"));
+    let version_dir = install::resolve_version_dir(cfg, instance_id);
+    std::fs::create_dir_all(&version_dir)?;
+    let to = version_dir.join(format!("{instance_id}.jar"));
+    if from.is_file() && !to.exists() {
+        std::fs::copy(&from, &to)?;
+    }
+
+    crate::config::write_atomic(
+        &version_dir.join(format!("{instance_id}.json")),
+        &serde_json::to_vec_pretty(&detail)?,
+    )?;
+    Ok(())
+}
+
 
 /// 目录形态的实例根：优先自身；否则若恰好有一个直接子目录是实例，就用它。
 /// 多个子实例时返回 None，避免猜错要导入哪一个。
@@ -358,10 +966,10 @@ fn primary_loader(components: &[MmcComponentView]) -> (String, Option<String>) {
 fn component_supported(loader: &str, source: &str) -> bool {
     match loader {
         "" | "vanilla" => true,
-        "forge" | "neoforge" | "fabric" | "quilt" => true,
+        "forge" | "neoforge" | "fabric" | "quilt" | "liteloader" => true,
         "cleanroom" => source == "bundle",
-        "liteloader" => true,
-        _ => false,
+        // 包内自带的其他补丁（lwjgl3ify 的 forgepatches / launchargs 等）会在导入时合并
+        _ => source == "bundle",
     }
 }
 
@@ -687,13 +1295,56 @@ pub async fn import(
         }
     }
 
+    let loader_installed = parent.is_some();
     let parent = parent.unwrap_or_else(|| preview.game_version.clone());
-    write_instance_json(cfg, &instance_id, &parent)?;
 
-    // 继承链差集 = 本次导入新建的父版本，删除实例时只清理这些
-    let owned_deps = install::resolve_detail(cfg, &instance_id)
+    // 继承链差集 = 本次导入新建的父版本，删除实例时只清理这些。
+    // 必须在补丁合成成自包含清单之前读取，否则链会变成单层。
+    let owned_deps = install::resolve_detail(cfg, &parent)
         .map(|merged| install::owned_parents(&merged.chain, &existing, &instance_id))
         .unwrap_or_default();
+
+    // 包内带 Prism 补丁时合并成可启动的自包含清单（GTNH 的 lwjgl3ify 等）；
+    // 加载器没装好时不合成，避免只有补丁库、没有加载器的半成品
+    let patch_source = Source::open(source_path)?;
+    let mut plan = read_patch_plan(&patch_source);
+    let loader_ready = loader_installed || preview.loader == "vanilla";
+    // 包内没带 LWJGL 组件补丁时从 Prism meta 补拉；加载器没装好时不浪费网络
+    if loader_ready {
+        augment_plan_with_dependencies(client, &patch_source, &mut plan, &mut warnings).await;
+    }
+    let compose = !plan.is_empty() && loader_ready;
+    if compose {
+        compose_instance(
+            app,
+            client,
+            cfg,
+            &patch_source,
+            &instance_id,
+            &parent,
+            &preview,
+            &plan,
+            &mut warnings,
+            progress.clone(),
+        )
+        .await?;
+    } else {
+        if !plan.is_empty() {
+            warnings.push("加载器未装好，Prism 补丁已跳过".into());
+        }
+        write_instance_json(cfg, &instance_id, &parent)?;
+    }
+
+    let mut java_args = plan.jvm_args.join(" ");
+    if cfg!(target_os = "macos") && plan.traits.iter().any(|item| item == "FirstThreadOnMacOS") {
+        java_args = format!("-XstartOnFirstThread {java_args}");
+    }
+    let java_args = match (preview.java_args.clone(), java_args.trim().is_empty()) {
+        (Some(base), false) => Some(format!("{base} {java_args}")),
+        (Some(base), true) => Some(base),
+        (None, false) => Some(java_args),
+        (None, true) => None,
+    };
 
     let loader_label = install::loader_display_name(&preview.loader);
     instance::save(
@@ -710,15 +1361,19 @@ pub async fn import(
             isolated: Some(true),
             memory_mb: preview.memory_mb,
             java_path: preview.java_path.clone(),
-            java_args: preview.java_args.clone(),
+            java_args,
             owned_deps: Some(owned_deps),
             ..Default::default()
         },
     )?;
 
-    let natives = install::natives_dir(cfg, &parent);
-    if natives.is_dir() {
-        copy_dir_all(&natives, &install::natives_dir(cfg, &instance_id))?;
+    // LWJGL3 / LWJGL2.9.4 实例不能带旧版 natives，同名 dll 会被优先加载
+    if !(compose && (plan.has_lwjgl3 || plan.replaces_lwjgl2)) {
+        let natives = install::natives_dir(cfg, &parent);
+        // 父版本只有 ensure_natives 建的空壳目录时不要复制，留给启动时按合并后的清单解压
+        if install::dir_has_files(&natives) {
+            copy_dir_all(&natives, &install::natives_dir(cfg, &instance_id))?;
+        }
     }
 
     progress.set_message("正在拷贝实例文件…");
@@ -1012,6 +1667,54 @@ mod tests {
         path
     }
 
+    /// `-libraries` 必须按补丁 order 执行，否则「先全删再全加」会改变引用顺序
+    #[test]
+    fn library_ops_keep_patch_order() {
+        let dir = temp_dir("patch-order");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("mmc-pack.json"),
+            r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.7.10"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/1.json"),
+            r#"{"order":1,"+libraries":[{"name":"g:a:1.0"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/2.json"),
+            r#"{"order":2,"-libraries":[{"name":"g:a:1.0"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/3.json"),
+            r#"{"order":3,"+libraries":[{"name":"g:a:2.0"}],"+minecraftArguments":"--username ${auth_player_name}"}"#,
+        )
+        .unwrap();
+
+        let source = Source::open(dir.to_str().unwrap()).unwrap();
+        let plan = read_patch_plan(&source);
+        assert_eq!(plan.library_ops.len(), 3);
+        match &plan.library_ops[0] {
+            LibraryOp::Add(value) => assert_eq!(value["name"], "g:a:1.0"),
+            _ => panic!("第一条应为添加"),
+        }
+        match &plan.library_ops[1] {
+            LibraryOp::Remove(name) => assert_eq!(name, "g:a:1.0"),
+            _ => panic!("第二条应为移除"),
+        }
+        match &plan.library_ops[2] {
+            LibraryOp::Add(value) => assert_eq!(value["name"], "g:a:2.0"),
+            _ => panic!("第三条应为再次添加"),
+        }
+        assert_eq!(
+            plan.game_arguments.as_deref(),
+            Some("--username ${auth_player_name}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Cleanroom 官方实例：patch 的 uid 仍是 net.minecraftforge，只能靠主类识别
     #[test]
     fn detects_cleanroom_instance_bundle() {
@@ -1192,5 +1895,255 @@ mod tests {
     fn supports_liteloader_components() {
         assert!(component_supported("liteloader", "missing"));
         assert!(component_supported("liteloader", "bundle"));
+        // 包内自带的辅助补丁会合并，不再当成「不支持的加载器」告警
+        assert!(component_supported("forgepatches", "bundle"));
+        assert!(!component_supported("forgepatches", "missing"));
+    }
+
+    /// 补丁按 order 叠加：主类取最后一条，库/参数累加，Java 要求取最小值
+    #[test]
+    fn patch_plan_applies_in_order() {
+        let root = temp_dir("patch-plan");
+        std::fs::write(root.join("mmc-pack.json"), "{}").unwrap();
+        let patches = root.join("patches");
+        std::fs::create_dir_all(&patches).unwrap();
+        std::fs::write(
+            patches.join("net.minecraft.json"),
+            r#"{"order":0,"mainClass":"net.minecraft.client.main.Main","minecraftArguments":"--username ${auth_player_name}","compatibleJavaMajors":[17,21],"libraries":[{"name":"com.example:base:1.0"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            patches.join("net.minecraftforge.json"),
+            r#"{"order":5,"mainClass":"com.gtnewhorizons.retrofuturabootstrap.Main","+tweakers":["cpw.mods.fml.common.launcher.FMLTweaker"],"libraries":[{"name":"net.minecraftforge:forge:10.13.4.1614"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            patches.join("lwjgl3.json"),
+            r#"{"order":1,"libraries":[{"name":"org.lwjgl:lwjgl:3.4.3"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            patches.join("launchargs.json"),
+            r#"{"order":100,"mainClass":"com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread","+jvmArgs":["-Dfoo=1","--add-opens","java.base/java.lang=ALL-UNNAMED"],"libraries":[{"name":"com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches","MMC-hint":"local"}]}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(root.to_str().unwrap()).unwrap());
+        assert_eq!(
+            plan.main_class.as_deref(),
+            Some("com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread")
+        );
+        assert_eq!(plan.libraries.len(), 4);
+        assert!(plan.has_lwjgl3);
+        assert_eq!(
+            plan.local_libraries,
+            vec!["com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches".to_string()]
+        );
+        assert_eq!(plan.jvm_args.len(), 3);
+        assert_eq!(
+            plan.tweakers,
+            vec!["cpw.mods.fml.common.launcher.FMLTweaker".to_string()]
+        );
+        assert_eq!(plan.java_major, Some(17));
+        assert_eq!(
+            plan.base_arguments.as_deref(),
+            Some("--username ${auth_player_name}")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 引入 org.lwjgl3 后必须移除旧的 LWJGL2 库，避免同名类重复
+    #[test]
+    fn detects_lwjgl2_libraries() {
+        assert!(is_lwjgl2("org.lwjgl.lwjgl:lwjgl:2.9.1"));
+        assert!(is_lwjgl2("org.lwjgl.lwjgl:lwjgl-platform:2.9.1:natives-windows"));
+        assert!(is_lwjgl2("org.lwjgl:lwjgl:2.9.1"));
+        assert!(!is_lwjgl2("org.lwjgl:lwjgl:3.4.3"));
+        assert!(!is_lwjgl2("net.minecraftforge:forge:10.13.4.1614"));
+    }
+
+    /// 普通 minecraftArguments 与 Prism 一致：后处理的值覆盖前值；
+    /// `+gameArgs` 按扩展语义拆成追加参数
+    #[test]
+    fn game_arguments_follow_prism_order_and_extensions() {
+        let dir = temp_dir("game-args-order");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("mmc-pack.json"),
+            r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.7.10"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/net.minecraft.json"),
+            r#"{"order":0,"minecraftArguments":"--username ${auth_player_name}"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/pack.json"),
+            r#"{"order":10,"+gameArgs":"--width 1600 --height 900"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/override.json"),
+            r#"{"order":20,"minecraftArguments":"--username Steve","+gameArgs":["--demo",1]}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(plan.base_arguments.as_deref(), Some("--username Steve"));
+        assert_eq!(plan.arguments_override.as_deref(), Some("--username Steve"));
+        assert_eq!(
+            plan.extra_game_args,
+            vec![
+                "--width".to_string(),
+                "1600".to_string(),
+                "--height".to_string(),
+                "900".to_string(),
+                "--demo".to_string()
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 加载器组件的 Prism 启动参数（ForgeWrapper 的 --launchTarget）不能覆盖现代版参数
+    #[test]
+    fn loader_patch_arguments_do_not_override_modern_arguments() {
+        let dir = temp_dir("loader-args");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("mmc-pack.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("patches/net.minecraftforge.json"),
+            r#"{"order":5,"uid":"net.minecraftforge","minecraftArguments":"--launchTarget forgeclient"}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(
+            plan.base_arguments.as_deref(),
+            Some("--launchTarget forgeclient")
+        );
+        assert!(plan.arguments_override.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 现代版本合并：整体替换无规则参数，保留条件参数，再追加 +gameArgs 与 tweakers
+    #[test]
+    fn merges_modern_game_arguments() {
+        let plan = PatchPlan {
+            arguments_override: Some("--username Steve --gameDir .".into()),
+            extra_game_args: vec!["--width".into(), "1600".into()],
+            tweakers: vec!["com.example.Tweaker".into()],
+            ..Default::default()
+        };
+        let mut game = vec![ArgValue::Plain("--username Alex".into())];
+        merge_modern_game_args(&mut game, &plan);
+        let plain: Vec<String> = game
+            .iter()
+            .filter_map(|arg| match arg {
+                ArgValue::Plain(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            plain,
+            vec![
+                "--username",
+                "Steve",
+                "--gameDir",
+                ".",
+                "--width",
+                "1600",
+                "--tweakClass",
+                "com.example.Tweaker"
+            ]
+        );
+    }
+
+    /// 旧版合并：沿用覆盖后的 minecraftArguments，再追加 +gameArgs 与 tweakers
+    #[test]
+    fn merges_legacy_game_arguments() {
+        let plan = PatchPlan {
+            base_arguments: Some("--username Steve".into()),
+            extra_game_args: vec!["--demo".into()],
+            tweakers: vec!["com.example.Tweaker".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_legacy_game_args(Some("--username Alex"), &plan).as_deref(),
+            Some("--username Steve --demo --tweakClass com.example.Tweaker")
+        );
+    }
+
+    /// 包内自带的 LWJGL 组件必须标记替换，否则旧 natives 会留在实例里
+    #[test]
+    fn bundled_lwjgl_components_mark_replacement() {
+        let dir = temp_dir("lwjgl-flags");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("mmc-pack.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("patches/org.lwjgl.json"),
+            r#"{"order":1,"uid":"org.lwjgl","libraries":[{"name":"org.lwjgl.lwjgl:lwjgl:2.9.4-nightly"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/org.lwjgl3.json"),
+            r#"{"order":2,"uid":"org.lwjgl3","libraries":[]}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert!(plan.replaces_lwjgl2);
+        assert!(plan.has_lwjgl3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 资源索引只认 net.minecraft 组件，加载器补丁不能覆盖
+    #[test]
+    fn asset_index_only_from_net_minecraft() {
+        let dir = temp_dir("asset-index");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("mmc-pack.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("patches/net.minecraft.json"),
+            r#"{"order":0,"assetIndex":{"id":"5"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/net.minecraftforge.json"),
+            r#"{"order":5,"uid":"net.minecraftforge","assetIndex":{"id":"wrong"}}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(
+            plan.asset_index.as_ref().and_then(|value| value.get("id")),
+            Some(&Value::String("5".into()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 与 Prism 一致：补丁再次声明的 tweaker 会移动到参数末尾
+    #[test]
+    fn readded_tweakers_move_to_tail() {
+        let dir = temp_dir("tweaker-order");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("mmc-pack.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("patches/1.json"),
+            r#"{"order":1,"+tweakers":["a.Tweaker","b.Tweaker"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/2.json"),
+            r#"{"order":2,"+tweakers":["a.Tweaker"]}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(
+            plan.tweakers,
+            vec!["b.Tweaker".to_string(), "a.Tweaker".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

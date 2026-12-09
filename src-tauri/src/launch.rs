@@ -51,7 +51,7 @@ fn replace(template: &str, vars: &std::collections::HashMap<&str, String>) -> St
 }
 
 /// 按空格拆参数，支持用双引号包住带空格的路径。
-fn split_args(raw: &str) -> Vec<String> {
+pub(crate) fn split_args(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -285,7 +285,12 @@ pub fn build(
     ensure_default_options(&game_dir);
 
     let natives_dir = install::natives_dir(cfg, version_id);
-    if !natives_dir.exists() {
+    // 目录存在但只有空壳子目录时（旧版安装器/其他启动器留下的）也要补解压，
+    // 否则 1.7.10 这类依赖 natives DLL 的版本会启动失败
+    let needs_natives = merged.detail.libraries.iter().any(|lib| {
+        install::rules_allow(lib.rules.as_ref()) && install::library_is_native(lib)
+    });
+    if !natives_dir.exists() || (needs_natives && !install::dir_has_files(&natives_dir)) {
         // PCL 等外部启动器导入的实例没走过安装流程，这里按需补建并解压本地库
         install::ensure_natives(cfg, version_id, &merged.detail)?;
     }

@@ -519,6 +519,7 @@ pub async fn install_loader(
     loader: String,
     loader_version: Option<String>,
     job_id: Option<String>,
+    merge: Option<bool>,
 ) -> CmdResult<InstalledVersion> {
     let cfg = state.config.lock().unwrap().clone();
     let progress = begin_job(&state, job_id, "install", format!("准备安装 {loader}…"));
@@ -538,10 +539,15 @@ pub async fn install_loader(
     finish_job(&state, &app, &progress);
 
     match result {
-        Ok(version) => {
-            // PCL 式合并：安装完成后把加载器和原版合成一个自包含版本，
-            // 不留继承依赖，删除时只删自己
-            merge_loader_into_self_contained(&cfg, &version.id).await;
+        Ok(mut version) => {
+            // 两种安装都展开成自包含清单，避免加载器版本继续依赖原版条目：
+            // 下载页保留原版（keep_parent=true），自动安装页才合并删除原版
+            let keep_parent = !merge.unwrap_or(false);
+            if let Err(detail) = materialize_loader_version(&cfg, &version.id, keep_parent).await {
+                version.warning = Some(format!(
+                    "加载器已安装，但未能整理为独立版本：{detail}；该版本仍依赖原版目录"
+                ));
+            }
             let mut current = cfg;
             current.selected_version = Some(version.id.clone());
             let _ = config::save(&current);
@@ -552,15 +558,28 @@ pub async fn install_loader(
     }
 }
 
-/// 把加载器版本合并成自包含清单。失败时保留原来的继承结构，
-/// 已装好的加载器仍能正常启动，不因为合并问题把整个安装判失败。
-async fn merge_loader_into_self_contained(cfg: &Config, version_id: &str) {
+/// 把加载器版本展开成自包含清单。失败时保留原来的继承结构，
+/// 由调用方把错误作为 warning 返回给前端，避免任务显示成功却没有真正独立。
+async fn materialize_loader_version(
+    cfg: &Config,
+    version_id: &str,
+    keep_parent: bool,
+) -> Result<(), String> {
     let merge_cfg = cfg.clone();
     let merge_id = version_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        install::make_self_contained(&merge_cfg, &merge_id)
+    match tokio::task::spawn_blocking(move || {
+        if keep_parent {
+            install::make_self_contained_keeping_parent(&merge_cfg, &merge_id)
+        } else {
+            install::make_self_contained(&merge_cfg, &merge_id)
+        }
     })
-    .await;
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -637,9 +656,13 @@ pub async fn reinstall_loader(
     finish_job(&state, &app, &progress);
 
     match result {
-        Ok(version) => {
-            // 旧实例重装加载器时顺手转成自包含版本，从此不再依赖原版目录
-            merge_loader_into_self_contained(&cfg, &version.id).await;
+        Ok(mut version) => {
+            // 重装加载器时顺手转成自包含版本，同时保留可能仍在用的原版目录
+            if let Err(detail) = materialize_loader_version(&cfg, &version.id, true).await {
+                version.warning = Some(format!(
+                    "加载器已重装，但未能整理为独立版本：{detail}；该版本仍依赖原版目录"
+                ));
+            }
             let mut current = cfg;
             current.selected_version = Some(version.id.clone());
             let _ = config::save(&current);
@@ -725,8 +748,12 @@ pub async fn update_loader(
 
     finish_job(&state, &app, &progress);
     match result {
-        Ok(version) => {
-            merge_loader_into_self_contained(&cfg, &version.id).await;
+        Ok(mut version) => {
+            if let Err(detail) = materialize_loader_version(&cfg, &version.id, true).await {
+                version.warning = Some(format!(
+                    "加载器已更新，但未能整理为独立版本：{detail}；该版本仍依赖原版目录"
+                ));
+            }
             Ok(version)
         }
         Err(e) => Err(err(e)),
@@ -804,6 +831,10 @@ fn delete_version_tree(cfg: &Config, version_id: &str, removed: &mut Vec<String>
 #[tauri::command]
 pub fn delete_version(state: State<'_, AppState>, version_id: String) -> CmdResult<Vec<String>> {
     let cfg = state.config.lock().unwrap().clone();
+    // 仍被其他版本继承时不能直接删版本文件，否则依赖它的加载器会断链
+    if install::is_referenced(&cfg, &version_id, &[]) {
+        return Err(format!("{version_id} 仍被其他版本继承，请先删除依赖它的版本"));
+    }
     let mut removed = Vec::new();
     delete_version_tree(&cfg, &version_id, &mut removed);
     Ok(removed)
@@ -830,9 +861,11 @@ pub fn instance_metas(
 pub fn instance_save_meta(
     state: State<'_, AppState>,
     version_id: String,
-    meta: InstanceMeta,
+    mut meta: InstanceMeta,
 ) -> CmdResult<InstanceInfo> {
     let cfg = state.config.lock().unwrap().clone();
+    let existing = instance::get(&cfg, &version_id);
+    instance::preserve_managed(&mut meta, &existing);
     instance::save(&cfg, &version_id, &meta).map_err(err)?;
     instance::info(&cfg, &version_id).map_err(err)
 }

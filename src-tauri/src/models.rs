@@ -125,6 +125,9 @@ pub struct Library {
     pub sha1: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
+    /// 旧版 Forge / NeoForge 清单用 `checksums` 数组给客户端与服务端 SHA1
+    #[serde(default, skip_serializing)]
+    pub checksums: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

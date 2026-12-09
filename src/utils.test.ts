@@ -43,7 +43,8 @@ describe("formatDuration", () => {
 
 describe("matchVersionFilter", () => {
   it("愚人节版本不混进快照", () => {
-    expect(matchVersionFilter("snapshot", "25w14craftmine", "snapshot")).toBe(true);
+    expect(matchVersionFilter("snapshot", "25w14craftmine", "snapshot")).toBe(false);
+    expect(matchVersionFilter("snapshot", "25w14craftmine", "april")).toBe(true);
     expect(matchVersionFilter("snapshot", "15w14a", "snapshot")).toBe(false);
     expect(matchVersionFilter("snapshot", "15w14a", "april")).toBe(true);
   });

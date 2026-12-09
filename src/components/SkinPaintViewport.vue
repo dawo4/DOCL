@@ -645,9 +645,16 @@ onMounted(async () => {
 
   // 编辑皮肤要看清真实颜色：以均匀环境光为主，只留一点方向光做立体感
   scene.add(new THREE.HemisphereLight(0xfffaf2, 0x9d9488, 2.1));
-  const key = new THREE.DirectionalLight(0xfff6e6, 0.55);
+  const key = new THREE.DirectionalLight(0xfff6e6, props.cape ? 0.3 : 0.55);
   key.position.set(14, 30, 26);
   scene.add(key);
+  if (props.cape) {
+    // 披风是薄盒，只能看到正面和背面；单侧方向光会让背面明显偏暗，
+    // 补一盏对称光，既保留厚度处的立体感，又保证两面颜色一致
+    const fill = new THREE.DirectionalLight(0xfff6e6, 0.3);
+    fill.position.set(-14, 30, -26);
+    scene.add(fill);
+  }
 
   renderer.domElement.addEventListener("pointerdown", onPointerDown);
   renderer.domElement.addEventListener("pointermove", onPointerMove);

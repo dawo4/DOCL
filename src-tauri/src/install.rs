@@ -28,6 +28,9 @@ pub struct InstalledVersion {
     pub loader: String,
     /// 仅作为整合包父版本存在，不在版本页默认展示
     pub dependency: bool,
+    /// 安装成功但后续步骤（如展开自包含清单）失败时的提示
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 pub async fn fetch_manifest(client: &reqwest::Client, use_mirror: bool) -> Result<VersionManifest> {
@@ -113,21 +116,9 @@ pub fn list_installed(cfg: &Config) -> Vec<InstalledVersion> {
         .filter(|(id, path)| path.join(format!("{id}.json")).exists())
         .collect();
 
-    // 整合包实例会继承原版与加载器版本，这些父版本在版本页默认折叠。
-    // 加载器版本安装后会合并成自包含清单，不再有需要隐藏的原版。
-    let mut dependencies: HashSet<String> = HashSet::new();
-    for (id, _) in &versions {
-        if crate::instance::get(cfg, id).category != "modpack" {
-            continue;
-        }
-        if let Ok(merged) = resolve_detail(cfg, id) {
-            for part in merged.chain {
-                if &part != id {
-                    dependencies.insert(part);
-                }
-            }
-        }
-    }
+    let ids: Vec<String> = versions.iter().map(|(id, _)| id.clone()).collect();
+    let metas = crate::instance::all(cfg);
+    let dependencies = collect_dependencies(cfg, &ids, &metas);
 
     for (id, path) in versions {
         let resolved = resolve_detail(cfg, &id).ok();
@@ -165,10 +156,48 @@ pub fn list_installed(cfg: &Config) -> Vec<InstalledVersion> {
             java_major,
             game_version,
             loader,
+            warning: None,
         });
     }
     result.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
     result
+}
+
+/// 版本页需要折叠的父版本：
+/// 1. 整合包导入 / 更新时由启动器新建的依赖（`owned_deps`，自包含清单后继承链已断开）；
+/// 2. 非自包含整合包实例的整条继承链。
+fn collect_dependencies(
+    cfg: &Config,
+    ids: &[String],
+    metas: &HashMap<String, crate::instance::InstanceMeta>,
+) -> HashSet<String> {
+    let mut dependencies: HashSet<String> = HashSet::new();
+    for (id, meta) in metas {
+        if let Some(owned) = &meta.owned_deps {
+            for dep in owned {
+                if dep != id {
+                    dependencies.insert(dep.clone());
+                }
+            }
+        }
+    }
+    for id in ids {
+        let is_modpack = metas
+            .get(id)
+            .map(|meta| meta.category == "modpack")
+            .unwrap_or(false);
+        if !is_modpack {
+            continue;
+        }
+        if let Ok(merged) = resolve_detail(cfg, id) {
+            for part in merged.chain {
+                if &part != id {
+                    dependencies.insert(part);
+                }
+            }
+        }
+    }
+    dependencies
 }
 
 /// 依赖版本只要还有别的版本在用就保留，避免误删共享的原版 / 加载器。
@@ -622,6 +651,7 @@ pub async fn install_version(
         java_major,
         game_version,
         loader,
+        warning: None,
     })
 }
 
@@ -630,8 +660,9 @@ mod tests {
     use super::{
         alternate_installer_mirror, cernet_installer_mirror, clean_partial_loader_dir,
         component_compatibility, context_from, copy_instance_content, copy_loader_backup,
-        failure_message, liteloader_arguments, loader_version_from_id, neoforge_matches_game,
-        official_installer_url, owned_parents, restore_loader_backup_files,
+        failure_message, liteloader_arguments, loader_version_from_detail,
+        loader_version_from_id, neoforge_matches_game, official_installer_url, owned_parents,
+        restore_loader_backup_files, vanilla_component_compatibility,
     };
     use crate::models::VersionDetail;
     use std::collections::HashSet;
@@ -667,6 +698,17 @@ mod tests {
             component_compatibility("neoforge", "forge", "1.21.1", true).0,
             "incompatible"
         );
+    }
+
+    /// 原版实例的加载器安装矩阵：OptiFine 与 1.12.2 以外的 LiteLoader / Cleanroom 不可装
+    #[test]
+    fn vanilla_component_compatibility_matrix() {
+        assert_eq!(vanilla_component_compatibility("forge", "1.21.1").0, "available");
+        assert_eq!(vanilla_component_compatibility("neoforge", "1.21.1").0, "available");
+        assert_eq!(vanilla_component_compatibility("optifine", "1.21.1").0, "unsupported");
+        assert_eq!(vanilla_component_compatibility("liteloader", "1.21.1").0, "unsupported");
+        assert_eq!(vanilla_component_compatibility("liteloader", "1.12.2").0, "available");
+        assert_eq!(vanilla_component_compatibility("cleanroom", "1.12.2").0, "available");
     }
 
     /// 更新加载器前的备份能完整还原清单、补丁 jar 与 natives
@@ -785,6 +827,29 @@ mod tests {
 
         let all_existing: HashSet<String> = chain.iter().cloned().collect();
         assert!(owned_parents(&chain, &all_existing, "我的整合包").is_empty());
+    }
+
+    /// 自包含整合包没有继承链，导入时新建的父版本要靠 owned_deps 折叠
+    #[test]
+    fn owned_dependencies_are_hidden_from_version_list() {
+        let cfg = crate::config::Config::default();
+        let mut metas: std::collections::HashMap<String, crate::instance::InstanceMeta> =
+            std::collections::HashMap::new();
+        metas.insert(
+            "GTNH-2.9.2".into(),
+            crate::instance::InstanceMeta {
+                category: "modpack".into(),
+                owned_deps: Some(vec![
+                    "1.7.10-Forge10.13.4.1614-1.7.10".into(),
+                    "1.7.10".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let deps = super::collect_dependencies(&cfg, &[], &metas);
+        assert!(deps.contains("1.7.10-Forge10.13.4.1614-1.7.10"));
+        assert!(deps.contains("1.7.10"));
+        assert!(!deps.contains("GTNH-2.9.2"));
     }
 
     /// 父版本被别的版本继承时不能删；把继承者排除后才允许清理
@@ -932,6 +997,21 @@ mod tests {
         assert_eq!(loader_version_from_id("自定义整合包", "forge", "1.20.1"), None);
     }
 
+    /// 旧版 Forge 的库坐标版本会再带一次游戏版本后缀，识别时要剥掉
+    #[test]
+    fn loader_version_from_legacy_forge_coordinate() {
+        let detail = parse(serde_json::json!({
+            "id": "1.7.10-Forge10.13.4.1614-1.7.10",
+            "libraries": [
+                { "name": "net.minecraftforge:forge:1.7.10-10.13.4.1614-1.7.10" }
+            ],
+        }));
+        assert_eq!(
+            loader_version_from_detail(&detail, "forge", "1.7.10").as_deref(),
+            Some("10.13.4.1614")
+        );
+    }
+
     #[test]
     fn loader_version_match_is_exact() {
         // contains 会把 47.4.2 当成 47.4.28，更新加载器时会静默复用旧实例
@@ -958,6 +1038,54 @@ mod tests {
         ));
         // 认不出实际版本时不复用
         assert!(!super::version_matches_request(None, "1.20.1", "47.4.28"));
+    }
+
+    /// 官方安装器只把补丁客户端写进 libraries，校验时要能补成版本 jar
+    #[test]
+    fn verify_copies_patched_client_from_libraries() {
+        let mut cfg = crate::config::Config::default();
+        let root = std::env::temp_dir().join(format!(
+            "docl-patched-client-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let id = "1.20.4-forge-49.2.13";
+        let version_dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join(format!("{id}.json")),
+            serde_json::json!({
+                "id": id,
+                "libraries": [
+                    { "name": "net.minecraftforge:fmlloader:1.20.4-49.2.13" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lib_dir = root
+            .join("libraries")
+            .join("net")
+            .join("minecraftforge")
+            .join("forge")
+            .join("1.20.4-49.2.13");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::write(
+            lib_dir.join("forge-1.20.4-49.2.13-client.jar"),
+            b"patched-client",
+        )
+        .unwrap();
+
+        super::verify_loader_manifest(&cfg, id, "forge", "1.20.4").unwrap();
+        assert_eq!(
+            std::fs::read(version_dir.join(format!("{id}.jar"))).unwrap(),
+            b"patched-client"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1093,6 +1221,19 @@ mod tests {
             super::loader_version_from_detail(&fabric, "forge", "1.21.1"),
             None
         );
+    }
+
+    /// 1.7.10 / 1.8.x 的 Forge 安装器坐标要再带一次游戏版本，否则 404
+    #[test]
+    fn forge_installer_uses_legacy_coordinate() {
+        let (_, old, file) = super::forge_installer_for("1.7.10", "10.13.4.1614");
+        assert_eq!(
+            old,
+            "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/1.7.10-10.13.4.1614-1.7.10/forge-1.7.10-10.13.4.1614-1.7.10-installer.jar"
+        );
+        assert_eq!(file, "forge-1.7.10-10.13.4.1614-1.7.10-installer.jar");
+        let (_, modern, _) = super::forge_installer_for("1.9.4", "12.17.0.2051");
+        assert!(modern.contains("/1.9.4-12.17.0.2051/forge-1.9.4-12.17.0.2051-installer.jar"));
     }
 
     #[test]
@@ -1697,6 +1838,73 @@ mod tests {
         let _ = crate::instance::remove(&cfg, lite_id);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// 下载页安装：加载器展开成自包含版本，但原版条目和文件必须保留
+    #[test]
+    fn make_self_contained_keeping_parent_keeps_vanilla() {
+        let mut cfg = crate::config::Config::default();
+        let root = std::env::temp_dir().join("docl-self-contained-keep-parent-test");
+        let _ = std::fs::remove_dir_all(&root);
+        cfg.game_dir = root.to_string_lossy().to_string();
+
+        let vanilla_id = "96.96.96";
+        let vanilla = root.join("versions").join(vanilla_id);
+        std::fs::create_dir_all(vanilla.join("natives")).unwrap();
+        std::fs::write(
+            vanilla.join(format!("{vanilla_id}.json")),
+            br#"{"id":"96.96.96","type":"release","mainClass":"net.minecraft.client.main.Main","libraries":[{"name":"com.example:vanilla:1.0"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(vanilla.join(format!("{vanilla_id}.jar")), b"client").unwrap();
+        std::fs::write(vanilla.join("natives").join("lwjgl.dll"), b"dll").unwrap();
+
+        let loader_id = "96.96.96-fabric-0.15.0";
+        let loader = root.join("versions").join(loader_id);
+        std::fs::create_dir_all(&loader).unwrap();
+        std::fs::write(
+            loader.join(format!("{loader_id}.json")),
+            br#"{"id":"96.96.96-fabric-0.15.0","inheritsFrom":"96.96.96","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient","libraries":[{"name":"net.fabricmc:fabric-loader:0.15.0"}]}"#,
+        )
+        .unwrap();
+
+        super::make_self_contained_keeping_parent(&cfg, loader_id).unwrap();
+
+        // 原版条目和文件都还在
+        assert!(vanilla.join(format!("{vanilla_id}.json")).exists());
+        assert_eq!(
+            std::fs::read(vanilla.join(format!("{vanilla_id}.jar"))).unwrap(),
+            b"client"
+        );
+        // 加载器版本已展开，复制了原版 jar 与 natives
+        let text = std::fs::read_to_string(loader.join(format!("{loader_id}.json"))).unwrap();
+        assert!(!text.contains("inheritsFrom"));
+        assert_eq!(
+            std::fs::read(loader.join(format!("{loader_id}.jar"))).unwrap(),
+            b"client"
+        );
+        assert!(loader.join("natives").join("lwjgl.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ensure_natives 建的空壳子目录不算已有 natives
+    #[test]
+    fn empty_natives_subdirs_do_not_count_as_files() {
+        let root = std::env::temp_dir().join(format!(
+            "docl-natives-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("java")).unwrap();
+        std::fs::create_dir_all(root.join("lwjgl")).unwrap();
+        assert!(!super::dir_has_files(&root));
+        std::fs::write(root.join("java").join("lwjgl.dll"), b"dll").unwrap();
+        assert!(super::dir_has_files(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 pub fn is_installed(cfg: &Config, version_id: &str) -> bool {
@@ -1986,9 +2194,23 @@ pub fn resolve_version_dir(cfg: &Config, version_id: &str) -> PathBuf {
 
 /// PCL 式合并：把加载器版本展开成不再继承父版本的自包含清单。
 /// 库、启动参数、client jar 与 natives 全部落到加载器目录；
-/// 根版本（通常是原版）没有其他版本引用时，迁移实例内容后删除，
-/// 版本列表只留一个能独立启动的加载器版本。
+/// 把加载器版本展开成自包含清单，迁移实例内容后删除无人引用的原版，
+/// 版本列表只留一个能独立启动的加载器版本（实例「自动安装」页使用）。
 pub fn make_self_contained(cfg: &Config, version_id: &str) -> Result<()> {
+    make_self_contained_inner(cfg, version_id, false)
+}
+
+/// 下载页安装加载器：复制原版 jar / natives 并展开清单做成独立版本，
+/// 但保留原版条目，两个版本互不依赖。
+pub fn make_self_contained_keeping_parent(cfg: &Config, version_id: &str) -> Result<()> {
+    make_self_contained_inner(cfg, version_id, true)
+}
+
+fn make_self_contained_inner(
+    cfg: &Config,
+    version_id: &str,
+    keep_parent: bool,
+) -> Result<()> {
     let merged = resolve_detail(cfg, version_id)?;
     // 独立版本，或之前已经合并过；旧实例可能缺 clientVersion，顺手补上
     if merged.chain.len() <= 1 {
@@ -2063,6 +2285,10 @@ pub fn make_self_contained(cfg: &Config, version_id: &str) -> Result<()> {
     crate::config::write_atomic(&json_path, &serde_json::to_vec_pretty(&detail)?)
         .with_context(|| format!("写入自包含清单失败：{}", json_path.display()))?;
 
+    // 下载页安装：只把原版文件复制过来，原版条目必须保留
+    if keep_parent {
+        return Ok(());
+    }
     // 根版本没人引用才删；被整合包或旧版加载器继承时保留
     let parent = merged.chain.last().cloned().unwrap_or_default();
     if parent.is_empty()
@@ -2192,6 +2418,25 @@ pub fn natives_dir(cfg: &Config, version_id: &str) -> PathBuf {
     resolve_version_dir(cfg, version_id).join("natives")
 }
 
+/// 目录里是否有真实文件；`ensure_natives` 会先建空子目录，
+/// 只判断目录项数量会把「只有空壳目录」误当成已解压。
+pub(crate) fn dir_has_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_has_files(&path) {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// 启动前的本地库自愈：PCL 等外部启动器导入的实例没有 natives 目录，
 /// 这里按版本清单补建目录并解压本地库；新版清单没有 natives jar，空目录即可。
 pub fn ensure_natives(cfg: &Config, version_id: &str, detail: &VersionDetail) -> Result<()> {
@@ -2267,19 +2512,69 @@ pub fn instance_components(cfg: &Config, version_id: &str) -> Result<Vec<Instanc
     let managed = info.category == "modpack";
     let current = info.loader.trim();
     if current.is_empty() || current == "vanilla" {
-        list.push(InstanceComponent {
-            id: "loader".into(),
-            label: "加载器".into(),
-            kind: "loader".into(),
-            version: String::new(),
-            status: (if managed { "managed" } else { "missing" }).to_string(),
-            note: if managed {
-                "由整合包管理，更新请使用新版整合包".into()
-            } else {
-                "还没有安装加载器，可在下载页选择加载器安装".into()
-            },
-            action: (if managed { "update_pack" } else { "none" }).to_string(),
-        });
+        if managed {
+            list.push(InstanceComponent {
+                id: "loader".into(),
+                label: "加载器".into(),
+                kind: "loader".into(),
+                version: String::new(),
+                status: "managed".into(),
+                note: "由整合包管理，更新请使用新版整合包".into(),
+                action: "update_pack".into(),
+            });
+            return Ok(list);
+        }
+        // 原版实例同样列出全部加载器，保持与已有加载器实例一致的组件列表格式；
+        // 已作为独立版本装过的加载器不再给安装入口，避免重复覆盖
+        let installable = info.id == info.game_version;
+        let installed = installed_loaders(cfg, &info.game_version);
+        for (id, label) in [
+            ("forge", "Forge"),
+            ("neoforge", "NeoForge"),
+            ("fabric", "Fabric"),
+            ("quilt", "Quilt"),
+            ("optifine", "OptiFine"),
+            ("liteloader", "LiteLoader"),
+            ("cleanroom", "Cleanroom"),
+        ] {
+            let existing = installed
+                .iter()
+                .find(|(loader, _)| loader.as_str() == id)
+                .map(|(_, installed_id)| installed_id);
+            let (status, note, action) = match existing {
+                Some(installed_id) => (
+                    "ok",
+                    format!("已安装为独立版本：{installed_id}"),
+                    "none",
+                ),
+                None if !installable => (
+                    "unsupported",
+                    "该版本目录名不是标准游戏版本号，请先在下载页安装加载器".to_string(),
+                    "none",
+                ),
+                None => {
+                    let (status, note) = vanilla_component_compatibility(id, &info.game_version);
+                    (
+                        status,
+                        note.to_string(),
+                        if status == "available" {
+                            "install_loader"
+                        } else {
+                            "none"
+                        },
+                    )
+                }
+            };
+            list.push(InstanceComponent {
+                id: id.into(),
+                label: label.into(),
+                kind: "loader".into(),
+                version: String::new(),
+                status: status.into(),
+                note,
+                action: action.into(),
+            });
+        }
         return Ok(list);
     }
 
@@ -2330,6 +2625,21 @@ pub fn instance_components(cfg: &Config, version_id: &str) -> Result<Vec<Instanc
         });
     }
     Ok(list)
+}
+
+/// 原版实例上某个加载器能否直接安装；OptiFine 与 1.12.2 以外的 LiteLoader /
+/// Cleanroom 仍只能提示暂不支持。
+fn vanilla_component_compatibility(
+    candidate: &str,
+    game_version: &str,
+) -> (&'static str, &'static str) {
+    if candidate == "optifine" {
+        return ("unsupported", "暂未支持在启动器内安装");
+    }
+    if matches!(candidate, "liteloader" | "cleanroom") && game_version != "1.12.2" {
+        return ("unsupported", "仅支持 1.12.2");
+    }
+    ("available", "可直接安装，安装后与原版合并")
 }
 
 /// 当前实例已有加载器时，另一个加载器能否再加入。
@@ -2463,7 +2773,13 @@ async fn fetch_maven_metadata(
 }
 
 pub(crate) fn forge_installer_for(game_version: &str, version: &str) -> (String, String, String) {
-    let coordinate = format!("{game_version}-{version}");
+    // 1.7.10 / 1.8.x 的 Forge Maven 坐标会再带一次游戏版本：
+    // 1.7.10-10.13.4.1614-1.7.10；1.9+ 才是 1.9.4-12.17.0.2051
+    let coordinate = if game_version == "1.7.10" || game_version.starts_with("1.8") {
+        format!("{game_version}-{version}-{game_version}")
+    } else {
+        format!("{game_version}-{version}")
+    };
     let file = format!("forge-{coordinate}-installer.jar");
     (
         version.to_string(),
@@ -2846,6 +3162,42 @@ pub async fn loader_versions(
     bail!("不支持的加载器：{loader}")
 }
 
+/// 官方安装器把补丁客户端放进 `libraries/net/minecraftforge/forge/<游戏版本-加载器版本>/`，
+/// 版本目录里只写清单，不复制 jar；原生安装会自己复制，官方回退时需要补这一步。
+fn patched_client_jar(cfg: &Config, id: &str, game_version: &str) -> Option<PathBuf> {
+    let root = cfg
+        .game_root()
+        .join("libraries")
+        .join("net")
+        .join("minecraftforge")
+        .join("forge");
+    if let Some(version) = loader_version_from_id(id, "forge", game_version) {
+        let coord = format!("{game_version}-{version}");
+        let jar = root.join(&coord).join(format!("forge-{coord}-client.jar"));
+        if jar.is_file() {
+            return Some(jar);
+        }
+    }
+    // 目录名兜底：安装器给版本 id 加后缀时，仍按游戏版本前缀找客户端 jar
+    let prefix = format!("{game_version}-");
+    for entry in std::fs::read_dir(&root).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let file_name = file.file_name().to_string_lossy().to_string();
+            if file_name.ends_with("-client.jar") {
+                return Some(file.path());
+            }
+        }
+    }
+    None
+}
+
 /// 安装器中途被打断时仍会返回成功码，但写出的清单缺少核心库条目，
 /// 启动阶段会抛 module ResolutionException，所以装完必须校验一次。
 pub(crate) fn verify_loader_manifest(
@@ -2908,15 +3260,26 @@ pub(crate) fn verify_loader_manifest(
     }
     // 加载器本体由 FML 在生产模式下按 libraryDirectory 自行定位，
     // 版本清单里本来就不会列出（官方安装器同样不列），这里不做检查
-    if split_client
-        && !cfg
+    if split_client && loader != "neoforge" {
+        let jar = cfg
             .game_root()
             .join("versions")
             .join(id)
-            .join(format!("{id}.jar"))
-            .exists()
-    {
-        missing.push("补丁版客户端");
+            .join(format!("{id}.jar"));
+        // 官方安装器只把补丁客户端写进 libraries，不会复制成版本 jar；
+        // 原生安装失败回退官方安装器时，这里补一次，否则会被误判成半成品
+        if !jar.exists() {
+            if let Some(source) = patched_client_jar(cfg, id, game_version) {
+                if let Some(parent) = jar.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&source, &jar)
+                    .with_context(|| format!("复制补丁客户端失败：{}", source.display()))?;
+            }
+        }
+        if !jar.exists() {
+            missing.push("补丁版客户端");
+        }
     }
     if missing.is_empty() {
         return Ok(());
@@ -3022,7 +3385,9 @@ fn finish_loader_install(
         path.exists().then_some(path)
     } {
         let dest = natives_dir(cfg, target);
-        if !dest.exists() {
+        // ensure_natives 会先建一个空目录，只有「不存在或没有真实文件」才从父版本补，
+        // 否则旧版 Forge 这类没有 natives 的加载器会启动时缺 DLL
+        if !dir_has_files(&dest) {
             std::fs::create_dir_all(&dest)?;
             copy_dir_all(&parent_natives, &dest)?;
         }
@@ -3056,6 +3421,7 @@ fn finish_loader_install(
         java_major: detail.detail.required_java(),
         game_version,
         loader,
+        warning: None,
     })
 }
 
@@ -3641,6 +4007,55 @@ async fn install_forge_like(
 
     let installer_path = ensure_installer(app, client, loader, &url, &file_name, &progress).await?;
 
+    // 旧版 Forge 安装器（1.7.10 / 1.8.x 等）只支持 --installServer，
+    // 客户端安装只能在 GUI 里点，传 --installClient 会直接报未知选项。
+    // 直接按安装器内嵌的 versionInfo 装库和清单；带 processors 的新版安装器
+    // 仍走下面的原生安装，不受影响。
+    if !crate::forge_native::supports_native(&installer_path) {
+        if let Some(legacy) = crate::forge_native::legacy_profile(&installer_path) {
+            if legacy.game_version != game_version {
+                bail!(
+                    "安装器目标版本 {} 与当前游戏版本 {game_version} 不符",
+                    legacy.game_version
+                );
+            }
+            let target = legacy.detail.id.clone();
+            clean_partial_loader_dir(cfg, Some(&target));
+            // universal jar 在仓库里带 -universal 后缀，旧清单坐标没有 classifier；
+            // 官方安装器也是从自己包里复制，这里照做，避免下载 404
+            if let (Some(entry), Some(lib)) = (
+                legacy.embedded_jar.as_deref(),
+                legacy
+                    .detail
+                    .libraries
+                    .iter()
+                    .find(|lib| lib.name.starts_with("net.minecraftforge:forge:")),
+            ) {
+                if let Some((_, path)) = library_artifact(lib) {
+                    let dest = cfg.game_root().join("libraries").join(path);
+                    crate::forge_native::extract_embedded_jar(&installer_path, entry, &dest)
+                        .context("从安装器提取 Forge universal jar 失败")?;
+                }
+            }
+            let meta = DoclMeta {
+                game_version: game_version.to_string(),
+                loader: loader.to_string(),
+                source: Some("installer".into()),
+            };
+            crate::profile::install_profile(
+                app,
+                client,
+                cfg,
+                &target,
+                &legacy.detail,
+                &meta,
+                progress.clone(),
+            )
+            .await?;
+            return finish_loader_install(cfg, game_version, &target);
+        }
+    }
+
     // 带内嵌清单的安装器优先原生安装：库走启动器镜像，不受安装器自身联网限制。
     // 原生流程失败时回退官方安装器，避免个别清单差异导致装不上；
     // 原生错误必须保留下来，否则最终只剩一个没有上下文的「退出码 1」。
@@ -4098,6 +4513,7 @@ pub async fn install_loader(
         java_major,
         game_version,
         loader,
+        warning: None,
     })
 }
 
@@ -4280,6 +4696,8 @@ pub fn loader_version_from_detail(
         }
     })?;
     let raw = raw.strip_prefix(&format!("{game_version}-")).unwrap_or(raw);
+    // 旧版 Forge 的坐标形如 1.7.10-10.13.4.1614-1.7.10，末尾还会再带一次游戏版本
+    let raw = raw.strip_suffix(&format!("-{game_version}")).unwrap_or(raw);
     (!raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit() || c == '.'))
         .then(|| raw.to_string())
 }

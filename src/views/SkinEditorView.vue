@@ -1298,7 +1298,7 @@ const partOptions = [
           <p v-if="mode === '2d'" class="muted small">
             左侧为正面（外侧），右侧为背面（贴身）。
           </p>
-          <div class="tool-row">
+          <div class="tool-row tool-row--pair">
             <button
               class="tool tool--wide"
               title="把正面镜像复制到背面"
@@ -1877,6 +1877,11 @@ const partOptions = [
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-1);
+}
+
+/* 正反复制是两枚长文字按钮，四列会把标签挤到相邻按钮上 */
+.tool-row--pair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .tool-row .tool {

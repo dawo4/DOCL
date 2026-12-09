@@ -711,6 +711,16 @@ pub(crate) async fn hash_existing(path: &Path, hasher: &mut Sha1) -> Result<()> 
     Ok(())
 }
 
+/// 校验磁盘上的文件是否与期望 SHA1 一致；空值视为无需校验。
+pub(crate) async fn sha1_matches(path: &Path, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let mut hasher = Sha1::new();
+    hash_existing(path, &mut hasher).await.is_ok()
+        && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+}
+
 async fn fetch_to_file(
     client: &reqwest::Client,
     primary: &str,
@@ -1888,5 +1898,24 @@ mod tests {
             tracker.commit();
         }
         assert_eq!(progress.bytes_done.load(Ordering::Relaxed), 700);
+    }
+
+    /// 旧清单没有文件长度，只能靠 SHA1 识别残缺缓存
+    #[tokio::test]
+    async fn sha1_matches_detects_corrupt_file() {
+        let path = std::env::temp_dir().join(format!(
+            "docl-sha1-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"hello").unwrap();
+        let expected = format!("{:x}", Sha1::digest(b"hello"));
+        assert!(sha1_matches(&path, &expected).await);
+        assert!(!sha1_matches(
+            &path,
+            "0000000000000000000000000000000000000000"
+        )
+        .await);
+        assert!(sha1_matches(&path, "").await);
+        let _ = std::fs::remove_file(&path);
     }
 }

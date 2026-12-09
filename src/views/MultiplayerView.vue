@@ -77,6 +77,7 @@ const serverForm = reactive({
   whiteList: false,
   eula: false,
   playerName: selectedAccount.value?.name ?? "",
+  memory: 0,
 });
 /// 控制台输入的本地预检结果：jvm / cjk / unknown，只在输入有问题时显示提示
 const consoleHint = ref<"" | "jvm" | "cjk" | "unknown">("");
@@ -756,6 +757,7 @@ async function startServer() {
       white_list: serverForm.whiteList,
       accept_eula: true,
       player_name: serverForm.playerName.trim(),
+      memory_mb: serverForm.memory > 0 ? serverForm.memory : undefined,
     });
     notify("服务端已启动，正在等待就绪");
   } catch (err) {
@@ -1924,6 +1926,14 @@ onBeforeUnmount(() => {
               <WoodInput
                 :model-value="String(serverForm.viewDistance)"
                 @update:model-value="serverForm.viewDistance = Number($event) || 8"
+              />
+            </div>
+            <div class="mp-field">
+              <span class="mp-field__label">内存 (MB)</span>
+              <WoodInput
+                :model-value="serverForm.memory ? String(serverForm.memory) : ''"
+                placeholder="留空跟随整合包"
+                @update:model-value="serverForm.memory = Number($event) || 0"
               />
             </div>
             <div class="mp-field">

@@ -78,6 +78,9 @@ pub struct ServerOptions {
     /// 开服人自己的游戏 ID：白名单开启时自动写入，省掉“开完服进不去”的一步
     #[serde(default)]
     pub player_name: String,
+    /// 手动指定的内存（MB）；None / 0 表示跟随整合包脚本或启动器全局
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
 }
 
 impl Default for ServerOptions {
@@ -91,6 +94,7 @@ impl Default for ServerOptions {
             white_list: false,
             accept_eula: false,
             player_name: String::new(),
+            memory_mb: None,
         }
     }
 }
@@ -681,6 +685,8 @@ pub fn status() -> Option<ServerSnapshot> {
 enum LaunchMode {
     Jar(PathBuf),
     Args(Vec<PathBuf>),
+    /// GTNH / lwjgl3ify 的 Java 17+ 服务端：`@java9args.txt -jar 包装 jar`
+    Wrapper { jar: PathBuf, args: PathBuf },
 }
 
 fn installer_cache() -> PathBuf {
@@ -888,6 +894,28 @@ async fn prepare_fabric(
 
 /// 旧版 Forge 安装器不会生成 win_args.txt，而是留下 universal / server jar；
 /// 1.12 的新安装器只生成 `forge-<mc>-<ver>.jar`，因此最后兜底取任意非安装器 jar。
+/// GTNH 的 Java 17+ 服务端把 Forge 启动封装在 `lwjgl3ify-forgePatches.jar` 里，
+/// 配合 `java9args.txt` 设置 RFB 系统类加载器；直接跑 Forge universal 在 Java 17 下起不来。
+fn find_wrapper_jar(dir: &Path) -> Option<PathBuf> {
+    if !dir.join("java9args.txt").is_file() {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .map(|name| {
+                        let name = name.to_string_lossy().to_ascii_lowercase();
+                        name.ends_with(".jar") && name.contains("forgepatches")
+                    })
+                    .unwrap_or(false)
+        })
+}
+
 fn find_forge_jar(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut fallback: Option<PathBuf> = None;
@@ -1084,6 +1112,7 @@ pub async fn start(
         &java,
         &mode,
         options,
+        None,
         version_id,
         &game_version,
         &loader,
@@ -1112,6 +1141,7 @@ fn spawn_server(
     java: &crate::java::JavaInfo,
     mode: &LaunchMode,
     options: &ServerOptions,
+    memory_mb: Option<u32>,
     version_id: &str,
     game_version: &str,
     loader: &str,
@@ -1122,7 +1152,11 @@ fn spawn_server(
     update_properties(dir, options, port)?;
     ensure_whitelist(dir, options, &log)?;
 
-    let memory = launch::effective_memory_mb(cfg);
+    let memory = options
+        .memory_mb
+        .filter(|mb| *mb >= 512)
+        .or(memory_mb)
+        .unwrap_or_else(|| launch::effective_memory_mb(cfg));
     let mut command = Command::new(&java.path);
     command
         .current_dir(dir)
@@ -1146,6 +1180,13 @@ fn spawn_server(
                 command.arg(format!("@{}", relative.display()));
             }
             command.arg("nogui");
+        }
+        LaunchMode::Wrapper { jar, args } => {
+            // 和 GTNH 的 startserver-java9 保持一致：JVM 参数文件在前，包装 jar 作为主程序
+            let relative_args = args.strip_prefix(dir).unwrap_or(args);
+            command.arg(format!("@{}", relative_args.display()));
+            let relative_jar = jar.strip_prefix(dir).unwrap_or(jar);
+            command.arg("-jar").arg(relative_jar).arg("nogui");
         }
     }
     command
@@ -1447,6 +1488,9 @@ pub struct ServerPack {
     pub needs_install: bool,
     #[serde(default)]
     pub loader_version: String,
+    /// 启动脚本里写的 -Xmx；没有时跟随启动器全局内存
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
 }
 
 fn packs_path() -> PathBuf {
@@ -1540,7 +1584,97 @@ fn java_major_for(game_version: &str) -> u32 {
     }
 }
 
+/// 1.7.10 默认 Java 8，但带 lwjgl3ify 包装 jar 的 GTNH 服务端需要 Java 17+。
+fn pack_java_major(launch: Option<&LaunchMode>, game_version: &str) -> u32 {
+    if matches!(launch, Some(LaunchMode::Wrapper { .. })) {
+        return 17;
+    }
+    if game_version.is_empty() {
+        17
+    } else {
+        java_major_for(game_version)
+    }
+}
+
+/// GTNH 只支持 17/21/25/26；优先精确匹配，避免选中不支持的 22-24。
+fn find_wrapper_java(cfg: &Config) -> Result<crate::java::JavaInfo> {
+    for major in [17u32, 21, 25, 26] {
+        if let Some(java) = launch::find_java_exact(cfg, major) {
+            return Ok(java);
+        }
+    }
+    launch::find_java(cfg, 17)
+}
+
+/// 从启动脚本里解析 `-Xmx`，GTNH 一类服务端会在脚本里写死 6G。
+fn parse_xmx(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut cursor = 0;
+    while let Some(found) = lower[cursor..].find("-xmx") {
+        let mut index = cursor + found + 4;
+        let mut digits = String::new();
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            digits.push(bytes[index] as char);
+            index += 1;
+        }
+        if !digits.is_empty() && index < bytes.len() {
+            if let Ok(value) = digits.parse::<u32>() {
+                let mb = match bytes[index] as char {
+                    'g' => value.saturating_mul(1024),
+                    'm' => value,
+                    'k' => value / 1024,
+                    _ => 0,
+                };
+                if mb >= 512 {
+                    return Some(mb);
+                }
+            }
+        }
+        cursor = index.max(cursor + 1);
+    }
+    None
+}
+
+/// 优先看 start*.bat / start*.sh，再看 user_jvm_args.txt。
+fn detect_pack_memory(dir: &Path) -> Option<u32> {
+    let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let rank = if name.contains("start") && (name.ends_with(".bat") || name.ends_with(".sh")) {
+            0
+        } else if name == "user_jvm_args.txt" {
+            1
+        } else if name.ends_with(".bat") || name.ends_with(".sh") || name.ends_with(".txt") {
+            2
+        } else {
+            continue;
+        };
+        candidates.push((rank, path));
+    }
+    candidates.sort_by_key(|(rank, _)| *rank);
+    for (_, path) in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(memory) = parse_xmx(&text) {
+                return Some(memory);
+            }
+        }
+    }
+    None
+}
+
 fn detect_pack_launch(dir: &Path) -> Option<LaunchMode> {
+    // GTNH / lwjgl3ify 的 Java 17+ 服务端启动方式优先
+    if let Some(jar) = find_wrapper_jar(dir) {
+        return Some(LaunchMode::Wrapper {
+            jar,
+            args: dir.join("java9args.txt"),
+        });
+    }
     // 1) Forge / NeoForge 1.17+ 的 @win_args.txt 方式
     if let Some(win_args) = find_win_args(dir) {
         let mut files = Vec::new();
@@ -2007,7 +2141,8 @@ pub fn import_pack(
         }
     }
 
-    let launch_ready = detect_pack_launch(&root).is_some();
+    let launch = detect_pack_launch(&root);
+    let launch_ready = launch.is_some();
     let mut game_version = guess_pack_game_version(&root);
     let mut loader = detect_pack_loader(&root);
     let mut loader_version = String::new();
@@ -2061,11 +2196,8 @@ pub fn import_pack(
         );
     }
 
-    let java_major = if game_version.is_empty() {
-        17
-    } else {
-        java_major_for(&game_version)
-    };
+    let java_major = pack_java_major(launch.as_ref(), &game_version);
+    let memory_mb = detect_pack_memory(&root);
 
     let pack = ServerPack {
         id,
@@ -2077,6 +2209,7 @@ pub fn import_pack(
         imported_at: now_secs(),
         needs_install: !launch_ready,
         loader_version,
+        memory_mb,
     };
     let mut packs = load_packs();
     packs.retain(|item| item.id != pack.id);
@@ -2195,7 +2328,14 @@ pub async fn start_pack(
     if !dir.is_dir() {
         bail!("服务端目录不存在：{}", pack.dir);
     }
-    let java = launch::find_java(cfg, pack.java_major)?;
+    // 先看启动文件再选 Java：GTNH 的包装 jar 需要 17+，
+    // 旧导入记录里存的 java_major 可能已经过时
+    let mut mode = detect_pack_launch(&dir);
+    let java = if matches!(mode.as_ref(), Some(LaunchMode::Wrapper { .. })) {
+        find_wrapper_java(cfg)?
+    } else {
+        launch::find_java(cfg, pack_java_major(mode.as_ref(), &pack.game_version))?
+    };
 
     let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     {
@@ -2207,7 +2347,6 @@ pub async fn start_pack(
         lines.push_back(format!("加载器：{}", pack.loader));
     }
 
-    let mut mode = detect_pack_launch(&dir);
     if mode.is_none() {
         if pack.game_version.is_empty() || matches!(pack.loader.as_str(), "" | "vanilla" | "paper") {
             bail!("该服务端包不含启动文件，请先手动安装对应加载器的服务端");
@@ -2226,6 +2365,7 @@ pub async fn start_pack(
         &java,
         &mode,
         options,
+        detect_pack_memory(&dir).or(pack.memory_mb),
         id,
         &pack.game_version,
         &pack.loader,
@@ -2283,6 +2423,7 @@ mod tests {
             white_list: true,
             accept_eula: true,
             player_name: "Tank".into(),
+            memory_mb: None,
         };
         update_properties(&dir, &options, 25566).unwrap();
         let content = std::fs::read_to_string(dir.join("server.properties")).unwrap();
@@ -2322,6 +2463,7 @@ mod tests {
             white_list: true,
             accept_eula: true,
             player_name: "Tank".into(),
+            memory_mb: None,
         };
         let log = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         ensure_whitelist(&dir, &options, &log).unwrap();
@@ -2630,6 +2772,58 @@ mod tests {
         let (game, loader, _) = infer_from_mods(&dir);
         assert_eq!(game, "1.12.2");
         assert_eq!(loader, "forge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GTNH 的 Java 17 服务端：包装 jar + java9args.txt 优先于 Forge universal
+    #[test]
+    fn detects_gtnh_wrapper_launch() {
+        let dir = std::env::temp_dir().join(format!("docl-gtnh-wrapper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("minecraft_server.1.7.10.jar"), b"x").unwrap();
+        std::fs::write(dir.join("forge-1.7.10-10.13.4.1614-1.7.10-universal.jar"), b"x").unwrap();
+        std::fs::write(dir.join("lwjgl3ify-forgePatches.jar"), b"x").unwrap();
+        std::fs::write(dir.join("java9args.txt"), b"-Dfoo=1\n").unwrap();
+
+        let mode = detect_pack_launch(&dir).expect("应识别 GTNH 包装启动");
+        match &mode {
+            LaunchMode::Wrapper { jar, args } => {
+                assert!(jar.to_string_lossy().contains("forgePatches"));
+                assert!(args.ends_with("java9args.txt"));
+            }
+            _ => panic!("应优先使用包装 jar"),
+        }
+        assert_eq!(pack_java_major(Some(&mode), "1.7.10"), 17);
+
+        // 没有 java9args.txt 时退回普通 Forge universal + Java 8
+        std::fs::remove_file(dir.join("java9args.txt")).unwrap();
+        match detect_pack_launch(&dir).expect("应退回 Forge universal") {
+            LaunchMode::Jar(path) => assert!(path.to_string_lossy().contains("universal")),
+            _ => panic!("应退回普通 jar 启动"),
+        }
+        assert_eq!(pack_java_major(None, "1.7.10"), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 启动脚本里的 -Xmx 作为服务端包默认内存；太小或没有时忽略
+    #[test]
+    fn parses_memory_from_start_script() {
+        assert_eq!(parse_xmx("-Xms6G -Xmx6G"), Some(6144));
+        assert_eq!(parse_xmx("-Xmx4G"), Some(4096));
+        assert_eq!(parse_xmx("-Xmx2048M"), Some(2048));
+        assert_eq!(parse_xmx("-Xmx256M"), None);
+        assert_eq!(parse_xmx("no memory"), None);
+
+        let dir = std::env::temp_dir().join(format!("docl-pack-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("startserver-java9.bat"),
+            b"java -Xms6G -Xmx6G -jar server.jar nogui",
+        )
+        .unwrap();
+        assert_eq!(detect_pack_memory(&dir), Some(6144));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -918,6 +918,12 @@ fn push_library_task(
     native: bool,
 ) {
     if needs_redownload(&dest, dl.size) {
+        // 下载队列会按「文件存在且长度/SHA1 匹配」直接跳过；损坏或缺失的文件
+        // 必须先移走，否则旧版清单没有 SHA1 时会一直显示成功但文件从未替换。
+        // 仅长度不符时不移走：清单里的长度偶尔有误，留给下载器校验，避免误删好文件。
+        if !dest.exists() || jar_is_broken(&dest) {
+            let _ = std::fs::remove_file(&dest);
+        }
         tasks.push(FileTask {
             url: dl.url.clone(),
             dest: dest.clone(),
@@ -2410,6 +2416,31 @@ mod tests {
         assert!(!jar_is_broken(&text));
         assert!(needs_redownload(&broken, 9));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 损坏文件要先移走，否则下载队列会因“文件已存在”直接跳过
+    #[test]
+    fn broken_library_is_removed_before_download() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("docl-repair-remove-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("scala-library-2.11.1.jar");
+        std::fs::write(&dest, b"truncated").unwrap();
+        let dl = DownloadRef {
+            sha1: String::new(),
+            size: 0,
+            url: "https://example.invalid/scala-library.jar".into(),
+            path: None,
+        };
+        let mut tasks = Vec::new();
+        let mut natives = Vec::new();
+        push_library_task(&mut tasks, &mut natives, dest.clone(), &dl, Vec::new(), false);
+        assert!(!dest.exists());
+        assert_eq!(tasks.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
