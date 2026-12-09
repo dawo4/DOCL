@@ -4,9 +4,10 @@
 
 ## 开发中
 
-- [1.7.9](docs/changelog/1.7.9.md)（开发中）
+- 暂无
 
 ## 历史版本
 
+- [1.7.9](docs/changelog/1.7.9.md)（已发布）
 - [1.7.8](docs/changelog/1.7.8.md)
 - 1.7.7 及以前：见 [GitHub Releases](https://github.com/dawo4/DOCL/releases)
