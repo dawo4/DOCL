@@ -70,6 +70,7 @@ const form = reactive<Config>({
   memory_auto: true,
   memory_mode: "auto",
   java_args: "",
+  extra_classpath: [],
   game_args: "",
   pre_launch: "",
   disable_launch_wrapper: false,
@@ -4747,4 +4748,3 @@ async function removeJava(path: string, source: string) {
   }
 }
 </style>
-

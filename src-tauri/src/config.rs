@@ -69,6 +69,11 @@ pub struct Config {
     pub memory_mode: String,
     /// 额外 JVM 参数
     pub java_args: String,
+    /// 额外 classpath 前置项（jar 或目录）。相对路径按游戏目录解析；
+    /// 启动时会放在启动器生成的 classpath 最前面，GTNH / lwjgl3ify 用它固定
+    /// RfbSystemClassLoader 所在 jar 的顺序。
+    #[serde(default)]
+    pub extra_classpath: Vec<String>,
     /// 额外游戏参数
     pub game_args: String,
     /// 启动前执行的命令
@@ -173,6 +178,7 @@ impl Default for Config {
             memory_auto: true,
             memory_mode: "auto".into(),
             java_args: String::new(),
+            extra_classpath: Vec::new(),
             game_args: String::new(),
             pre_launch: String::new(),
             disable_launch_wrapper: false,

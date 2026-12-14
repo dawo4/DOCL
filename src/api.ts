@@ -190,6 +190,8 @@ export interface Config {
   memory_auto: boolean;
   memory_mode: string;
   java_args: string;
+  /// 额外 classpath 前置项（一般由 GTNH / lwjgl3ify 自动识别并写入实例）
+  extra_classpath: string[];
   game_args: string;
   pre_launch: string;
   disable_launch_wrapper: boolean;
@@ -704,6 +706,8 @@ export interface InstanceMeta {
   memory_mode: string | null;
   java_path: string | null;
   java_args: string | null;
+  /// 额外 classpath 前置项；GTNH / lwjgl3ify 实例会把 forgePatches jar 固定在最前
+  extra_classpath?: string[] | null;
   game_args: string | null;
   pre_launch: string | null;
   disable_launch_wrapper: boolean | null;

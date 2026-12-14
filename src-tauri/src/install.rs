@@ -5147,6 +5147,7 @@ pub async fn update_game_version(
         memory_mode: old.memory_mode,
         java_path: old.java_path,
         java_args: old.java_args,
+        extra_classpath: old.extra_classpath,
         game_args: old.game_args,
         pre_launch: old.pre_launch,
         disable_launch_wrapper: old.disable_launch_wrapper,
