@@ -186,6 +186,8 @@ export interface Config {
   /// 手动添加过的 Java（自动检测不到的自定义安装）
   extra_java_paths: string[];
   java_install_dir: string | null;
+  /// 下载 Java 运行时的版本下拉只显示长期支持（LTS）大版本
+  java_runtime_lts_only: boolean;
   memory_mb: number;
   memory_auto: boolean;
   memory_mode: string;

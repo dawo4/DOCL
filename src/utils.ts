@@ -45,6 +45,17 @@ export function isSupportedLoader(loader?: string | null): boolean {
   return !loader || SUPPORTED_LOADERS.has(loader);
 }
 
+/// Java 长期支持（LTS）大版本：8、11，以及从 17 起每 4 个大版本一个
+/// （17 / 21 / 25 / 29…）。
+export function isLtsJavaMajor(major: number): boolean {
+  return major === 8 || major === 11 || (major >= 17 && (major - 17) % 4 === 0);
+}
+
+/// 按 Java 运行时下载筛选开关过滤可选大版本；关闭筛选时保留全部版本。
+export function filterJavaRuntimeMajors(majors: number[], ltsOnly: boolean): number[] {
+  return ltsOnly ? majors.filter(isLtsJavaMajor) : [...majors];
+}
+
 const LOADER_NAMES: Record<string, string> = {
   forge: "Forge",
   neoforge: "NeoForge",

@@ -3051,11 +3051,11 @@ pub async fn java_runtime_majors(
     source: Option<String>,
 ) -> CmdResult<Vec<u32>> {
     let source = source.as_deref().unwrap_or("mojang");
+    let cfg = state.config.lock().unwrap().clone();
     if source == "mojang" {
-        let cfg = state.config.lock().unwrap().clone();
         return java::available_runtime_majors(&cfg).await.map_err(err);
     }
-    Ok(java::vendor_majors(source))
+    Ok(java::available_vendor_majors(&cfg, source).await)
 }
 
 #[tauri::command]

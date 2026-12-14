@@ -53,7 +53,7 @@ import {
   startupUpdate,
   store,
 } from "../store";
-import { formatBytes, skipWhenHidden } from "../utils";
+import { filterJavaRuntimeMajors, formatBytes, isLtsJavaMajor, skipWhenHidden } from "../utils";
 
 const form = reactive<Config>({
   game_dir: "",
@@ -66,6 +66,7 @@ const form = reactive<Config>({
   java_path: null,
   extra_java_paths: [],
   java_install_dir: null,
+  java_runtime_lts_only: true,
   memory_mb: 4096,
   memory_auto: true,
   memory_mode: "auto",
@@ -153,6 +154,7 @@ const autoSaveKeys: (keyof Config)[] = [
   "update_mode",
   "java_path",
   "java_install_dir",
+  "java_runtime_lts_only",
   "memory_mb",
   "memory_auto",
   "memory_mode",
@@ -994,15 +996,31 @@ const javaSources = [
 /// 接口读取失败时按各发行版的实际支持范围兜底
 const fallbackMajors: Record<string, number[]> = {
   mojang: [8, 16, 17, 21, 25],
-  temurin: [8, 11, 16, 17, 21, 25],
-  zulu: [8, 11, 16, 17, 21, 25],
-  corretto: [8, 11, 17, 21, 25],
-  oracle: [17, 21, 25],
+  temurin: [8, 11, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+  zulu: Array.from({ length: 20 }, (_, index) => index + 8),
+  corretto: [8, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+  oracle: Array.from({ length: 11 }, (_, index) => index + 17),
 };
 
-const javaOptions = ref(
-  fallbackMajors.mojang.map((major) => ({ value: String(major), label: `Java ${major}` }))
-);
+const runtimeMajors = ref<number[]>(fallbackMajors.mojang);
+const javaOptions = ref<{ value: string; label: string }[]>([]);
+
+function ensureRuntimeMajor() {
+  const visible = javaOptions.value;
+  if (visible.length && !visible.some((option) => option.value === runtimeMajor.value)) {
+    const preferred = visible.find((option) => option.value === "21") ?? visible[visible.length - 1];
+    runtimeMajor.value = preferred.value;
+  }
+}
+
+/// 选项列表显式重算，避免切换筛选开关后下拉还停在旧列表。
+function refreshJavaOptions() {
+  const majors = filterJavaRuntimeMajors(runtimeMajors.value, form.java_runtime_lts_only);
+  javaOptions.value = majors.map((major) => ({ value: String(major), label: `Java ${major}` }));
+  ensureRuntimeMajor();
+}
+
+watch([runtimeMajors, () => form.java_runtime_lts_only], refreshJavaOptions, { immediate: true });
 
 async function loadJavaOptions(source = runtimeSource.value) {
   let majors = fallbackMajors[source] ?? [];
@@ -1012,14 +1030,7 @@ async function loadJavaOptions(source = runtimeSource.value) {
   } catch {
     // 读取失败时保留内置选项
   }
-  javaOptions.value = majors.map((major) => ({
-    value: String(major),
-    label: `Java ${major}`,
-  }));
-  if (!javaOptions.value.some((option) => option.value === runtimeMajor.value)) {
-    const preferred = majors.includes(21) ? 21 : majors[majors.length - 1] ?? 21;
-    runtimeMajor.value = String(preferred);
-  }
+  runtimeMajors.value = majors;
 }
 
 watch(runtimeSource, (source) => void loadJavaOptions(source));
@@ -1765,6 +1776,16 @@ async function removeJava(path: string, source: string) {
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div class="setting">
+        <div class="setting__label">
+          <strong>仅列出长期支持（LTS）版本</strong>
+          <span>关闭后将列出其他版本以供下载</span>
+        </div>
+        <div class="row runtime-filter">
+          <WoodToggle v-model="form.java_runtime_lts_only" />
         </div>
       </div>
 
@@ -4072,6 +4093,17 @@ async function removeJava(path: string, source: string) {
 
 .runtime-action {
   width: 118px;
+}
+
+.runtime-control {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.runtime-filter {
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .theme-cards {
