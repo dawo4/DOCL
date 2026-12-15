@@ -10,6 +10,7 @@ import DropImportDialog from "./components/DropImportDialog.vue";
 import InstallWizardDialog from "./components/InstallWizardDialog.vue";
 import FeedbackDialog from "./components/FeedbackDialog.vue";
 import SupportDialog from "./components/SupportDialog.vue";
+import CommandPalette from "./components/CommandPalette.vue";
 import AppIcon from "./components/AppIcon.vue";
 import HomeView from "./views/HomeView.vue";
 import VersionsView from "./views/VersionsView.vue";
@@ -100,8 +101,18 @@ function applyDevLook(event: KeyboardEvent) {
   return true;
 }
 
-function onDevKey(event: KeyboardEvent) {
-  if (!import.meta.env.DEV) return;
+const paletteOpen = ref(false);
+
+/// 全局命令面板：Ctrl/Cmd + K 打开或关闭
+function onGlobalKey(event: KeyboardEvent) {
+  if (event.repeat) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    paletteOpen.value = !paletteOpen.value;
+  }
+}
+
+function onDevKey(event: KeyboardEvent) {  if (!import.meta.env.DEV) return;
   if (applyDevLook(event)) return;
   if (event.ctrlKey && event.key === "F8") {
     event.preventDefault();
@@ -156,6 +167,7 @@ onMounted(async () => {
     notify((event as CustomEvent<string>).detail, "err");
   });
   if (import.meta.env.DEV) window.addEventListener("keydown", onDevKey);
+  window.addEventListener("keydown", onGlobalKey);
   await initApp();
   void checkStartupUpdate();
   void listenDrop();
@@ -164,6 +176,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlistenDrop?.();
   window.removeEventListener("keydown", onDevKey);
+  window.removeEventListener("keydown", onGlobalKey);
 });
 
 /// 拖入文件后交给后端识别分类，识别结果决定弹窗里怎么装。
@@ -392,6 +405,7 @@ const currentView = computed(() => views[store.page as Page]);
     <DownloadCenter />
     <LogPanel />
     <CrashDialog />
+    <CommandPalette v-if="paletteOpen" @close="paletteOpen = false" />
 
     <WoodModal
       v-if="store.javaPrompt"

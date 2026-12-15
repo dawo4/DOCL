@@ -8,6 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 2, 60);
 const PORT: u16 = 4445;
+/// 广播里没写端口时按 Minecraft 默认端口连；4445 是发现端口，不能拿来连游戏
+const DEFAULT_GAME_PORT: u16 = 25565;
 const ROOM_TTL: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -84,20 +86,43 @@ fn split_address(raw: &str, fallback_host: &str) -> (String, u16) {
             let port = tail
                 .strip_prefix(':')
                 .and_then(|port| port.parse::<u16>().ok())
-                .unwrap_or(PORT);
+                .unwrap_or(DEFAULT_GAME_PORT);
             return (host.to_string(), port);
         }
     }
     if value.chars().all(|ch| ch.is_ascii_digit()) {
-        return (fallback_host.to_string(), value.parse::<u16>().unwrap_or(PORT));
+        // 纯数字是端口；解析失败说明超出 0-65535，不能退回发现端口 4445
+        return (fallback_host.to_string(), value.parse::<u16>().unwrap_or(DEFAULT_GAME_PORT));
     }
     match value.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) => (
             host.to_string(),
-            port.parse::<u16>().unwrap_or(PORT),
+            port.parse::<u16>().unwrap_or(DEFAULT_GAME_PORT),
         ),
-        _ => (value.to_string(), PORT),
+        // 只给了主机名：按 Minecraft 默认端口处理，4445 是发现端口，不能拿来连游戏
+        _ => (value.to_string(), DEFAULT_GAME_PORT),
     }
+}
+
+/// `[ADDR]` 里可能填 0.0.0.0、回环、组播或 APIPA，这些地址拿去连接必然失败。
+/// 遇到这种就退回广播包的真实来源地址，宁可用源地址也不要一个连不上的房间。
+fn preferred_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return !(ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast());
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let first = ip.segments()[0];
+        return !(ip.is_unspecified()
+            || ip.is_loopback()
+            // fe80::/10 链路本地、ff00::/8 组播
+            || (first & 0xffc0) == 0xfe80
+            || (first & 0xff00) == 0xff00);
+    }
+    !host.eq_ignore_ascii_case("localhost")
 }
 
 fn parse_room(payload: &str, source: SocketAddr) -> Option<LanRoom> {
@@ -106,7 +131,7 @@ fn parse_room(payload: &str, source: SocketAddr) -> Option<LanRoom> {
     let motd = between(text, "[MOTD]", "[/MOTD]").unwrap_or_default();
     let raw_address = between(text, "[ADDR]", "[/ADDR]").or_else(|| between(text, "[AD]", "[/AD]"));
 
-    let (host, port) = if let Some(raw) = raw_address {
+    let (raw_host, port) = if let Some(raw) = raw_address {
         split_address(&raw, &fallback_host)
     } else if let Some(rest) = text.strip_prefix("[ADVERTISED]") {
         #[derive(Deserialize, Default)]
@@ -119,7 +144,7 @@ fn parse_room(payload: &str, source: SocketAddr) -> Option<LanRoom> {
         (
             fallback_host.clone(),
             if advertised.port == 0 {
-                PORT
+                DEFAULT_GAME_PORT
             } else {
                 advertised.port
             },
@@ -128,10 +153,21 @@ fn parse_room(payload: &str, source: SocketAddr) -> Option<LanRoom> {
         return None;
     };
 
-    if host.trim().is_empty() || port == 0 {
+    let host = raw_host.trim();
+    if host.is_empty() || port == 0 {
         return None;
     }
-    let address = format!("{host}:{port}");
+    let host = if preferred_host(host) {
+        host.to_string()
+    } else {
+        fallback_host
+    };
+    // IPv6 房间地址要带方括号，否则「host:port」会被再解析一次成主机名 + 默认端口
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let title = motd.trim().to_string();
     Some(LanRoom {
         id: address.clone(),
@@ -340,6 +376,28 @@ pub fn rooms() -> LanView {
     }
 }
 
+/// 加入局域网房间前的连通性探测：只建立 TCP 连接，不做状态握手。
+/// 把「连不上」提前暴露到界面，避免玩家进入游戏后才看到英文报错。
+pub async fn probe(target: &ServerTarget, timeout_ms: u64) -> Result<()> {
+    let limit = std::time::Duration::from_millis(timeout_ms.clamp(300, 5000));
+    let connect = tokio::net::TcpStream::connect((target.host.as_str(), target.port));
+    match tokio::time::timeout(limit, connect).await {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Ok(())
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+            bail!("对方没有在这个端口上开房间（连接被拒绝）")
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+            bail!("连接超时，可能被防火墙拦截")
+        }
+        // 其余多是「没有路由 / 网段不同」，直接给用户可读原因，别把英文系统错误抛到界面
+        Ok(Err(err)) => bail!("无法连接到这个地址（{err}），可能不在同一网段"),
+        Err(_) => bail!("连接超时（{} 毫秒无响应）", limit.as_millis()),
+    }
+}
+
 pub fn parse_address(raw: &str) -> Result<ServerTarget> {
     let value = raw.trim();
     if value.is_empty() {
@@ -398,6 +456,48 @@ mod tests {
         let room = parse_room("[MOTD]旧版广播[/MOTD][ADDR]10.0.0.2:25565[/ADDR]", source).unwrap();
         assert_eq!(room.host, "10.0.0.2");
         assert_eq!(room.port, 25565);
+    }
+
+    /// 广播里写了 0.0.0.0 / 回环 / APIPA / localhost 时，要用数据包来源地址兜底，
+    /// 否则玩家会连到一个必然失败的地址（典型报错：Network is unreachable）
+    #[test]
+    fn falls_back_when_advertised_host_is_unusable() {
+        let source: SocketAddr = "192.168.43.7:50000".parse().unwrap();
+        for bad in ["0.0.0.0", "127.0.0.1", "169.254.3.4", "localhost", "[::1]", "224.0.2.60"] {
+            let payload = format!("[MOTD]x[/MOTD][ADDR]{bad}:25566[/ADDR]");
+            let room = parse_room(&payload, source).unwrap();
+            assert_eq!(room.host, "192.168.43.7", "{bad} 应退回广播来源地址");
+            assert_eq!(room.port, 25566);
+        }
+    }
+
+    /// 只广播主机名时按默认端口连，不能把发现端口 4445 当游戏端口
+    #[test]
+    fn host_only_address_uses_default_port() {
+        let source: SocketAddr = "192.168.43.7:50000".parse().unwrap();
+        let room = parse_room("[MOTD]x[/MOTD][ADDR]192.168.43.9[/ADDR]", source).unwrap();
+        assert_eq!(room.host, "192.168.43.9");
+        assert_eq!(room.port, DEFAULT_GAME_PORT);
+    }
+
+    /// 端口越界时退回默认游戏端口，不能落到发现端口 4445
+    #[test]
+    fn out_of_range_port_falls_back_to_game_port() {
+        let source: SocketAddr = "192.168.43.7:50000".parse().unwrap();
+        let room = parse_room("[MOTD]x[/MOTD][AD]70000[/AD]", source).unwrap();
+        assert_eq!(room.port, DEFAULT_GAME_PORT);
+        assert_ne!(room.port, PORT);
+    }
+
+    /// IPv6 房间地址要带方括号，否则地址回填后再解析会丢掉端口
+    #[test]
+    fn ipv6_room_address_keeps_port() {
+        let source: SocketAddr = "192.168.43.7:50000".parse().unwrap();
+        let room = parse_room("[MOTD]x[/MOTD][ADDR]2001:db8::1:25566[/ADDR]", source).unwrap();
+        assert_eq!(room.port, 25566);
+        assert_eq!(room.address, "[2001:db8::1]:25566");
+        let parsed = parse_address(&room.address).unwrap();
+        assert_eq!(parsed.port, 25566);
     }
 
     /// 网卡枚举不能把回环地址算进去，也不能因为缓冲区/链表格式而崩

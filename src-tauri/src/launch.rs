@@ -42,6 +42,16 @@ fn arg_values(list: &[ArgValue]) -> Vec<String> {
     result
 }
 
+/// 版本 JSON 里 `arguments.jvm` 的值（含条件规则）。
+/// launch 与启动前自检必须用同一份口径，否则会出现「自检通过、点启动被拦」。
+pub(crate) fn profile_jvm_args(detail: &crate::models::VersionDetail) -> Vec<String> {
+    detail
+        .arguments
+        .as_ref()
+        .map(|args| arg_values(&args.jvm))
+        .unwrap_or_default()
+}
+
 fn replace(template: &str, vars: &std::collections::HashMap<&str, String>) -> String {
     let mut out = template.to_string();
     for (key, value) in vars {
@@ -867,6 +877,13 @@ pub fn build(
     // 否则第一个裸值后的 -cp 会被 JVM 当成应用参数，RfbSystemClassLoader 找不到。
     for custom in split_args(&normalized_java_args(&cfg.java_args)) {
         combined_jvm.push(custom);
+    }
+    // GTNH / lwjgl3ify 用 -Djava.system.class.loader 接管类加载：
+    // 类不在 classpath 时 JVM 初始化就会退出，游戏日志里只有一行 ClassNotFoundException
+    if let Some(class) = install::system_class_loader_from_args(combined_jvm.iter().cloned()) {
+        if !install::classpath_contains_class(&classpath_entries, &class) {
+            bail!("{}", install::system_class_loader_error(&class));
+        }
     }
     if !combined_jvm.iter().any(|a| a.starts_with("-Djava.library.path")) {
         combined_jvm.push(format!(

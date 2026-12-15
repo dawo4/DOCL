@@ -18,13 +18,16 @@ import {
   type InstanceMeta,
   type JavaInfo,
   type LogLine,
+  type LinkResult,
   type PreflightIssue,
   type ProgressSnapshot,
   type SystemMemory,
   type SponsorItem,
+  type TorrentResult,
   type UpdateInfo,
   type VersionSummary,
 } from "./api";
+import { formatBytes } from "./utils";
 
 export type Page =
   | "home"
@@ -692,7 +695,11 @@ function pausedJobs() {
 }
 
 function syncInstalling() {
-  store.installingId = (runningJobs()[0] ?? pausedJobs()[0])?.title ?? null;
+  // 链接下载 / BT 下载不占用「正在安装」状态，否则会把版本/整合包的安装按钮一起禁用
+  const active = [...runningJobs(), ...pausedJobs()].find(
+    (job) => job.stage !== "link" && job.stage !== "bt"
+  );
+  store.installingId = active?.title ?? null;
 }
 
 export function jobById(id: string) {
@@ -1089,6 +1096,146 @@ export async function downloadModpack(
     run: (jobId) => api.modpackDownload(url, fileName, jobId),
   });
   return result ?? null;
+}
+
+/// 通用链接下载：进入统一下载队列，可暂停/取消/重试
+export function downloadLink(
+  url: string,
+  fileName: string,
+  dir?: string,
+  versionId?: string | null
+) {
+  return enqueueJob<LinkResult>({
+    title: `链接下载 · ${fileName}`,
+    stage: "link",
+    message: `准备下载 ${fileName}…`,
+    doneMessage: `${fileName} 下载完成`,
+    errorPrefix: "下载失败",
+    key: `link:${url}`,
+    run: async (jobId, job) => {
+      const result = await api.linkDownload(url, fileName, dir, undefined, jobId, versionId);
+      if (result) {
+        job.notes = [`已保存到：${result.path}`, `识别为：${result.label}`];
+      }
+      return result;
+    },
+  });
+}
+
+/// BT / 磁力下载：进入同一任务队列，可暂停 / 继续 / 取消；只落盘，不自动安装
+export function downloadTorrent(url: string, name: string, dir?: string) {
+  return enqueueJob<TorrentResult>({
+    title: `BT 下载 · ${name}`,
+    stage: "bt",
+    message: "准备 BT 下载…",
+    doneMessage: `${name} 下载完成`,
+    errorPrefix: "BT 下载失败",
+    key: `bt:${url}`,
+    run: async (jobId, job) => {
+      const result = await api.torrentDownload(url, dir, jobId);
+      if (result) {
+        job.notes = [
+          `已保存到：${result.path}`,
+          `共 ${result.files} 个文件，${formatBytes(result.size)}`,
+          "BT 任务已从会话移除，不再继续做种",
+        ];
+      }
+      return result;
+    },
+  });
+}
+
+/// 把下载好的文件安装到实例：按内容类型走对应入口
+export function importDownloaded(
+  versionId: string,
+  path: string,
+  kind: string,
+  label: string
+) {
+  const supported = [
+    "mods",
+    "resourcepacks",
+    "shaderpacks",
+    "datapacks",
+    "schematics",
+    "saves",
+  ];
+  if (!supported.includes(kind)) {
+    notify("这个文件需要到对应页面手动导入", "err");
+    return Promise.resolve(undefined);
+  }
+  if (kind === "mods") {
+    return enqueueJob({
+      title: `安装${label} · ${path.split(/[\\/]/).pop() ?? ""}`,
+      stage: "install",
+      message: "正在导入模组…",
+      errorPrefix: "安装失败",
+      key: `link-import:${path}`,
+      run: async (jobId, job) => {
+        const result = await api.instanceImportMods(versionId, [path], jobId);
+        store.contentRevision += 1;
+        const notes: string[] = [];
+        if (result.dependencies.installed.length) {
+          notes.push(`已自动补齐前置 ${result.dependencies.installed.join("、")}`);
+        }
+        if (result.dependencies.failed.length) {
+          notes.push(`前置下载失败：${result.dependencies.failed.join("、")}`);
+        }
+        if (result.dependencies.unresolved.length) {
+          notes.push(`缺少前置：${result.dependencies.unresolved.join("、")}`);
+        }
+        if (notes.length) job.notes = notes;
+        notify(`已安装 ${label}`);
+      },
+    });
+  }
+  if (kind === "saves") {
+    return enqueueJob({
+      title: `导入存档 · ${path.split(/[\\/]/).pop() ?? ""}`,
+      stage: "install",
+      message: "正在导入存档…",
+      errorPrefix: "导入失败",
+      key: `link-import:${path}`,
+      run: async () => {
+        const folder = await api.instanceImportWorld(versionId, path);
+        store.contentRevision += 1;
+        notify(`存档已导入：${folder}`);
+      },
+    });
+  }
+  return enqueueJob({
+    title: `安装${label} · ${path.split(/[\\/]/).pop() ?? ""}`,
+    stage: "install",
+    message: `正在安装${label}…`,
+    errorPrefix: "安装失败",
+    key: `link-import:${path}`,
+    run: async () => {
+      const count = await api.instanceImportFiles(versionId, kind, [path]);
+      store.contentRevision += 1;
+      notify(`已安装 ${count} 个${label}`);
+    },
+  });
+}
+
+/// 按缺失 ID 补装前置，进入统一下载队列
+export function installMissingDeps(versionId: string, ids: string[]) {
+  return enqueueJob({
+    title: "补装 Mod 前置",
+    stage: "install",
+    message: "正在补装前置…",
+    errorPrefix: "补装前置失败",
+    key: `mod-deps:${versionId}:${ids.join(",")}`,
+    run: async (jobId, job) => {
+      const report = await api.instanceInstallDeps(versionId, ids, jobId);
+      const notes: string[] = [];
+      if (report.installed.length) notes.push(`已补装 ${report.installed.length} 个`);
+      if (report.failed.length) notes.push(`${report.failed.length} 个下载失败`);
+      if (report.unresolved.length) notes.push(`${report.unresolved.length} 个未找到`);
+      if (notes.length) job.notes = notes;
+      if (report.failed.length || report.unresolved.length) job.partial = true;
+      return report;
+    },
+  });
 }
 
 /// 失败项的一行摘要：只列名字，原因在任务卡片的失败清单里逐条显示

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { confirm, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { confirm, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   api,
   openExternal,
@@ -23,8 +23,15 @@ import {
   type RepairReport,
   type RepairPreview,
   type RepairBackup,
+  type ProjectionModStatus,
+  type SchematicEntry,
+  type SchematicInfo,
+  type SchematicMaterials,
+  type SchematicScene,
+  type SchematicDuplicateGroup,
   type ModUpdate,
   type ModUpdateReport,
+  type ModCheckReport,
   type WorldSeed,
   type WorldBackup,
   type WorldSettings,
@@ -47,6 +54,7 @@ import WorldSettingsModal from "../components/WorldSettingsModal.vue";
 import {
   exportModpack,
   installLoader,
+  installMissingDeps as enqueueMissingDeps,
   launchVersion,
   notify,
   openCommunity,
@@ -132,8 +140,51 @@ const backupBusy = ref("");
 const backupImporting = ref(false);
 const togglingName = ref("");
 const worldSettingsFolder = ref<string | null>(null);
-const projectionMods = ref<{ litematica: boolean; worldedit: boolean } | null>(null);
+const projectionMods = ref<ProjectionModStatus | null>(null);
 const projectionLoading = ref(false);
+const projectionInstalling = ref(false);
+/// 当前投影子目录（相对 schematics，空字符串为根）
+const schematicPath = ref("");
+/// 当前列表里这些行是从哪个目录读出来的；慢响应不能在切目录后覆盖它，
+/// 删除 / 重命名 / 移动也要按这个目录走，否则会操作到另一个目录的同名文件
+const schematicFilesDir = ref("");
+let fileListToken = 0;
+const schematicInfo = ref<Record<string, SchematicInfo>>({});
+const schematicDetail = ref<(SchematicInfo & { file: string }) | null>(null);
+/// 详情弹窗里的大图预览
+const schematicDetailPreview = ref("");
+const schematicNameOpen = ref(false);
+const schematicNameMode = ref<"mkdir" | "rename">("mkdir");
+const schematicNameTarget = ref("");
+const schematicNameValue = ref("");
+const schematicDragging = ref("");
+const schematicPreviews = ref<Record<string, string>>({});
+const schematicSort = ref("name");
+const schematicSortDesc = ref(false);
+/// 投影页视图：列表（默认）或卡片；选择结果记在本地，下次进来保持
+const schematicView = ref<"list" | "grid">(
+  localStorage.getItem("docl.schematicView") === "grid" ? "grid" : "list"
+);
+const schematicDuplicates = ref<SchematicDuplicateGroup[] | null>(null);
+const schematicDuplicatesBusy = ref(false);
+const schematicDuplicatesOpen = ref(false);
+const viewerOpen = ref(false);
+const viewerTab = ref<"scene" | "materials">("scene");
+const viewerTarget = ref<(SchematicInfo & { file: string }) | null>(null);
+const sceneData = ref<SchematicScene | null>(null);
+const sceneBusy = ref(false);
+const sceneError = ref("");
+/// 绕 Y 轴的旋转角度（度），可拖动或用按钮微调
+const sceneYaw = ref(0);
+const sceneZoom = ref(1);
+const sceneCanvas = ref<HTMLCanvasElement | null>(null);
+let sceneDrag: { x: number; yaw: number } | null = null;
+/// 当前实际画出来的方块数（可能因抽稀少于后端返回的 visible）
+const sceneShown = ref(0);
+const materialsData = ref<SchematicMaterials | null>(null);
+const materialsBusy = ref(false);
+const materialsError = ref("");
+const materialQuery = ref("");
 const seedOpen = ref(false);
 const seedBusy = ref(false);
 const seedInfo = ref<WorldSeed | null>(null);
@@ -199,6 +250,77 @@ const modUpdates = ref<ModUpdateReport | null>(null);
 const updatesLoading = ref(false);
 const updateError = ref("");
 const updatingKey = ref("");
+
+/// Mod 依赖 / 重复 / 冲突检查
+const modCheck = ref<ModCheckReport | null>(null);
+const checkLoading = ref(false);
+const checkError = ref("");
+const installingDeps = ref(false);
+/// 最近一次 Mod 更新的批次，用于撤销
+const lastModBatch = ref<string | null>(null);
+const rollingBack = ref(false);
+
+async function checkModDeps() {
+  if (!info.value || checkLoading.value) return;
+  checkLoading.value = true;
+  checkError.value = "";
+  try {
+    modCheck.value = await api.instanceModCheck(info.value.id);
+  } catch (err) {
+    modCheck.value = null;
+    checkError.value = String(err);
+  } finally {
+    checkLoading.value = false;
+  }
+}
+
+async function installMissingDeps() {
+  if (!info.value || !modCheck.value?.missing.length || installingDeps.value) return;
+  const versionId = info.value.id;
+  installingDeps.value = true;
+  try {
+    const ids = modCheck.value.missing.map((item) => item.id);
+    const report = await enqueueMissingDeps(versionId, ids);
+    if (!report) {
+      notify("补装前置任务未能启动", "err");
+      return;
+    }
+    const parts: string[] = [];
+    if (report.installed.length) parts.push(`已补装 ${report.installed.length} 个`);
+    if (report.failed.length) parts.push(`${report.failed.length} 个下载失败`);
+    if (report.unresolved.length) parts.push(`${report.unresolved.length} 个未找到`);
+    notify(parts.length ? parts.join("，") : "没有需要补装的前置");
+    // 补装期间切换了实例就不要再刷新当前页面
+    if (info.value?.id !== versionId) return;
+    await refreshFiles();
+    await checkModDeps();
+  } catch (err) {
+    notify(`补装前置失败：${String(err)}`, "err");
+  } finally {
+    installingDeps.value = false;
+  }
+}
+
+async function rollbackModBatch() {
+  if (!info.value || !lastModBatch.value || rollingBack.value) return;
+  const ok = await confirm("撤销这次 Mod 更新？会删除新文件并还原旧文件。", {
+    title: "撤销更新",
+    kind: "warning",
+  });
+  if (!ok) return;
+  rollingBack.value = true;
+  try {
+    const count = await api.modUpdateRollback(info.value.id, lastModBatch.value);
+    notify(`已撤销这次更新，还原 ${count} 个文件`);
+    lastModBatch.value = null;
+    await refreshFiles();
+    modCheck.value = null;
+  } catch (err) {
+    notify(`撤销失败：${String(err)}`, "err");
+  } finally {
+    rollingBack.value = false;
+  }
+}
 
 const showExport = ref(false);
 const exportPreview = ref<ExportPreview | null>(null);
@@ -466,21 +588,82 @@ const noWorlds = computed(() => tab.value === "datapacks" && !worlds.value.lengt
 const projectionStatus = computed(() => {
   if (projectionLoading.value) return "正在检测已安装的投影 Mod…";
   if (!projectionMods.value) return "";
+  const label = (name: string, version: string | null) =>
+    version && version !== "已安装" ? `${name} ${version}` : name;
   const found: string[] = [];
-  if (projectionMods.value.litematica) found.push("Litematica");
-  if (projectionMods.value.worldedit) found.push("WorldEdit");
-  return found.length ? `已检测到 ${found.join(" / ")}` : "未检测到 Litematica 或 WorldEdit";
+  if (projectionMods.value.litematica) {
+    found.push(label("Litematica", projectionMods.value.litematica));
+  }
+  if (projectionMods.value.malilib) {
+    found.push(label("MaLiLib", projectionMods.value.malilib));
+  }
+  if (projectionMods.value.worldedit) {
+    found.push(label("WorldEdit", projectionMods.value.worldedit));
+  }
+  return found.length ? `已检测到 ${found.join(" / ")}` : "未检测到 Litematica / MaLiLib / WorldEdit";
 });
+const schematicSortOptions = [
+  { value: "name", label: "名称" },
+  { value: "time", label: "时间" },
+  { value: "size", label: "大小" },
+  { value: "blocks", label: "方块数" },
+];
+
 const filteredFiles = computed(() => {
   const keyword = fileQuery.value.trim().toLowerCase();
-  if (!keyword) return files.value;
-  return files.value.filter((file) =>
-    file.display_name.toLowerCase().includes(keyword)
-  );
+  let list = files.value;
+  if (keyword) {
+    const numeric = /^\d+$/.test(keyword) ? Number(keyword) : null;
+    list = list.filter((file) => {
+      if (
+        file.display_name.toLowerCase().includes(keyword) ||
+        file.name.toLowerCase().includes(keyword)
+      ) {
+        return true;
+      }
+      const info = schematicInfo.value[file.name];
+      if (!info) return false;
+      if (
+        info.author.toLowerCase().includes(keyword) ||
+        info.description.toLowerCase().includes(keyword)
+      ) {
+        return true;
+      }
+      // 尺寸按「宽x高x长」匹配；纯数字再比对单个边长，方便找 128 格一类的投影
+      const dims = `${info.width}x${info.height}x${info.length}`;
+      if (info.width > 0 && dims.includes(keyword)) return true;
+      if (numeric !== null && info.width > 0) {
+        return [info.width, info.height, info.length].includes(numeric);
+      }
+      return false;
+    });
+  }
+  if (tab.value !== "schematics") return list;
+  const direction = schematicSortDesc.value ? -1 : 1;
+  return [...list].sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    let diff = 0;
+    switch (schematicSort.value) {
+      case "time":
+        diff = a.modified - b.modified;
+        break;
+      case "size":
+        diff = a.size - b.size;
+        break;
+      case "blocks":
+        diff =
+          (schematicInfo.value[a.name]?.total_blocks ?? 0) -
+          (schematicInfo.value[b.name]?.total_blocks ?? 0);
+        break;
+      default:
+        diff = a.display_name.localeCompare(b.display_name, "zh-CN");
+    }
+    return diff * direction;
+  });
 });
 
 /// 一次最多渲染的条数：几百个 Mod 全量挂 DOM 会明显抬高渲染进程的内存，
-/// 其余条目点「显示更多」再追加，不影响搜索与排序。
+/// 其余条目滚动到底后自动追加；鼠标停在屏外的行由 content-visibility 跳过绘制。
 const FILE_PAGE_SIZE = 120;
 const fileLimit = ref(FILE_PAGE_SIZE);
 const visibleFiles = computed(() => filteredFiles.value.slice(0, fileLimit.value));
@@ -492,9 +675,42 @@ function showMoreFiles() {
   fileLimit.value += FILE_PAGE_SIZE;
 }
 
+const moreSentinel = ref<HTMLElement | null>(null);
+let moreObserver: IntersectionObserver | null = null;
+
+/// 滚动到列表底部时自动加载下一页；列表很短时也会直接补满。
+function armMoreObserver() {
+  moreObserver?.disconnect();
+  const el = moreSentinel.value;
+  if (!el || !hiddenFileCount.value || typeof IntersectionObserver === "undefined") return;
+  moreObserver = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      moreObserver?.disconnect();
+      showMoreFiles();
+      void nextTick(armMoreObserver);
+    },
+    { rootMargin: "240px" }
+  );
+  moreObserver.observe(el);
+}
+
+watch([() => filteredFiles.value, tab, schematicView], () => {
+  void nextTick(armMoreObserver);
+});
+
+watch(schematicView, (value) => {
+  try {
+    localStorage.setItem("docl.schematicView", value);
+  } catch {
+    // 本地存储不可用时只影响记忆，不影响使用
+  }
+});
+
 // 切换分类、改动搜索词或换实例时，回到第一页
 watch([tab, fileQuery, () => store.instanceId], () => {
   fileLimit.value = FILE_PAGE_SIZE;
+  void nextTick(armMoreObserver);
 });
 
 const canDownloadMore = computed(
@@ -534,12 +750,22 @@ onMounted(async () => {
   await loadAll();
   await loadCustomIcon();
   await loadOptionsPresets();
+  void nextTick(armMoreObserver);
   window.addEventListener("keydown", onConfigFind);
+  window.addEventListener("resize", onViewerResize);
 });
 
 onBeforeUnmount(() => {
+  moreObserver?.disconnect();
   window.removeEventListener("keydown", onConfigFind);
+  window.removeEventListener("resize", onViewerResize);
+  if (sceneFrame) window.cancelAnimationFrame(sceneFrame);
 });
+
+/// 窗口尺寸变化时 3D 画布要按新尺寸重画，否则会被拉伸变形
+function onViewerResize() {
+  if (viewerOpen.value && viewerTab.value === "scene") scheduleSceneDraw();
+}
 
 /// 配置文件页按 Ctrl/Cmd + F 直接打开内容搜索，避免落到浏览器默认查找
 function onConfigFind(event: KeyboardEvent) {
@@ -565,7 +791,12 @@ watch(tab, async (value) => {
   confirmName.value = null;
   if (value === "gameopts") void loadOptionsPresets();
   if (!contentTabs.includes(value)) return;
-  if (value === "schematics") void loadProjectionMods();
+  if (value === "schematics") {
+    void loadProjectionMods();
+    schematicPath.value = "";
+    schematicInfo.value = {};
+    schematicDetail.value = null;
+  }
   if (value === "saves") void loadBackups();
   if (value === "datapacks") {
     await loadWorlds();
@@ -596,17 +827,627 @@ async function loadProjectionMods() {
   if (!store.instanceId) return;
   projectionLoading.value = true;
   try {
-    const list = await api.instanceFiles(store.instanceId, "mods");
-    const names = list.map((file) => file.name.toLowerCase());
-    projectionMods.value = {
-      litematica: names.some((name) => name.includes("litematica")),
-      worldedit: names.some((name) => name.includes("worldedit")),
-    };
+    projectionMods.value = await api.projectionModStatus(store.instanceId);
   } catch {
     projectionMods.value = null;
   } finally {
     projectionLoading.value = false;
   }
+}
+
+function schematicInfoOf(file: InstanceFile) {
+  if (tab.value !== "schematics") return undefined;
+  return schematicInfo.value[file.name];
+}
+
+const schematicCrumbs = computed(() => {
+  const crumbs = [{ label: "投影", path: "" }];
+  let acc = "";
+  for (const part of schematicPath.value.split("/").filter(Boolean)) {
+    acc = acc ? `${acc}/${part}` : part;
+    crumbs.push({ label: part, path: acc });
+  }
+  return crumbs;
+});
+
+function goSchematic(path: string) {
+  schematicPath.value = path;
+  fileQuery.value = "";
+  schematicInfo.value = {};
+  void loadFiles();
+}
+
+/// 投影 tab：文件夹进入下一级，文件打开详情（.schem / .nbt 也能从这里进 3D 与材料）
+function openSchematicEntry(file: InstanceFile) {
+  if (tab.value !== "schematics") return;
+  if (file.is_dir) {
+    goSchematic(schematicPath.value ? `${schematicPath.value}/${file.name}` : file.name);
+    return;
+  }
+  const info = schematicInfo.value[file.name];
+  if (info) {
+    schematicDetail.value = { ...info, file: file.name };
+    void loadSchematicDetailPreview(file);
+  }
+}
+
+/// 详情里的预览图优先用列表已经读到的，没有内嵌预览就不发请求
+async function loadSchematicDetailPreview(file: InstanceFile) {
+  schematicDetailPreview.value = schematicPreviewOf(file);
+  const versionId = store.instanceId;
+  if (schematicDetailPreview.value || !versionId) return;
+  if (!schematicInfo.value[file.name]?.has_preview) return;
+  try {
+    const url = await api.schematicsPreview(versionId, schematicPath.value, file.name);
+    if (url && store.instanceId === versionId) schematicDetailPreview.value = url;
+  } catch {
+    // 预览读取失败只影响详情配图
+  }
+}
+
+function openSchematicDialog(mode: "mkdir" | "rename", file?: InstanceFile) {
+  schematicNameMode.value = mode;
+  schematicNameTarget.value = file?.name ?? "";
+  schematicNameValue.value = file?.name ?? "";
+  schematicNameOpen.value = true;
+}
+
+async function submitSchematicName() {
+  if (!store.instanceId) return;
+  const value = schematicNameValue.value.trim();
+  if (!value) {
+    notify("名称不能为空", "err");
+    return;
+  }
+  try {
+    if (schematicNameMode.value === "mkdir") {
+      await api.schematicsMkdir(store.instanceId, schematicPath.value, value);
+      notify(`已新建文件夹 ${value}`);
+    } else {
+      await api.schematicsRename(
+        store.instanceId,
+        schematicFilesDir.value,
+        schematicNameTarget.value,
+        value
+      );
+      notify("已重命名");
+    }
+    schematicNameOpen.value = false;
+    await refreshFiles();
+  } catch (err) {
+    notify(`操作失败：${String(err)}`, "err");
+  }
+}
+
+function requestSchematicRename(file: InstanceFile) {
+  openSchematicDialog("rename", file);
+}
+
+function onSchematicDragStart(file: InstanceFile, event: DragEvent) {
+  if (tab.value !== "schematics" || file.is_dir) return;
+  schematicDragging.value = file.name;
+  event.dataTransfer?.setData("text/plain", file.name);
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+}
+
+/// 只拦截投影 tab 的拖放，别影响其它分类从桌面拖入文件
+function onSchematicDragOver(event: DragEvent) {
+  if (tab.value !== "schematics") return;
+  event.preventDefault();
+}
+
+function onSchematicDrop(target: InstanceFile, event: DragEvent) {
+  if (tab.value !== "schematics") return;
+  event.preventDefault();
+  if (!target.is_dir) {
+    schematicDragging.value = "";
+    return;
+  }
+  const name = schematicDragging.value;
+  schematicDragging.value = "";
+  if (!name || name === target.name) return;
+  void moveSchematicInto(name, target.name);
+}
+
+async function moveSchematicInto(name: string, target: string) {
+  if (!store.instanceId) return;
+  const base = schematicFilesDir.value;
+  const targetPath = base ? `${base}/${target}` : target;
+  try {
+    await api.schematicsMove(store.instanceId, base, [name], targetPath);
+    notify(`已移动到 ${target}`);
+    await refreshFiles();
+  } catch (err) {
+    notify(`移动失败：${String(err)}`, "err");
+  }
+}
+
+function formatSchematicTime(ms: number) {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString();
+}
+
+function schematicSize(info: SchematicInfo) {
+  return `${info.width} × ${info.height} × ${info.length}`;
+}
+
+/// 列表行的投影摘要：有尺寸就显示尺寸与方块数，只有格式时显示格式与大小
+function schematicMeta(file: InstanceFile) {
+  if (tab.value !== "schematics") return "";
+  const info = schematicInfo.value[file.name];
+  if (!info) return "";
+  const author = info.author ? ` · ${info.author}` : "";
+  if (info.width > 0) {
+    const blocks = info.total_blocks ? ` · ${info.total_blocks.toLocaleString()} 方块` : "";
+    return `${schematicSize(info)}${blocks} · ${formatBytes(file.size)}${author}`;
+  }
+  return `${info.format.toUpperCase()} · ${formatBytes(file.size)}${author}`;
+}
+
+/// 卡片视图只要一行摘要：尺寸与方块数，没有元数据时退回体积
+function schematicCardMeta(file: InstanceFile) {
+  const info = schematicInfo.value[file.name];
+  if (!info) return file.is_dir ? "文件夹" : formatBytes(file.size);
+  if (info.width > 0) {
+    const blocks = info.total_blocks ? ` · ${info.total_blocks.toLocaleString()} 方块` : "";
+    return `${schematicSize(info)}${blocks}`;
+  }
+  return `${info.format.toUpperCase()} · ${formatBytes(file.size)}`;
+}
+
+/* ---------- 投影预览图 ---------- */
+
+/// 预览图按「实例 + 当前目录 + 文件名 + 修改时间」缓存，文件被替换后会自动重新读取
+function schematicPreviewKey(name: string, modified: number) {
+  return `${store.instanceId ?? ""}/${schematicPath.value}/${name}:${modified}`;
+}
+
+const schematicPreviewPending = new Set<string>();
+
+/// 只读取带内嵌预览的 litematic，一次最多 24 个，并发 4 个，避免一进目录就卡住
+async function loadSchematicPreviews(list: SchematicEntry[]) {
+  const versionId = store.instanceId;
+  if (!versionId) return;
+  // 目录在读取过程中可能被切换，先固定住这一次的目录
+  const dir = schematicPath.value;
+  const targets = list
+    .filter((entry) => !entry.is_dir && entry.info?.has_preview)
+    .slice(0, 24);
+  for (let start = 0; start < targets.length; start += 4) {
+    await Promise.all(
+      targets.slice(start, start + 4).map(async (entry) => {
+        const key = `${versionId}/${dir}/${entry.name}:${entry.modified}`;
+        if (schematicPreviews.value[key] || schematicPreviewPending.has(key)) return;
+        schematicPreviewPending.add(key);
+        try {
+          const url = await api.schematicsPreview(versionId, dir, entry.name);
+          if (url && store.instanceId === versionId) schematicPreviews.value[key] = url;
+        } catch {
+          // 单张预览失败不影响列表
+        } finally {
+          schematicPreviewPending.delete(key);
+        }
+      })
+    );
+  }
+}
+
+function schematicPreviewOf(file: InstanceFile) {
+  if (tab.value !== "schematics" || file.is_dir) return "";
+  return schematicPreviews.value[schematicPreviewKey(file.name, file.modified)] ?? "";
+}
+
+/* ---------- 重复检测 ---------- */
+
+const duplicateTotal = computed(() =>
+  (schematicDuplicates.value ?? []).reduce((sum, group) => sum + group.files.length, 0)
+);
+
+async function checkSchematicDuplicates() {
+  if (!store.instanceId || schematicDuplicatesBusy.value) return;
+  schematicDuplicatesBusy.value = true;
+  try {
+    schematicDuplicates.value = await api.schematicsDuplicates(
+      store.instanceId,
+      schematicPath.value
+    );
+    schematicDuplicatesOpen.value = true;
+  } catch (err) {
+    notify(`重复检测失败：${String(err)}`, "err");
+  } finally {
+    schematicDuplicatesBusy.value = false;
+  }
+}
+
+/* ---------- 3D 预览 / 材料清单 ---------- */
+
+const filteredMaterials = computed(() => {
+  const items = materialsData.value?.items ?? [];
+  const keyword = materialQuery.value.trim().toLowerCase();
+  if (!keyword) return items;
+  return items.filter((item) => item.name.toLowerCase().includes(keyword));
+});
+
+/// 本次渲染的方块数：超过这个量级就等距抽稀，否则 Canvas 填充会明显卡顿
+const SCENE_RENDER_LIMIT = 45_000;
+/// 拖动时用更粗的采样，松手后再按完整精度重画
+let sceneDragging = false;
+let sceneFrame = 0;
+
+/// 解码后的方块坐标只在场景加载时算一次。
+/// 以前每帧都 map 一遍 4.5 万个对象，拖动时会被分配与 GC 拖住。
+let sceneCoords: {
+  x: Float32Array;
+  y: Float32Array;
+  z: Float32Array;
+  palette: Uint16Array;
+} | null = null;
+let sceneCoordsFor: SchematicScene | null = null;
+
+function sceneCoordinateCache(data: SchematicScene) {
+  if (sceneCoords && sceneCoordsFor === data) return sceneCoords;
+  const count = data.blocks.length;
+  const x = new Float32Array(count);
+  const y = new Float32Array(count);
+  const z = new Float32Array(count);
+  const palette = new Uint16Array(count);
+  for (let index = 0; index < count; index += 1) {
+    const packed = data.blocks[index];
+    x[index] = (packed % 4096) - data.width / 2;
+    y[index] = (Math.floor(packed / 4096) % 4096) - data.height / 2;
+    z[index] = (Math.floor(packed / 16777216) % 4096) - data.length / 2;
+    palette[index] = Math.floor(packed / 68719476736) % 65536;
+  }
+  sceneCoords = { x, y, z, palette };
+  sceneCoordsFor = data;
+  return sceneCoords;
+}
+
+function openViewer(mode: "scene" | "materials") {
+  if (!schematicDetail.value) return;
+  viewerTarget.value = schematicDetail.value;
+  viewerOpen.value = true;
+  sceneYaw.value = 0;
+  sceneZoom.value = 1;
+  switchViewerTab(mode);
+}
+
+function closeViewer() {
+  viewerOpen.value = false;
+  viewerTarget.value = null;
+  sceneData.value = null;
+  sceneError.value = "";
+  sceneShown.value = 0;
+  sceneCoords = null;
+  sceneCoordsFor = null;
+  materialsData.value = null;
+  materialsError.value = "";
+  materialQuery.value = "";
+}
+
+function switchViewerTab(next: "scene" | "materials") {
+  viewerTab.value = next;
+  if (next === "scene" && !sceneData.value && !sceneBusy.value && !sceneError.value) {
+    void loadScene();
+  }
+  if (next === "materials" && !materialsData.value && !materialsBusy.value && !materialsError.value) {
+    void loadMaterials();
+  }
+}
+
+async function loadScene() {
+  const target = viewerTarget.value;
+  if (!store.instanceId || !target || sceneBusy.value) return;
+  sceneBusy.value = true;
+  sceneError.value = "";
+  sceneData.value = null;
+  try {
+    sceneData.value = await api.schematicsScene(store.instanceId, schematicPath.value, target.file);
+  } catch (err) {
+    sceneError.value = String(err);
+  } finally {
+    sceneBusy.value = false;
+  }
+  // 数据到位后先把忙碌态关掉，canvas 才会挂载出来
+  if (sceneData.value) {
+    await nextTick();
+    drawScene();
+  }
+}
+
+async function loadMaterials() {
+  const target = viewerTarget.value;
+  if (!store.instanceId || !target || materialsBusy.value) return;
+  materialsBusy.value = true;
+  materialsError.value = "";
+  materialsData.value = null;
+  try {
+    materialsData.value = await api.schematicsMaterials(
+      store.instanceId,
+      schematicPath.value,
+      target.file
+    );
+  } catch (err) {
+    materialsError.value = String(err);
+  } finally {
+    materialsBusy.value = false;
+  }
+}
+
+function scheduleSceneDraw() {
+  if (sceneFrame) return;
+  sceneFrame = window.requestAnimationFrame(() => {
+    sceneFrame = 0;
+    drawScene();
+  });
+}
+
+function rotateScene(delta: number) {
+  sceneYaw.value += delta;
+}
+
+function zoomScene(event: WheelEvent) {
+  event.preventDefault();
+  const factor = event.deltaY > 0 ? 0.9 : 1.1;
+  sceneZoom.value = Math.min(3, Math.max(0.4, sceneZoom.value * factor));
+}
+
+function resetScene() {
+  sceneYaw.value = 0;
+  sceneZoom.value = 1;
+}
+
+/* ---------- 3D 画布拖动 ---------- */
+
+function onScenePointerDown(event: PointerEvent) {
+  const canvas = event.currentTarget as HTMLCanvasElement;
+  canvas.setPointerCapture(event.pointerId);
+  sceneDragging = true;
+  sceneDrag = { x: event.clientX, yaw: sceneYaw.value };
+}
+
+function onScenePointerMove(event: PointerEvent) {
+  if (!sceneDrag) return;
+  // 1px 约 0.6°，拖过 600px 正好转一圈
+  sceneYaw.value = sceneDrag.yaw + (event.clientX - sceneDrag.x) * 0.6;
+}
+
+function onScenePointerUp(event: PointerEvent) {
+  if (!sceneDrag) return;
+  sceneDrag = null;
+  sceneDragging = false;
+  const canvas = event.currentTarget as HTMLCanvasElement;
+  if (canvas.hasPointerCapture(event.pointerId)) {
+    canvas.releasePointerCapture(event.pointerId);
+  }
+  // 松手后按完整精度重画一次，拖动过程中只画抽稀结果
+  scheduleSceneDraw();
+}
+
+function retryScene() {
+  sceneError.value = "";
+  void loadScene();
+}
+
+function retryMaterials() {
+  materialsError.value = "";
+  void loadMaterials();
+}
+
+watch([sceneYaw, sceneZoom], scheduleSceneDraw);
+
+/// 材料页切回 3D 时 canvas 会重新挂载，等 DOM 更新完再按当前视角重画
+watch(
+  viewerTab,
+  () => {
+    if (viewerTab.value === "scene" && sceneData.value) scheduleSceneDraw();
+  },
+  { flush: "post" }
+);
+
+/// 顶面最亮、左侧最暗、右侧居中，和游戏里等距视角的观感一致
+function shadeColor(hex: string, factor: number) {
+  const value = hex.replace("#", "");
+  const r = parseInt(value.slice(0, 2), 16) || 0;
+  const g = parseInt(value.slice(2, 4), 16) || 0;
+  const b = parseInt(value.slice(4, 6), 16) || 0;
+  const mix = (channel: number) => Math.round(Math.min(255, channel * factor));
+  return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
+}
+
+/// Canvas 2D 等距投影：模型可绕 Y 轴任意角度旋转，按深度从远到近画立方体三面。
+function drawScene() {
+  const canvas = sceneCanvas.value;
+  const data = sceneData.value;
+  if (!canvas || !data) return;
+  const host = canvas.parentElement;
+  const cssW = Math.max(host?.clientWidth ?? 720, 320);
+  const cssH = Math.max(host?.clientHeight ?? 420, 260);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.floor(cssW * dpr));
+  canvas.height = Math.max(1, Math.floor(cssH * dpr));
+  canvas.style.width = `${cssW}px`;
+  canvas.style.height = `${cssH}px`;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const yaw = (sceneYaw.value * Math.PI) / 180;
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  // 绕模型中心旋转，转完不会跑出视野
+  const cx = data.width / 2;
+  const cy = data.height / 2;
+  const cz = data.length / 2;
+  const a = cos - sin;
+  const b = cos + sin;
+
+  type Item = { u: number; v: number; depth: number; p: number };
+  const cache = sceneCoordinateCache(data);
+  const total = cache.x.length;
+  // 拖动中只画四分之一，松手后再补一次完整精度
+  const limit = sceneDragging ? Math.floor(SCENE_RENDER_LIMIT / 4) : SCENE_RENDER_LIMIT;
+  // 用 floor 而不是 ceil：45_001 个方块时 ceil 会让步长跳到 2，直接少画一半
+  const stride = total > limit ? Math.max(1, Math.floor(total / limit)) : 1;
+  const items: Item[] = [];
+  for (let index = 0; index < total; index += stride) {
+    const bx = cache.x[index];
+    const by = cache.y[index];
+    const bz = cache.z[index];
+    items.push({
+      u: bx * a - bz * b,
+      v: (bx * b + bz * a) / 2 - by,
+      depth: bx * b + bz * a + by,
+      p: cache.palette[index],
+    });
+  }
+  sceneShown.value = items.length;
+  if (!items.length) return;
+  items.sort((left, right) => left.depth - right.depth);
+
+  // 投影对坐标是线性的，整个模型的范围只需算包围盒 8 个顶点
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const dx of [-cx, data.width - cx]) {
+    for (const dy of [-cy, data.height - cy]) {
+      for (const dz of [-cz, data.length - cz]) {
+        const u = dx * a - dz * b;
+        const v = (dx * b + dz * a) / 2 - dy;
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+  }
+
+  const spanX = Math.max(maxU - minU, 1);
+  const spanY = Math.max(maxV - minV, 1);
+  const scale =
+    Math.min(cssW / spanX, cssH / spanY) * 0.88 * sceneZoom.value;
+  const offsetX = cssW / 2 - ((minU + maxU) / 2) * scale;
+  const offsetY = cssH / 2 - ((minV + maxV) / 2) * scale;
+
+  const topColors = data.palette.map((color) => shadeColor(color, 1));
+  const sideXColors = data.palette.map((color) => shadeColor(color, 0.78));
+  const sideZColors = data.palette.map((color) => shadeColor(color, 0.56));
+  // 相机方向决定哪两个侧面朝向观察者：+x / -x 与 +z / -z
+  const frontX = cos + sin >= 0;
+  const frontZ = cos - sin >= 0;
+  const lift = scale;
+
+  for (const item of items) {
+    const u = item.u;
+    const v = item.v;
+    const u10 = u + a;
+    const v10 = v + b / 2;
+    const u01 = u - b;
+    const v01 = v + a / 2;
+    const u11 = u + a - b;
+    const v11 = v + (a + b) / 2;
+    const x00 = u * scale + offsetX;
+    const y00 = v * scale + offsetY;
+    const x10 = u10 * scale + offsetX;
+    const y10 = v10 * scale + offsetY;
+    const x01 = u01 * scale + offsetX;
+    const y01 = v01 * scale + offsetY;
+    const x11 = u11 * scale + offsetX;
+    const y11 = v11 * scale + offsetY;
+
+    // 侧面：先画朝向相机的一侧
+    if (frontX) {
+      ctx.beginPath();
+      ctx.moveTo(x10, y10);
+      ctx.lineTo(x10, y10 - lift);
+      ctx.lineTo(x11, y11 - lift);
+      ctx.lineTo(x11, y11);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(x00, y00);
+      ctx.lineTo(x00, y00 - lift);
+      ctx.lineTo(x01, y01 - lift);
+      ctx.lineTo(x01, y01);
+    }
+    ctx.closePath();
+    ctx.fillStyle = sideXColors[item.p] ?? "#80868b";
+    ctx.fill();
+
+    if (frontZ) {
+      ctx.beginPath();
+      ctx.moveTo(x01, y01);
+      ctx.lineTo(x01, y01 - lift);
+      ctx.lineTo(x11, y11 - lift);
+      ctx.lineTo(x11, y11);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(x00, y00);
+      ctx.lineTo(x00, y00 - lift);
+      ctx.lineTo(x10, y10 - lift);
+      ctx.lineTo(x10, y10);
+    }
+    ctx.closePath();
+    ctx.fillStyle = sideZColors[item.p] ?? "#5f6368";
+    ctx.fill();
+
+    // 顶面
+    ctx.beginPath();
+    ctx.moveTo(x00, y00 - lift);
+    ctx.lineTo(x10, y10 - lift);
+    ctx.lineTo(x11, y11 - lift);
+    ctx.lineTo(x01, y01 - lift);
+    ctx.closePath();
+    ctx.fillStyle = topColors[item.p] ?? "#9aa0a6";
+    ctx.fill();
+  }
+}
+
+async function exportMaterials() {
+  const target = viewerTarget.value;
+  if (!store.instanceId || !target) return;
+  const base = target.file.replace(/\.[^.]+$/, "");
+  try {
+    const path = await saveDialog({
+      title: "导出材料清单",
+      defaultPath: `${base}-材料清单.csv`,
+      filters: [{ name: "CSV 表格", extensions: ["csv"] }],
+    });
+    if (!path) return;
+    const count = await api.schematicsExportMaterials(
+      store.instanceId,
+      schematicPath.value,
+      target.file,
+      path
+    );
+    notify(`已导出 ${count} 项材料`);
+  } catch (err) {
+    notify(`导出材料清单失败：${String(err)}`, "err");
+  }
+}
+
+async function installProjectionMods() {
+  if (!store.instanceId || projectionInstalling.value) return;
+  projectionInstalling.value = true;
+  try {
+    const names = await api.installProjectionMods(store.instanceId);
+    notify(`投影 Mod 已就绪：${names.join(" / ")}`);
+    await loadProjectionMods();
+    await refreshFiles();
+  } catch (err) {
+    notify(`安装投影 Mod 失败：${String(err)}`, "err");
+  } finally {
+    projectionInstalling.value = false;
+  }
+}
+
+/// 已安装时直接去 Mod 页检查更新，不重复下载
+function checkProjectionUpdates() {
+  tab.value = "mods";
+  void nextTick(() => {
+    void checkModUpdates();
+  });
 }
 
 async function switchWorld(value: string) {
@@ -628,6 +1469,9 @@ async function loadAll() {
     paths.value = folder;
     modUpdates.value = null;
     updateError.value = "";
+    modCheck.value = null;
+    checkError.value = "";
+    lastModBatch.value = null;
     projectionMods.value = null;
     applyForm(detail);
     if (tab.value === "components") void loadComponents();
@@ -754,16 +1598,54 @@ async function loadFiles() {
     files.value = [];
     return;
   }
+  const versionId = store.instanceId;
+  const token = ++fileListToken;
   filesLoading.value = true;
   try {
-    files.value = await api.instanceFiles(store.instanceId, contentKind.value);
+    if (tab.value === "schematics") {
+      const dir = schematicPath.value;
+      const list = await api.schematicsList(versionId, dir);
+      // 切了目录或实例：这份结果属于旧请求，丢弃，别让它覆盖当前列表
+      if (
+        token !== fileListToken ||
+        versionId !== store.instanceId ||
+        dir !== schematicPath.value
+      ) {
+        return;
+      }
+      schematicFilesDir.value = dir;
+      // 预览图是 base64 常驻内存：换目录 / 换实例后旧的没必要留着
+      const keepPrefix = `${versionId}/${dir}/`;
+      for (const key of Object.keys(schematicPreviews.value)) {
+        if (!key.startsWith(keepPrefix)) delete schematicPreviews.value[key];
+      }
+      files.value = list.map((entry) => ({
+        name: entry.name,
+        display_name: entry.display_name,
+        size: entry.size,
+        modified: entry.modified,
+        enabled: true,
+        is_dir: entry.is_dir,
+      }));
+      const infoMap: Record<string, SchematicInfo> = {};
+      for (const entry of list) {
+        if (entry.info) infoMap[entry.name] = entry.info;
+      }
+      schematicInfo.value = infoMap;
+      void loadSchematicPreviews(list);
+      return;
+    }
+    const list = await api.instanceFiles(versionId, contentKind.value);
+    if (token !== fileListToken || versionId !== store.instanceId) return;
+    files.value = list;
     void loadThumbs();
     void loadModMetas();
   } catch (err) {
+    if (token !== fileListToken) return;
     notify(`读取文件失败：${String(err)}`, "err");
     files.value = [];
   } finally {
-    filesLoading.value = false;
+    if (token === fileListToken) filesLoading.value = false;
   }
 }
 
@@ -867,7 +1749,7 @@ async function checkModUpdates() {
   }
 }
 
-async function applyModUpdate(item: ModUpdate) {
+async function applyModUpdate(item: ModUpdate, batchId?: string, silent = false) {
   if (!info.value || updatingKey.value) return false;
   updatingKey.value = item.file_name;
   try {
@@ -876,9 +1758,10 @@ async function applyModUpdate(item: ModUpdate) {
       item.download_url,
       item.latest_file,
       item.file_name,
-      item.sha1
+      item.sha1,
+      batchId
     );
-    notify(`${item.mod_name} 已更新到 ${item.latest_version}`);
+    if (!silent) notify(`${item.mod_name} 已更新到 ${item.latest_version}`);
     if (modUpdates.value) {
       modUpdates.value.updates = modUpdates.value.updates.filter(
         (row) => row.file_name !== item.file_name
@@ -895,11 +1778,25 @@ async function applyModUpdate(item: ModUpdate) {
   }
 }
 
+async function updateOneMod(item: ModUpdate) {
+  const batch = `modupd-${Date.now()}`;
+  const ok = await applyModUpdate(item, batch);
+  if (ok) lastModBatch.value = batch;
+}
+
 async function applyAllModUpdates() {
   const list = modUpdates.value ? [...modUpdates.value.updates] : [];
+  if (!list.length) return;
+  const batch = `modupd-${Date.now()}`;
+  let done = 0;
   for (const item of list) {
-    const ok = await applyModUpdate(item);
+    const ok = await applyModUpdate(item, batch, true);
     if (!ok) break;
+    done += 1;
+  }
+  if (done) {
+    lastModBatch.value = batch;
+    notify(`已更新 ${done} 个 Mod，可在更新结果里撤销本次更新`);
   }
 }
 
@@ -1080,7 +1977,17 @@ watch(
     loaderInstallVersion.value = "";
     componentsToken += 1;
     components.value = [];
-    if (tab.value === "components") void loadComponents();
+    schematicPath.value = "";
+    schematicFilesDir.value = "";
+    schematicInfo.value = {};
+    schematicPreviews.value = {};
+    schematicDetail.value = null;
+    // 命令面板可以在实例页里直接换实例（组件不会重新挂载），这里必须自己把数据换掉，
+    // 否则界面显示的还是上一个实例，而启动 / 删除已经作用于新实例
+    if (store.instanceId) {
+      void loadAll();
+      void loadFiles();
+    }
   }
 );
 
@@ -1570,9 +2477,18 @@ function requestDelete(file: InstanceFile) {
 async function removeFile(file: InstanceFile) {
   if (!store.instanceId) return;
   try {
-    await api.instanceDeleteFile(store.instanceId, contentKind.value, file.name);
+    if (tab.value === "schematics") {
+      // 按「这批行来自哪个目录」删除，不用当前面包屑目录
+      await api.schematicsDelete(store.instanceId, schematicFilesDir.value, file.name);
+    } else {
+      await api.instanceDeleteFile(store.instanceId, contentKind.value, file.name);
+    }
     await refreshFiles();
-    notify(`已删除 ${file.display_name}`);
+    notify(
+      tab.value === "schematics" && file.is_dir
+        ? `已把 ${file.display_name} 移入备份`
+        : `已删除 ${file.display_name}`
+    );
   } catch (err) {
     notify(`删除失败：${String(err)}`, "err");
   }
@@ -1590,7 +2506,7 @@ function importFilters() {
       return [
         {
           name: "投影文件",
-          extensions: ["litematic", "schem", "schematic"],
+          extensions: ["litematic", "schem", "schematic", "nbt"],
         },
       ];
     case "screenshots":
@@ -1616,11 +2532,10 @@ async function importContent() {
       : [];
   if (!selected.length) return;
   try {
-    const count = await api.instanceImportFiles(
-      store.instanceId,
-      contentKind.value,
-      selected
-    );
+    const count =
+      tab.value === "schematics"
+        ? await api.schematicsImport(store.instanceId, schematicPath.value, selected)
+        : await api.instanceImportFiles(store.instanceId, contentKind.value, selected);
     await refreshFiles();
     notify(count ? `已导入 ${count} 个文件` : "没有可导入的文件");
   } catch (err) {
@@ -2856,6 +3771,16 @@ function launchOrStop() {
                 {{ updatesLoading ? "检查中…" : "检查更新" }}
               </WoodButton>
               <WoodButton
+                v-if="tab === 'mods'"
+                variant="ghost"
+                size="sm"
+                :disabled="checkLoading"
+                @click="checkModDeps"
+              >
+                <AppIcon name="check" :size="14" />
+                {{ checkLoading ? "检查中…" : "检查依赖" }}
+              </WoodButton>
+              <WoodButton
                 v-if="canDownloadMore && !noWorlds"
                 variant="primary"
                 size="sm"
@@ -2913,7 +3838,7 @@ function launchOrStop() {
               <strong>投影助手</strong>
               <span class="muted small">
                 投影文件放进 schematics 文件夹后，在游戏内用 Litematica 或 WorldEdit
-                载入并放置。缺 Mod 时可以先从资源站安装。
+                载入并放置。Litematica 需要 MaLiLib，可直接一键安装。
               </span>
               <span
                 v-if="projectionStatus"
@@ -2926,14 +3851,92 @@ function launchOrStop() {
                 />
                 {{ projectionStatus }}
               </span>
+              <span v-if="info?.loader === 'vanilla'" class="muted small">
+                当前是原版实例，先在「自动安装」里装 Fabric / Forge / NeoForge，再一键装投影 Mod。
+              </span>
             </div>
             <div class="row">
-              <WoodButton variant="soft" size="sm" @click="findProjectionMod('litematica')">
+              <WoodButton
+                v-if="!projectionMods?.litematica || !projectionMods?.malilib"
+                variant="soft"
+                size="sm"
+                :disabled="
+                  projectionInstalling ||
+                  projectionLoading ||
+                  info?.loader === 'vanilla'
+                "
+                @click="installProjectionMods"
+              >
                 <AppIcon name="download" :size="13" />
-                Litematica
+                {{ projectionInstalling ? "安装中…" : "一键安装 Litematica + MaLiLib" }}
+              </WoodButton>
+              <WoodButton v-else variant="soft" size="sm" @click="checkProjectionUpdates">
+                <AppIcon name="refresh" :size="13" />
+                检查更新
               </WoodButton>
               <WoodButton variant="ghost" size="sm" @click="findProjectionMod('worldedit')">
                 WorldEdit
+              </WoodButton>
+            </div>
+          </div>
+
+          <div v-if="tab === 'schematics'" class="schem-bar">
+            <div class="schem-crumbs">
+              <template v-for="(crumb, index) in schematicCrumbs" :key="crumb.path">
+                <span v-if="index" class="schem-crumb__sep">/</span>
+                <button
+                  class="schem-crumb"
+                  :class="{ 'schem-crumb--current': index === schematicCrumbs.length - 1 }"
+                  @click="goSchematic(crumb.path)"
+                >
+                  {{ crumb.label }}
+                </button>
+              </template>
+            </div>
+            <div class="row">
+              <IconButton
+                icon="list"
+                label="列表视图"
+                :active="schematicView === 'list'"
+                :size="30"
+                @click="schematicView = 'list'"
+              />
+              <IconButton
+                icon="grid"
+                label="卡片视图"
+                :active="schematicView === 'grid'"
+                :size="30"
+                @click="schematicView = 'grid'"
+              />
+              <WoodSelect
+                v-if="files.length"
+                class="schem-sort"
+                :model-value="schematicSort"
+                :options="schematicSortOptions"
+                @update:model-value="schematicSort = String($event)"
+              />
+              <WoodButton
+                v-if="files.length"
+                variant="ghost"
+                size="sm"
+                :title="schematicSortDesc ? '当前降序，点击改为升序' : '当前升序，点击改为降序'"
+                @click="schematicSortDesc = !schematicSortDesc"
+              >
+                <AppIcon :name="schematicSortDesc ? 'undo' : 'redo'" :size="13" />
+                {{ schematicSortDesc ? "降序" : "升序" }}
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                :disabled="schematicDuplicatesBusy"
+                @click="checkSchematicDuplicates"
+              >
+                <AppIcon name="copy" :size="13" />
+                {{ schematicDuplicatesBusy ? "检测中…" : "重复检测" }}
+              </WoodButton>
+              <WoodButton variant="soft" size="sm" @click="openSchematicDialog('mkdir')">
+                <AppIcon name="plus" :size="13" />
+                新建文件夹
               </WoodButton>
             </div>
           </div>
@@ -3014,6 +4017,116 @@ function launchOrStop() {
             </div>
           </div>
 
+          <div
+            v-if="tab === 'mods' && (modCheck || checkError)"
+            class="update-panel dep-panel"
+          >
+            <header class="update-panel__head">
+              <div class="update-panel__title">
+                <strong>依赖与冲突检查</strong>
+                <span v-if="modCheck" class="muted small">
+                  扫描 {{ modCheck.scanned }} 个 Mod
+                </span>
+              </div>
+              <div class="row">
+                <WoodButton
+                  v-if="modCheck?.missing.length"
+                  variant="primary"
+                  size="sm"
+                  :disabled="installingDeps"
+                  @click="installMissingDeps"
+                >
+                  <AppIcon name="download" :size="13" />
+                  {{ installingDeps ? "补装中…" : `补装 ${modCheck.missing.length} 个前置` }}
+                </WoodButton>
+                <IconButton
+                  icon="close"
+                  label="关闭检查结果"
+                  :size="28"
+                  @click="modCheck = null; checkError = ''"
+                />
+              </div>
+            </header>
+
+            <p v-if="checkError" class="dep-panel__err">{{ checkError }}</p>
+            <template v-else-if="modCheck">
+              <p
+                v-if="
+                  !modCheck.missing.length &&
+                  !modCheck.mismatched.length &&
+                  !modCheck.duplicates.length &&
+                  !modCheck.conflicts.length &&
+                  !modCheck.unparsed.length
+                "
+                class="muted small"
+              >
+                没有发现依赖或冲突问题。
+              </p>
+
+              <div v-if="modCheck.missing.length" class="dep-group">
+                <strong class="dep-group__title">缺少前置</strong>
+                <div v-for="item in modCheck.missing" :key="item.id" class="dep-row">
+                  <span class="dep-row__id mono">{{ item.id }}</span>
+                  <span v-if="item.range" class="tag">{{ item.range }}</span>
+                  <span class="muted small">被 {{ item.required_by.join("、") }} 需要</span>
+                </div>
+              </div>
+
+              <div v-if="modCheck.mismatched.length" class="dep-group">
+                <strong class="dep-group__title">版本不符</strong>
+                <div
+                  v-for="item in modCheck.mismatched"
+                  :key="`${item.id}-${item.range}`"
+                  class="dep-row"
+                >
+                  <span class="dep-row__id mono">{{ item.id }}</span>
+                  <span class="tag">已装 {{ item.installed_version }}</span>
+                  <span class="tag">需要 {{ item.range }}</span>
+                  <span class="muted small">被 {{ item.required_by.join("、") }} 需要</span>
+                </div>
+              </div>
+
+              <div v-if="modCheck.unparsed.length" class="dep-group">
+                <strong class="dep-group__title">约束无法判断</strong>
+                <div
+                  v-for="item in modCheck.unparsed"
+                  :key="`${item.id}-${item.range}`"
+                  class="dep-row"
+                >
+                  <span class="dep-row__id mono">{{ item.id }}</span>
+                  <span class="tag">{{ item.range }}</span>
+                  <span class="muted small">
+                    被 {{ item.required_by.join("、") }} 需要，已跳过判断
+                  </span>
+                </div>
+              </div>
+
+              <div v-if="modCheck.duplicates.length" class="dep-group">
+                <strong class="dep-group__title">重复安装</strong>
+                <div v-for="item in modCheck.duplicates" :key="item.id" class="dep-row">
+                  <span class="dep-row__id mono">{{ item.id }}</span>
+                  <span class="muted small">{{ item.files.join("、") }}</span>
+                </div>
+              </div>
+
+              <div v-if="modCheck.conflicts.length" class="dep-group">
+                <strong class="dep-group__title">已知冲突</strong>
+                <div
+                  v-for="item in modCheck.conflicts"
+                  :key="item.title"
+                  class="dep-row dep-row--conflict"
+                >
+                  <span class="dep-row__id">{{ item.title }}</span>
+                  <span class="muted small">{{ item.hint }}</span>
+                </div>
+              </div>
+
+              <ul v-if="modCheck.notes.length" class="dep-notes">
+                <li v-for="note in modCheck.notes" :key="note">{{ note }}</li>
+              </ul>
+            </template>
+          </div>
+
           <div v-if="tab === 'mods' && updatesLoading" class="update-state">
             <span class="skeleton" />
             正在对照 Modrinth 检查更新…
@@ -3055,6 +4168,16 @@ function launchOrStop() {
                 </span>
               </div>
               <div class="row">
+                <WoodButton
+                  v-if="lastModBatch"
+                  variant="ghost"
+                  size="sm"
+                  :disabled="rollingBack || !!updatingKey"
+                  @click="rollbackModBatch"
+                >
+                  <AppIcon name="refresh" :size="13" />
+                  {{ rollingBack ? "撤销中…" : "撤销本次更新" }}
+                </WoodButton>
                 <WoodButton
                   v-if="modUpdates.updates.length"
                   variant="primary"
@@ -3110,7 +4233,7 @@ function launchOrStop() {
                   variant="primary"
                   size="sm"
                   :disabled="!!updatingKey"
-                  @click="applyModUpdate(item)"
+                  @click="updateOneMod(item)"
                 >
                   {{ updatingKey === item.file_name ? "更新中…" : "更新" }}
                 </WoodButton>
@@ -3148,7 +4271,7 @@ function launchOrStop() {
                       : tab === "saves"
                         ? "在游戏里新建世界，或点右上角导入压缩包 / 存档文件夹。"
                         : tab === "schematics"
-                          ? "把 .litematic / .schem / .schematic 投影文件放进这里，游戏内用 Mod 载入。"
+                          ? "把 .litematic / .schem / .schematic / .nbt 投影文件放进这里，游戏内用 Mod 载入。"
                           : `点击「下载新${contentLabel}」去资源站挑选，或者从本地文件导入。`
                 }}
               </p>
@@ -3183,16 +4306,85 @@ function launchOrStop() {
                 />
               </footer>
             </article>
-            <div v-if="hiddenFileCount" class="file-more">
+            <div v-if="hiddenFileCount" ref="moreSentinel" class="file-more">
+              <WoodButton variant="ghost" size="sm" @click="showMoreFiles">
+                显示更多（还有 {{ hiddenFileCount }} 个）
+              </WoodButton>
+            </div>
+          </div>
+          <div
+            v-else-if="tab === 'schematics' && schematicView === 'grid'"
+            class="schem-grid"
+          >
+            <article v-for="file in visibleFiles" :key="file.name" class="schem-card">
+              <button
+                class="schem-card__thumb"
+                :title="file.display_name"
+                @click="openSchematicEntry(file)"
+              >
+                <img
+                  v-if="schematicPreviewOf(file)"
+                  :src="schematicPreviewOf(file)"
+                  alt=""
+                  loading="lazy"
+                />
+                <span v-else class="schem-card__blank">
+                  <AppIcon :name="file.is_dir ? 'folder' : 'layers'" :size="26" />
+                </span>
+              </button>
+              <div class="schem-card__body" @click="openSchematicEntry(file)">
+                <strong class="schem-card__name" :title="file.display_name">
+                  {{ file.display_name }}
+                </strong>
+                <span class="muted small mono">{{ schematicCardMeta(file) }}</span>
+              </div>
+              <footer class="schem-card__foot">
+                <span v-if="schematicInfoOf(file)" class="tag">
+                  {{ schematicInfoOf(file)?.format.toUpperCase() }}
+                </span>
+                <span v-else />
+                <div class="row">
+                  <IconButton
+                    v-if="!file.is_dir"
+                    icon="edit"
+                    label="重命名"
+                    :size="26"
+                    @click="requestSchematicRename(file)"
+                  />
+                  <IconButton
+                    icon="trash"
+                    :label="confirmName === file.name ? '确认删除' : '删除'"
+                    :variant="confirmName === file.name ? 'danger' : 'danger-quiet'"
+                    :size="26"
+                    @click="requestDelete(file)"
+                  />
+                </div>
+              </footer>
+            </article>
+            <div v-if="hiddenFileCount" ref="moreSentinel" class="file-more">
               <WoodButton variant="ghost" size="sm" @click="showMoreFiles">
                 显示更多（还有 {{ hiddenFileCount }} 个）
               </WoodButton>
             </div>
           </div>
           <div v-else class="file-list">
-            <div v-for="file in visibleFiles" :key="file.name" class="file-row">
+            <div
+              v-for="file in visibleFiles"
+              :key="file.name"
+              class="file-row"
+              :class="{ 'file-row--drop': tab === 'schematics' && file.is_dir && schematicDragging }"
+              @dragover="onSchematicDragOver($event)"
+              @drop="onSchematicDrop(file, $event)"
+            >
               <span
-                v-if="modMetaOf(file)"
+                v-if="schematicPreviewOf(file)"
+                class="file-row__thumb file-row__thumb--schem"
+                title="投影内嵌预览图"
+              >
+                <img :src="schematicPreviewOf(file)" alt="" loading="lazy" />
+              </span>
+              <span
+                v-else-if="modMetaOf(file)"
                 class="file-row__thumb file-row__thumb--mod"
                 :title="modMetaOf(file)?.name ?? ''"
               >
@@ -3208,14 +4400,28 @@ function launchOrStop() {
                 <img :src="thumbOf(file)" alt="" loading="lazy" />
               </span>
               <span v-else class="file-row__icon">
-                <AppIcon :name="contentIcon()" :size="16" />
+                <AppIcon :name="file.is_dir ? 'folder' : contentIcon()" :size="16" />
               </span>
-              <div class="file-row__main">
+              <div
+                class="file-row__main"
+                :class="{ 'file-row__main--clickable': tab === 'schematics' }"
+                :draggable="tab === 'schematics' && !file.is_dir"
+                @dragstart="onSchematicDragStart(file, $event)"
+                @dragend="schematicDragging = ''"
+                @click="openSchematicEntry(file)"
+              >
                 <span class="file-row__name">
                   {{ file.display_name }}
+                  <span v-if="schematicInfoOf(file)" class="tag">
+                    {{ schematicInfoOf(file)?.format.toUpperCase() }}
+                  </span>
                   <span v-if="!file.enabled" class="tag file-row__off">已禁用</span>
                 </span>
-                <span class="file-row__meta mono">
+                <span v-if="schematicMeta(file)" class="file-row__meta mono">
+                  {{ schematicMeta(file) }}
+                  · {{ formatDate(new Date(file.modified * 1000).toISOString()) }}
+                </span>
+                <span v-else class="file-row__meta mono">
                   {{ file.is_dir && !file.size ? "文件夹" : formatBytes(file.size) }}
                   <template v-if="modMetaOf(file)">
                     · {{ modMetaOf(file)?.source === "modrinth" ? "Modrinth" : "CurseForge" }}
@@ -3268,6 +4474,14 @@ function launchOrStop() {
                 @click="openSeed(file)"
               />
               <IconButton
+                v-if="tab === 'schematics'"
+                icon="edit"
+                label="重命名"
+                variant="ghost"
+                :size="30"
+                @click="requestSchematicRename(file)"
+              />
+              <IconButton
                 icon="trash"
                 :label="confirmName === file.name ? '确认删除' : '删除'"
                 :variant="confirmName === file.name ? 'danger' : 'danger-quiet'"
@@ -3275,7 +4489,7 @@ function launchOrStop() {
                 @click="requestDelete(file)"
               />
             </div>
-            <div v-if="hiddenFileCount" class="file-more">
+            <div v-if="hiddenFileCount" ref="moreSentinel" class="file-more">
               <WoodButton variant="ghost" size="sm" @click="showMoreFiles">
                 显示更多（还有 {{ hiddenFileCount }} 个）
               </WoodButton>
@@ -3284,6 +4498,265 @@ function launchOrStop() {
         </section>
       </div>
     </div>
+
+    <WoodModal
+      v-if="schematicDetail"
+      title="投影详情"
+      :width="560"
+      @close="schematicDetail = null"
+    >
+      <div class="schem-detail">
+        <div class="schem-detail__head">
+          <strong>{{ schematicDetail.name }}</strong>
+          <span class="tag">{{ schematicDetail.format.toUpperCase() }}</span>
+        </div>
+        <p v-if="schematicDetail.description" class="schem-detail__desc">
+          {{ schematicDetail.description }}
+        </p>
+        <img
+          v-if="schematicDetailPreview"
+          class="schem-detail__preview"
+          :src="schematicDetailPreview"
+          alt="投影预览图"
+        />
+        <div
+          v-if="schematicDetail.width > 0 || schematicDetail.regions.length"
+          class="schem-detail__grid"
+        >
+          <div>
+            <span class="muted small">尺寸</span>
+            <strong>{{ schematicSize(schematicDetail) }}</strong>
+          </div>
+          <div v-if="schematicDetail.region_count > 0">
+            <span class="muted small">区域</span>
+            <strong>{{ schematicDetail.region_count }}</strong>
+          </div>
+          <div v-if="schematicDetail.total_blocks > 0">
+            <span class="muted small">方块数</span>
+            <strong>{{ schematicDetail.total_blocks.toLocaleString() }}</strong>
+          </div>
+          <div v-if="schematicDetail.total_volume > 0">
+            <span class="muted small">体积</span>
+            <strong>{{ schematicDetail.total_volume.toLocaleString() }}</strong>
+          </div>
+          <div>
+            <span class="muted small">作者</span>
+            <strong>{{ schematicDetail.author || "—" }}</strong>
+          </div>
+          <div>
+            <span class="muted small">数据版本</span>
+            <strong>{{ schematicDetail.data_version || "—" }}</strong>
+          </div>
+          <div>
+            <span class="muted small">创建</span>
+            <strong>{{ formatSchematicTime(schematicDetail.time_created) }}</strong>
+          </div>
+          <div>
+            <span class="muted small">修改</span>
+            <strong>{{ formatSchematicTime(schematicDetail.time_modified) }}</strong>
+          </div>
+        </div>
+        <p v-else class="muted small">
+          这个格式只读取到文件信息，点下面的「3D 预览」或「材料清单」会解析方块数据。
+        </p>
+        <div v-if="schematicDetail.regions.length" class="schem-regions">
+          <strong>区域（{{ schematicDetail.regions.length }}）</strong>
+          <div v-for="region in schematicDetail.regions" :key="region.name" class="schem-region">
+            <span class="mono">{{ region.name }}</span>
+            <span class="muted small">
+              {{ region.size[0] }} × {{ region.size[1] }} × {{ region.size[2] }}
+            </span>
+            <span class="muted small">{{ region.volume.toLocaleString() }} 体积</span>
+          </div>
+        </div>
+        <p class="muted small mono schem-detail__file">{{ schematicDetail.file }}</p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="schematicDetail = null">关闭</WoodButton>
+        <WoodButton variant="soft" size="sm" @click="openViewer('materials')">
+          <AppIcon name="list" :size="13" />
+          材料清单
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" @click="openViewer('scene')">
+          <AppIcon name="cube" :size="13" />
+          3D 预览
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="viewerOpen && viewerTarget"
+      :title="`${viewerTarget.name} · ${viewerTab === 'scene' ? '3D 预览' : '材料清单'}`"
+      :width="880"
+      @close="closeViewer"
+    >
+      <div class="schem-viewer">
+        <div class="schem-viewer__tabs">
+          <button
+            class="schem-tab"
+            :class="{ 'schem-tab--on': viewerTab === 'scene' }"
+            @click="switchViewerTab('scene')"
+          >
+            <AppIcon name="cube" :size="14" />
+            3D 预览
+          </button>
+          <button
+            class="schem-tab"
+            :class="{ 'schem-tab--on': viewerTab === 'materials' }"
+            @click="switchViewerTab('materials')"
+          >
+            <AppIcon name="list" :size="14" />
+            材料清单
+          </button>
+          <span v-if="viewerTab === 'scene' && sceneData" class="muted small schem-viewer__note">
+            显示 {{ (sceneShown || sceneData.visible).toLocaleString() }} /
+            {{ sceneData.total.toLocaleString() }} 个方块
+            <template v-if="sceneData.truncated">（已抽稀）</template>
+          </span>
+          <span
+            v-else-if="viewerTab === 'materials' && materialsData"
+            class="muted small schem-viewer__note"
+          >
+            {{ materialsData.items.length }} 种材料 · {{ materialsData.total.toLocaleString() }} 个方块
+          </span>
+        </div>
+
+        <template v-if="viewerTab === 'scene'">
+          <div v-if="sceneBusy" class="file-state">
+            <span class="skeleton" />
+            <span class="muted small">正在解析方块数据…</span>
+          </div>
+          <p v-else-if="sceneError" class="muted small schem-viewer__error">{{ sceneError }}</p>
+          <WoodButton v-if="sceneError" variant="ghost" size="sm" @click="retryScene">
+            重试
+          </WoodButton>
+          <template v-else-if="sceneData">
+            <div class="scene-host">
+              <canvas
+                ref="sceneCanvas"
+                class="scene-canvas"
+                @wheel="zoomScene"
+                @pointerdown="onScenePointerDown"
+                @pointermove="onScenePointerMove"
+                @pointerup="onScenePointerUp"
+                @pointercancel="onScenePointerUp"
+              />
+            </div>
+            <div class="scene-tools">
+              <WoodButton variant="ghost" size="sm" @click="rotateScene(-15)">
+                <AppIcon name="undo" :size="13" />
+                左转
+              </WoodButton>
+              <WoodButton variant="ghost" size="sm" @click="rotateScene(15)">
+                右转
+                <AppIcon name="redo" :size="13" />
+              </WoodButton>
+              <WoodButton variant="ghost" size="sm" @click="resetScene">重置视角</WoodButton>
+              <span class="muted small">
+                拖动旋转 · 滚轮缩放 · {{ Math.round(sceneZoom * 100) }}%
+              </span>
+            </div>
+          </template>
+        </template>
+
+        <template v-else>
+          <div v-if="materialsBusy" class="file-state">
+            <span class="skeleton" />
+            <span class="muted small">正在统计材料…</span>
+          </div>
+          <p v-else-if="materialsError" class="muted small schem-viewer__error">{{ materialsError }}</p>
+          <WoodButton v-if="materialsError" variant="ghost" size="sm" @click="retryMaterials">
+            重试
+          </WoodButton>
+          <template v-else-if="materialsData">
+            <WoodInput v-model="materialQuery" placeholder="搜索方块名称…" />
+            <div class="material-table">
+              <div class="material-row material-row--head">
+                <span>方块</span>
+                <span>数量</span>
+              </div>
+              <div v-for="item in filteredMaterials.slice(0, 400)" :key="item.name" class="material-row">
+                <span class="mono" :title="item.name">{{ item.name }}</span>
+                <span class="mono">{{ item.count.toLocaleString() }}</span>
+              </div>
+            </div>
+            <p v-if="filteredMaterials.length > 400" class="muted small">
+              只显示前 400 项，输入关键词可以继续缩小范围。
+            </p>
+            <p v-else-if="!filteredMaterials.length" class="muted small">没有匹配的方块。</p>
+          </template>
+        </template>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="closeViewer">关闭</WoodButton>
+        <WoodButton
+          v-if="viewerTab === 'materials'"
+          variant="primary"
+          size="sm"
+          :disabled="!materialsData"
+          @click="exportMaterials"
+        >
+          <AppIcon name="download" :size="13" />
+          导出 CSV
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="schematicDuplicatesOpen"
+      title="重复检测"
+      :width="520"
+      @close="schematicDuplicatesOpen = false"
+    >
+      <div class="schem-dup">
+        <p v-if="!schematicDuplicates?.length" class="muted small">
+          当前目录没有发现内容相同或同名的投影文件。
+        </p>
+        <template v-else>
+          <p class="muted small">
+            共 {{ schematicDuplicates.length }} 组、{{ duplicateTotal }} 个文件。内容相同的一组可以删掉多余的。
+          </p>
+          <div
+            v-for="(group, index) in schematicDuplicates"
+            :key="`${group.kind}-${index}`"
+            class="schem-dup__group"
+          >
+            <div class="schem-dup__head">
+              <span class="tag">{{ group.kind === "hash" ? "内容相同" : "同名" }}</span>
+              <span class="muted small mono">{{ formatBytes(group.size) }}</span>
+            </div>
+            <ul class="schem-dup__files">
+              <li v-for="name in group.files" :key="name" class="mono small">{{ name }}</li>
+            </ul>
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <WoodButton variant="primary" size="sm" @click="schematicDuplicatesOpen = false">
+          知道了
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="schematicNameOpen"
+      :title="schematicNameMode === 'mkdir' ? '新建文件夹' : '重命名'"
+      :width="420"
+      @close="schematicNameOpen = false"
+    >
+      <WoodInput
+        v-model="schematicNameValue"
+        :placeholder="schematicNameMode === 'mkdir' ? '文件夹名称' : '新名称'"
+        @keyup.enter="submitSchematicName"
+      />
+      <p class="muted small schem-name__hint">
+        名称不能包含 / \ : * ? " &lt; &gt; |，也不能以点开头。
+      </p>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="schematicNameOpen = false">取消</WoodButton>
+        <WoodButton variant="primary" size="sm" @click="submitSchematicName">确定</WoodButton>
+      </template>
+    </WoodModal>
 
     <WoodModal v-if="seedOpen" title="种子预览" :width="430" @close="seedOpen = false">
       <div v-if="seedBusy" class="seed-loading">
@@ -4490,6 +5963,345 @@ function launchOrStop() {
   background: rgba(var(--accent-rgb), 0.03);
 }
 
+.schem-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schem-crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.schem-crumb {
+  padding: 2px 4px;
+  border-radius: 2px;
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+}
+
+.schem-crumb:hover {
+  background: var(--hover);
+}
+
+.schem-crumb--current {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.schem-crumb__sep {
+  color: var(--muted);
+}
+
+.file-row__main--clickable {
+  cursor: pointer;
+}
+
+.file-row--drop {
+  background: color-mix(in srgb, var(--moss) 12%, transparent);
+  box-shadow: inset 0 0 0 1px var(--moss);
+}
+
+.schem-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.schem-detail__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.schem-detail__desc {
+  margin: 0;
+  color: var(--ink-soft);
+  line-height: 1.6;
+}
+
+.schem-detail__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.schem-detail__grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.schem-regions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.schem-region {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.schem-detail__file {
+  margin: 0;
+  word-break: break-all;
+}
+
+.schem-name__hint {
+  margin: 8px 0 0;
+}
+
+.schem-detail__preview {
+  width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--panel-2);
+}
+
+.schem-sort :deep(.select) {
+  min-width: 104px;
+}
+
+.schem-sort :deep(.select__value) {
+  height: 30px;
+  padding: 0 26px 0 10px;
+  font-size: var(--text-sm);
+}
+
+.schem-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.schem-viewer__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.schem-viewer__note {
+  margin-left: auto;
+}
+
+.schem-viewer__error {
+  margin: 0;
+  color: #b4483c;
+  overflow-wrap: anywhere;
+}
+
+.schem-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--ink-soft);
+  background: var(--panel);
+  font-size: var(--text-sm);
+  transition: background var(--dur-1) ease, color var(--dur-1) ease;
+}
+
+.schem-tab:hover {
+  background: var(--panel-2);
+}
+
+.schem-tab--on {
+  border-color: var(--moss);
+  background: var(--moss-soft);
+  color: var(--moss);
+  font-weight: 700;
+}
+
+.scene-host {
+  height: 440px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: linear-gradient(160deg, rgba(var(--accent-rgb), 0.06), rgba(0, 0, 0, 0.03));
+  overflow: hidden;
+}
+
+.scene-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+
+.scene-canvas:active {
+  cursor: grabbing;
+}
+
+.scene-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.material-table {
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+
+.material-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px dashed var(--line);
+  font-size: var(--text-sm);
+}
+
+.material-row:last-child {
+  border-bottom: none;
+}
+
+.material-row > span:last-child {
+  text-align: right;
+}
+
+.material-row--head {
+  position: sticky;
+  top: 0;
+  background: var(--panel-2);
+  color: var(--ink-soft);
+  font-weight: 700;
+  border-bottom: 1px solid var(--line);
+}
+
+.schem-dup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.schem-dup__group {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--panel);
+}
+
+.schem-dup__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.schem-dup__files {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+/* 投影卡片视图：缩略图 + 一行摘要，和列表视图共用同一份筛选与分页 */
+.schem-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: var(--space-4);
+  padding-top: 4px;
+}
+
+.schem-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--panel-2);
+  /* 屏外卡片跳过绘制，几百个投影也不至于拖慢滚动 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
+  transition: border-color var(--dur-2) ease, transform var(--dur-2) var(--ease-out-expo),
+    box-shadow var(--dur-2) ease;
+}
+
+.schem-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-1);
+}
+
+.schem-card__thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  padding: 0;
+  border: 0;
+  background: var(--panel);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.schem-card__thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  image-rendering: pixelated;
+}
+
+.schem-card__blank {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--moss);
+  background: var(--moss-soft);
+}
+
+.schem-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 9px 0;
+  cursor: pointer;
+}
+
+.schem-card__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--ink);
+}
+
+.schem-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding: 4px 6px 6px 9px;
+}
+
 .proj-tip {
   display: flex;
   align-items: center;
@@ -5311,6 +7123,51 @@ function launchOrStop() {
   font-size: var(--text-lg);
   font-weight: 700;
   color: var(--walnut-deep);
+}
+
+.dep-panel__err {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--danger);
+  word-break: break-all;
+}
+
+.dep-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dep-group__title {
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.dep-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 6px 9px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+}
+
+.dep-row__id {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.dep-row--conflict {
+  border-color: color-mix(in srgb, var(--amber) 40%, var(--line));
+}
+
+.dep-notes {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--text-xs);
+  color: var(--muted);
 }
 
 .update-list {

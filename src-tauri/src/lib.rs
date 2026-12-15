@@ -23,10 +23,12 @@ mod lan;
 mod lang;
 mod launcher_layout;
 mod launch;
+mod linkdl;
 mod littleskin;
 mod mirror;
 mod mmcimport;
 mod mcmod;
+mod modcheck;
 mod modpack;
 mod modmeta;
 mod moddeps;
@@ -40,13 +42,16 @@ mod probes;
 mod profile;
 mod repair;
 mod saves;
+mod schematics;
 mod server;
+mod serverplugins;
 mod skins;
 mod sources;
 mod stats;
 mod support;
 mod system;
 mod terracotta;
+mod torrent;
 mod translate;
 mod update;
 mod vibrancy;
@@ -252,6 +257,19 @@ pub fn run() {
             commands::instance_read_text,
             commands::instance_write_text,
             commands::instance_import_files,
+            commands::schematics_list,
+            commands::schematics_mkdir,
+            commands::schematics_rename,
+            commands::schematics_move,
+            commands::schematics_delete,
+            commands::schematics_import,
+            commands::schematics_preview,
+            commands::schematics_materials,
+            commands::schematics_export_materials,
+            commands::schematics_scene,
+            commands::schematics_duplicates,
+            commands::instance_projection_status,
+            commands::instance_install_projection_mods,
             commands::drop_inspect,
             commands::instance_import_mods,
             commands::instance_paths,
@@ -268,6 +286,8 @@ pub fn run() {
             commands::instance_game_rule_lang,
             commands::modpack_inspect,
             commands::modpack_download,
+            commands::link_probe,
+            commands::link_download,
             commands::modpack_temp_remove,
             commands::modpack_import,
             commands::modpack_export_preview,
@@ -301,7 +321,10 @@ pub fn run() {
             commands::crash_undo_added_mods,
             commands::crash_share,
             commands::mod_updates,
+            commands::instance_mod_check,
+            commands::instance_install_deps,
             commands::mod_update_install,
+            commands::mod_update_rollback,
             commands::cf_search,
             commands::cf_game_versions,
             commands::cf_files,
@@ -365,6 +388,7 @@ pub fn run() {
             commands::launch_version,
             commands::launch_server,
             commands::lan_rooms,
+            commands::lan_probe,
             commands::hall_rooms,
             commands::room_mod_check,
             commands::server_versions,
@@ -375,6 +399,16 @@ pub fn run() {
             commands::server_command,
             commands::server_stop,
             commands::server_diagnostic,
+            commands::server_backup_now,
+            commands::server_backups,
+            commands::server_backup_delete,
+            commands::server_mod_check,
+            commands::server_plugins,
+            commands::server_plugin_toggle,
+            commands::server_plugin_remove,
+            commands::server_plugin_import,
+            commands::server_plugins_updates,
+            commands::server_pack_export,
             commands::terracotta_prepare,
             commands::terracotta_status,
             commands::terracotta_host,
@@ -384,6 +418,7 @@ pub fn run() {
             commands::remember_server,
             commands::forget_server,
             commands::server_ping,
+            commands::torrent_download,
             commands::kill_game,
             commands::import_background,
             commands::background_data_url,

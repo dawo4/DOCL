@@ -104,6 +104,27 @@ pub struct Config {
     pub concurrency: u32,
     /// 全局下载限速（MiB/s），0 表示不限速
     pub speed_limit: u32,
+    /// 链接下载默认保存目录；空表示启动器数据目录下的 downloads
+    #[serde(default)]
+    pub link_download_dir: String,
+    /// 链接下载时是否识别 MC 内容并提示导入实例（默认关闭）
+    #[serde(default)]
+    pub link_smart_detect: bool,
+    /// 链接下载的分块连接数：1 表示单连接
+    #[serde(default = "default_link_segments")]
+    pub link_segments: u32,
+    /// 链接下载单文件大小上限（MB），0 表示不限
+    #[serde(default)]
+    pub link_max_size_mb: u32,
+    /// 链接下载域名黑名单，逗号或换行分隔
+    #[serde(default)]
+    pub link_domain_blacklist: String,
+    /// 是否启用 BT / 磁力下载（默认关闭，启用后才会创建 BT 会话）
+    #[serde(default)]
+    pub bt_enabled: bool,
+    /// BT 下载保存目录；空表示跟随链接下载目录，再空则用数据目录下的 downloads
+    #[serde(default)]
+    pub bt_download_dir: String,
     pub animations: bool,
     pub version_isolation: bool,
     pub selected_version: Option<String>,
@@ -163,6 +184,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_link_segments() -> u32 {
+    4
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -200,6 +225,13 @@ impl Default for Config {
             // 全局并发闸门直接按这个值封顶
             concurrency: 32,
             speed_limit: 0,
+            link_download_dir: String::new(),
+            link_smart_detect: false,
+            link_segments: 4,
+            link_max_size_mb: 0,
+            link_domain_blacklist: String::new(),
+            bt_enabled: false,
+            bt_download_dir: String::new(),
             animations: true,
             version_isolation: true,
             selected_version: None,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -715,7 +715,110 @@ fn safe_file_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+/// 一次批量更新中单个文件的改动记录，用于回滚。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChangeEntry {
+    old_name: String,
+    new_name: String,
+    /// 变更集目录内的备份文件名；没有旧文件时为空
+    backup: String,
+}
+
+fn changes_root() -> PathBuf {
+    crate::config::data_dir()
+        .join("backups")
+        .join("mod-updates")
+}
+
+fn safe_batch_id(id: &str) -> Result<String> {
+    let id = id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        bail!("无效的更新批次 ID");
+    }
+    Ok(id.to_string())
+}
+
+fn safe_version_dir(version_id: &str) -> String {
+    version_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn change_dir(version_id: &str, batch_id: &str) -> Result<PathBuf> {
+    let batch = safe_batch_id(batch_id)?;
+    Ok(changes_root()
+        .join(safe_version_dir(version_id))
+        .join(batch))
+}
+
+/// 变更集里存的是整份旧 jar；只更新不回滚的用户会一直占盘，每个实例只留最近几批。
+const MAX_CHANGE_SETS: usize = 10;
+
+fn prune_change_sets(version_id: &str, keep_batch: &str) {
+    let root = changes_root().join(safe_version_dir(version_id));
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    let mut batches: Vec<(String, u64)> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.file_name().to_string_lossy() != keep_batch)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let created = entry
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some((name, created))
+        })
+        .collect();
+    if batches.len() <= MAX_CHANGE_SETS {
+        return;
+    }
+    // 新的在前，超出的从最旧的开始删
+    batches.sort_by(|a, b| b.1.cmp(&a.1));
+    for (name, _) in batches.into_iter().skip(MAX_CHANGE_SETS) {
+        let _ = fs::remove_dir_all(root.join(name));
+    }
+}
+
+fn append_change(dir: &Path, entry: &ChangeEntry) -> Result<()> {
+    fs::create_dir_all(dir)?;    let line = serde_json::to_string(entry)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("manifest.jsonl"))?;
+    writeln!(file, "{line}")?;
+    Ok(())
+}
+
+fn read_changes(dir: &Path) -> Vec<ChangeEntry> {
+    let Ok(text) = fs::read_to_string(dir.join("manifest.jsonl")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<ChangeEntry>(line.trim()).ok())
+        .collect()
+}
+
 /// 下载并替换单个 Mod，返回新文件路径。
+/// `batch_id` 不为空时，替换前的旧文件会进入变更集，供 `rollback_updates` 还原。
 pub async fn install_update(
     client: &reqwest::Client,
     cfg: &Config,
@@ -724,6 +827,7 @@ pub async fn install_update(
     file_name: &str,
     old_name: &str,
     expected_sha1: Option<String>,
+    batch_id: Option<String>,
 ) -> Result<String> {
     let dir = instance::content_dir(cfg, version_id, "mods")?;
     fs::create_dir_all(&dir)?;
@@ -747,6 +851,65 @@ pub async fn install_update(
         }
     }
 
+    // 改动前先登记变更集；写入失败就不动旧文件，避免出现无法回滚的半成品
+    let batch_dir = batch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| change_dir(version_id, value))
+        .transpose()?;
+
+    let old_path = if old_name.trim().is_empty() {
+        None
+    } else {
+        safe_file_name(old_name).ok().map(|name| dir.join(name))
+    };
+    let old_exists = old_path.as_ref().map(|path| path.is_file()).unwrap_or(false);
+
+    if let Some(batch) = &batch_dir {
+        fs::create_dir_all(batch)?;
+        // 备份文件不会自动变小：写入新批次前先把更旧的批次清掉
+        if let Some(name) = batch.file_name().and_then(|value| value.to_str()) {
+            prune_change_sets(version_id, name);
+        }
+        // 先登记「新文件名被别的文件占用」的情况：
+        // 回滚是倒序执行，必须让它排在主记录之后还原，否则刚恢复的同名文件会被再删一次
+        if target.is_file() && old_path.as_ref() != Some(&target) {
+            let backup = format!("{}.orig", uuid::Uuid::new_v4());
+            fs::copy(&target, batch.join(&backup))?;
+            append_change(
+                batch,
+                &ChangeEntry {
+                    old_name: file_name.clone(),
+                    new_name: String::new(),
+                    backup,
+                },
+            )?;
+        }
+        if old_exists {
+            let path = old_path.as_ref().unwrap();
+            let backup = format!("{}.orig", uuid::Uuid::new_v4());
+            fs::copy(path, batch.join(&backup))?;
+            append_change(
+                batch,
+                &ChangeEntry {
+                    old_name: old_name.trim().to_string(),
+                    new_name: file_name.clone(),
+                    backup,
+                },
+            )?;
+        } else {
+            append_change(
+                batch,
+                &ChangeEntry {
+                    old_name: String::new(),
+                    new_name: file_name.clone(),
+                    backup: String::new(),
+                },
+            )?;
+        }
+    }
+
     if target.exists() {
         fs::remove_file(&target).context("删除旧文件失败，游戏可能正在运行")?;
     }
@@ -764,10 +927,158 @@ pub async fn install_update(
     Ok(target.to_string_lossy().to_string())
 }
 
+/// 回滚某个批次：删除新文件、还原旧文件，返回还原的文件数。
+pub fn rollback_updates(cfg: &Config, version_id: &str, batch_id: &str) -> Result<usize> {
+    let dir = change_dir(version_id, batch_id)?;
+    let entries = read_changes(&dir);
+    if entries.is_empty() {
+        bail!("没有找到这次更新的变更集");
+    }
+    let mods = instance::game_dir(cfg, version_id).join("mods");
+    let restored = apply_rollback(&mods, &dir, &entries)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(restored)
+}
+
+fn apply_rollback(mods: &Path, dir: &Path, entries: &[ChangeEntry]) -> Result<usize> {
+    let mut restored = 0usize;
+    let mut problems: Vec<String> = Vec::new();
+    // 倒序还原：同一批次里后一次改动先撤销
+    for entry in entries.iter().rev() {
+        if !entry.new_name.is_empty() {
+            if let Ok(name) = safe_file_name(&entry.new_name) {
+                let target = mods.join(&name);
+                if target.exists() {
+                    // 删不掉（游戏占用 / 权限）时不能接着把旧备份拷进来，
+                    // 否则 mods 里会同时躺着新旧两个同名 jar，下次启动报重复
+                    if let Err(err) = fs::remove_file(&target) {
+                        problems.push(format!("无法删除 {name}：{err}"));
+                        continue;
+                    }
+                }
+            }
+        }
+        if !entry.backup.is_empty() && !entry.old_name.is_empty() {
+            if let Ok(name) = safe_file_name(&entry.old_name) {
+                if let Err(err) = fs::copy(dir.join(&entry.backup), mods.join(name)) {
+                    problems.push(format!("无法还原 {}：{err}", entry.old_name));
+                    continue;
+                }
+                restored += 1;
+            }
+        }
+    }
+    if !problems.is_empty() {
+        // 变更集保留在原地，用户排除占用后可以再点一次回滚
+        bail!("回滚未完成：{}", problems.join("；"));
+    }
+    Ok(restored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn rollback_restores_old_file_and_removes_new() {
+        let root = std::env::temp_dir().join(format!("docl-modrollback-{}", uuid::Uuid::new_v4()));
+        let mods = root.join("mods");
+        let change = root.join("change");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&change).unwrap();
+        std::fs::write(mods.join("demo-2.0.jar"), b"new").unwrap();
+        std::fs::write(change.join("0.orig"), b"old").unwrap();
+        let entries = vec![ChangeEntry {
+            old_name: "demo-1.0.jar".into(),
+            new_name: "demo-2.0.jar".into(),
+            backup: "0.orig".into(),
+        }];
+
+        let restored = apply_rollback(&mods, &change, &entries).unwrap();
+        assert_eq!(restored, 1);
+        assert!(!mods.join("demo-2.0.jar").exists());
+        assert_eq!(std::fs::read(mods.join("demo-1.0.jar")).unwrap(), b"old");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 新旧同名文件删不掉时（游戏占用 / 权限）不能继续拷旧备份进来，
+    /// 否则 mods 里会同时躺着两份同名 jar，下次启动直接报重复
+    #[test]
+    fn rollback_fails_loudly_when_new_file_is_locked() {
+        let root = std::env::temp_dir().join(format!("docl-modrollback-{}", uuid::Uuid::new_v4()));
+        let mods = root.join("mods");
+        let change = root.join("change");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&change).unwrap();
+        // 用同名目录代替文件：remove_file 会失败，模拟「文件被占用删不掉」
+        std::fs::create_dir_all(mods.join("demo-2.0.jar")).unwrap();
+        std::fs::write(change.join("0.orig"), b"old").unwrap();
+        let entries = vec![ChangeEntry {
+            old_name: "demo-1.0.jar".into(),
+            new_name: "demo-2.0.jar".into(),
+            backup: "0.orig".into(),
+        }];
+
+        let err = apply_rollback(&mods, &change, &entries)
+            .err()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("回滚未完成"), "unexpected: {err}");
+        assert!(!mods.join("demo-1.0.jar").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn rollback_removes_added_mod_without_backup() {        let root = std::env::temp_dir().join(format!("docl-modrollback-{}", uuid::Uuid::new_v4()));
+        let mods = root.join("mods");
+        let change = root.join("change");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&change).unwrap();
+        std::fs::write(mods.join("added.jar"), b"new").unwrap();
+        let entries = vec![ChangeEntry {
+            old_name: String::new(),
+            new_name: "added.jar".into(),
+            backup: String::new(),
+        }];
+
+        let restored = apply_rollback(&mods, &change, &entries).unwrap();
+        assert_eq!(restored, 0);
+        assert!(!mods.join("added.jar").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn rollback_handles_name_collision_in_reverse_order() {
+        let root = std::env::temp_dir().join(format!("docl-modrollback-{}", uuid::Uuid::new_v4()));
+        let mods = root.join("mods");
+        let change = root.join("change");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&change).unwrap();
+        // 更新后：a.jar 变成 b.jar 的内容，原本的 b.jar 被覆盖
+        std::fs::write(mods.join("b.jar"), b"new").unwrap();
+        std::fs::write(change.join("0.orig"), b"old-b").unwrap();
+        std::fs::write(change.join("1.orig"), b"old-a").unwrap();
+        // 与 install_update 一致：占用记录在前，主记录在后
+        let entries = vec![
+            ChangeEntry {
+                old_name: "b.jar".into(),
+                new_name: String::new(),
+                backup: "0.orig".into(),
+            },
+            ChangeEntry {
+                old_name: "a.jar".into(),
+                new_name: "b.jar".into(),
+                backup: "1.orig".into(),
+            },
+        ];
+
+        let restored = apply_rollback(&mods, &change, &entries).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(std::fs::read(mods.join("a.jar")).unwrap(), b"old-a");
+        assert_eq!(std::fs::read(mods.join("b.jar")).unwrap(), b"old-b");
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn parses_forge_mods_toml() {

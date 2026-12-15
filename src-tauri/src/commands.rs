@@ -28,7 +28,9 @@ use crate::ping::{self, ServerPingResult};
 use crate::profile;
 use crate::repair;
 use crate::server;
+use crate::serverplugins;
 use crate::saves;
+use crate::schematics;
 use crate::world_edit;
 use crate::skins;
 use crate::system;
@@ -1008,6 +1010,190 @@ pub fn instance_import_files(
     instance::import_paths(&cfg, &version_id, &kind, &paths).map_err(err)
 }
 
+/// 投影目录列表：带 litematic 元数据，subdir 为空表示根目录。
+#[tauri::command]
+pub async fn schematics_list(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+) -> CmdResult<Vec<schematics::SchematicEntry>> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 解析 litematic 需要读文件，放到阻塞线程池
+    tokio::task::spawn_blocking(move || schematics::list(&cfg, &version_id, &subdir))
+        .await
+        .map_err(|e| format!("读取投影列表失败：{e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn schematics_mkdir(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    schematics::create_folder(&cfg, &version_id, &subdir, &name).map_err(err)
+}
+
+#[tauri::command]
+pub fn schematics_rename(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+    new_name: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    schematics::rename(&cfg, &version_id, &subdir, &name, &new_name).map_err(err)
+}
+
+#[tauri::command]
+pub fn schematics_move(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    names: Vec<String>,
+    target: String,
+) -> CmdResult<u32> {
+    let cfg = state.config.lock().unwrap().clone();
+    schematics::move_entries(&cfg, &version_id, &subdir, &names, &target).map_err(err)
+}
+
+#[tauri::command]
+pub fn schematics_delete(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    schematics::delete(&cfg, &version_id, &subdir, &name).map_err(err)
+}
+
+#[tauri::command]
+pub async fn schematics_import(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    paths: Vec<String>,
+) -> CmdResult<u32> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::import(&cfg, &version_id, &subdir, &paths))
+        .await
+        .map_err(|e| format!("导入投影失败：{e}"))?
+        .map_err(err)
+}
+
+/// litematic 内嵌预览图，返回 data URL。
+#[tauri::command]
+pub async fn schematics_preview(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+) -> CmdResult<Option<String>> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::preview(&cfg, &version_id, &subdir, &name))
+        .await
+        .map_err(|e| format!("读取投影预览失败：{e}"))?
+        .map_err(err)
+}
+
+/// 投影材料清单。
+#[tauri::command]
+pub async fn schematics_materials(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+) -> CmdResult<schematics::SchematicMaterials> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::materials(&cfg, &version_id, &subdir, &name))
+        .await
+        .map_err(|e| format!("读取投影材料失败：{e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn schematics_export_materials(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+    target: String,
+) -> CmdResult<u32> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || {
+        schematics::export_materials(&cfg, &version_id, &subdir, &name, &target)
+    })
+    .await
+    .map_err(|e| format!("导出材料清单失败：{e}"))?
+    .map_err(err)
+}
+
+/// 3D 预览场景：抽稀并剔除内部方块后的方块列表。
+#[tauri::command]
+pub async fn schematics_scene(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+    name: String,
+) -> CmdResult<schematics::SchematicScene> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::scene(&cfg, &version_id, &subdir, &name))
+        .await
+        .map_err(|e| format!("生成 3D 预览失败：{e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn schematics_duplicates(
+    state: State<'_, AppState>,
+    version_id: String,
+    subdir: String,
+) -> CmdResult<Vec<schematics::DuplicateGroup>> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::duplicates(&cfg, &version_id, &subdir))
+        .await
+        .map_err(|e| format!("检查重复投影失败：{e}"))?
+        .map_err(err)
+}
+
+/// 投影 Mod 的本地版本检测，不联网。
+#[tauri::command]
+pub async fn instance_projection_status(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<schematics::ProjectionModStatus> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || schematics::projection_mod_status(&cfg, &version_id))
+        .await
+        .map_err(|e| format!("读取投影 Mod 状态失败：{e}"))?
+        .map_err(err)
+}
+
+/// 一键安装 Litematica + MaLiLib，走现有 Modrinth / CurseForge 通道。
+#[tauri::command]
+pub async fn instance_install_projection_mods(    app: AppHandle,
+    state: State<'_, AppState>,
+    version_id: String,
+    job_id: Option<String>,
+) -> CmdResult<Vec<String>> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "正在安装投影 Mod…");
+    let result = schematics::install_projection_mods(
+        &app,
+        &state.client,
+        &cfg,
+        &version_id,
+        progress.clone(),
+    )
+    .await;
+    finish_job(&state, &app, &progress);
+    result.map_err(err)
+}
+
 #[tauri::command]
 pub fn drop_inspect(paths: Vec<String>) -> Vec<crate::dropzone::DroppedItem> {
     crate::dropzone::inspect(&paths)
@@ -1403,6 +1589,44 @@ pub async fn mod_updates(
         .map_err(err)
 }
 
+/// 只读检查 Mod 依赖、重复与已知冲突。
+#[tauri::command]
+pub async fn instance_mod_check(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<crate::modcheck::ModCheckReport> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 每个 jar 都要开 zip 读元数据，上百个 Mod 时会占住线程好几秒
+    tokio::task::spawn_blocking(move || crate::modcheck::check(&cfg, &version_id))
+        .await
+        .map_err(|e| format!("检查依赖失败：{e}"))?
+        .map_err(err)
+}
+
+/// 按缺失的 Mod ID 一键补装前置。
+#[tauri::command]
+pub async fn instance_install_deps(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version_id: String,
+    ids: Vec<String>,
+    job_id: Option<String>,
+) -> CmdResult<moddeps::DependencyReport> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "正在补装前置…");
+    let report = moddeps::install_requirements(
+        &app,
+        &state.client,
+        &cfg,
+        &version_id,
+        &ids,
+        progress.clone(),
+    )
+    .await;
+    finish_job(&state, &app, &progress);
+    Ok(report)
+}
+
 #[tauri::command]
 pub async fn mod_update_install(
     state: State<'_, AppState>,
@@ -1411,6 +1635,7 @@ pub async fn mod_update_install(
     file_name: String,
     old_name: String,
     sha1: Option<String>,
+    batch_id: Option<String>,
 ) -> CmdResult<String> {
     let cfg = state.config.lock().unwrap().clone();
     update::install_update(
@@ -1421,9 +1646,21 @@ pub async fn mod_update_install(
         &file_name,
         &old_name,
         sha1,
+        batch_id,
     )
     .await
     .map_err(err)
+}
+
+/// 撤销一次批量更新：删除新文件并还原旧文件。
+#[tauri::command]
+pub fn mod_update_rollback(
+    state: State<'_, AppState>,
+    version_id: String,
+    batch_id: String,
+) -> CmdResult<usize> {
+    let cfg = state.config.lock().unwrap().clone();
+    update::rollback_updates(&cfg, &version_id, &batch_id).map_err(err)
 }
 
 #[tauri::command]
@@ -1550,6 +1787,80 @@ pub async fn modpack_download(
 #[tauri::command]
 pub fn modpack_temp_remove(path: String) -> CmdResult<()> {
     modpack::temp_remove(&path).map_err(err)
+}
+
+/// 解析任意 http(s) 链接：文件名、大小、是否支持 Range，不做任何下载。
+#[tauri::command]
+pub async fn link_probe(
+    state: State<'_, AppState>,
+    url: String,
+    version_id: Option<String>,
+) -> CmdResult<crate::linkdl::LinkMeta> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::linkdl::probe(
+        &state.client,
+        &cfg,
+        version_id.as_deref(),
+        &url,
+    )
+    .await
+    .map_err(err)
+}
+
+/// 通用链接下载：单连接或多连接分块，失败自动回退。
+#[tauri::command]
+pub async fn link_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    file_name: Option<String>,
+    dir: Option<String>,
+    sha1: Option<String>,
+    job_id: Option<String>,
+    version_id: Option<String>,
+) -> CmdResult<crate::linkdl::LinkResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "link", "准备下载…");
+
+    let result = crate::linkdl::download(
+        &app,
+        &state.client,
+        &cfg,
+        version_id.as_deref(),
+        &url,
+        file_name.as_deref(),
+        dir.as_deref(),
+        sha1.as_deref(),
+        progress.clone(),
+    )
+    .await;
+
+    finish_job(&state, &app, &progress);
+    result.map_err(err)
+}
+
+/// BT / 磁力下载：只落盘，不自动安装。需要先在设置里启用 BT 下载。
+#[tauri::command]
+pub async fn torrent_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    dir: Option<String>,
+    job_id: Option<String>,
+) -> CmdResult<crate::torrent::TorrentResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "bt", "准备 BT 下载…");
+    let result = crate::torrent::download(
+        &app,
+        &state.client,
+        &cfg,
+        &url,
+        dir.as_deref(),
+        progress.clone(),
+    )
+    .await;
+    finish_job(&state, &app, &progress);
+    result.map_err(err)
 }
 
 #[tauri::command]
@@ -3264,6 +3575,13 @@ pub fn lan_rooms() -> lan::LanView {
     lan::rooms()
 }
 
+/// 加入局域网房间前的最小连通性探测（只做 TCP 建连，不做状态握手）。
+#[tauri::command]
+pub async fn lan_probe(address: String) -> CmdResult<()> {
+    let target = lan::parse_address(&address).map_err(err)?;
+    lan::probe(&target, 1800).await.map_err(err)
+}
+
 #[tauri::command]
 pub fn server_versions(state: State<'_, AppState>) -> Vec<server::ServerVersionOption> {
     let cfg = state.config.lock().unwrap().clone();
@@ -3347,6 +3665,127 @@ pub fn server_stop() -> CmdResult<()> {
 pub fn server_diagnostic(state: State<'_, AppState>) -> CmdResult<String> {
     let cfg = state.config.lock().unwrap().clone();
     server::diagnostic(&cfg).map_err(err)
+}
+
+/// 立即备份服务端世界；运行中备份会在结果里标注可能不一致。
+#[tauri::command]
+pub async fn server_backup_now(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<server::ServerBackup> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 世界可能有几个 GB，压缩放到阻塞线程池
+    tokio::task::spawn_blocking(move || server::backup_now(&cfg, &version_id))
+        .await
+        .map_err(|e| format!("备份服务端失败：{e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn server_backups(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<Vec<server::ServerBackup>> {
+    let cfg = state.config.lock().unwrap().clone();
+    Ok(server::backups(&cfg, &version_id))
+}
+
+#[tauri::command]
+pub fn server_backup_delete(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    server::delete_backup(&cfg, &version_id, &path).map_err(err)
+}
+
+/// 对比客户端实例与服务端 mods；只列差异，不阻止进入游戏。
+#[tauri::command]
+pub async fn server_mod_check(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<server::ServerModCheck> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 逐个 jar 算 SHA-1，放阻塞线程池避免卡住界面
+    tokio::task::spawn_blocking(move || server::mod_check(&cfg, &version_id))
+        .await
+        .map_err(|e| format!("校验 Mod 失败：{e}"))?
+        .map_err(err)
+}
+
+/// 服务端 plugins 目录列表。
+#[tauri::command]
+pub async fn server_plugins(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<Vec<serverplugins::ServerPlugin>> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 每个插件都要读 jar 元数据，放阻塞线程池
+    tokio::task::spawn_blocking(move || serverplugins::list(&cfg, &version_id))
+        .await
+        .map_err(|e| format!("读取插件列表失败：{e}"))?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn server_plugin_toggle(
+    state: State<'_, AppState>,
+    version_id: String,
+    file: String,
+    enabled: bool,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    serverplugins::set_enabled(&cfg, &version_id, &file, enabled).map_err(err)
+}
+
+#[tauri::command]
+pub fn server_plugin_remove(
+    state: State<'_, AppState>,
+    version_id: String,
+    file: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    serverplugins::remove(&cfg, &version_id, &file).map_err(err)
+}
+
+#[tauri::command]
+pub async fn server_plugin_import(
+    state: State<'_, AppState>,
+    version_id: String,
+    paths: Vec<String>,
+) -> CmdResult<u32> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || serverplugins::import(&cfg, &version_id, &paths))
+        .await
+        .map_err(|e| format!("导入插件失败：{e}"))?
+        .map_err(err)
+}
+
+/// 通过 Modrinth 文件哈希检查插件更新；未收录的插件会列在 unmatched 里。
+#[tauri::command]
+pub async fn server_plugins_updates(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> CmdResult<serverplugins::PluginUpdateReport> {
+    let cfg = state.config.lock().unwrap().clone();
+    serverplugins::check_updates(&state.client, &cfg, &version_id)
+        .await
+        .map_err(err)
+}
+
+/// 把服务端实际加载的 Mod / 配置 / 插件导出为可分发的 zip。
+#[tauri::command]
+pub async fn server_pack_export(
+    state: State<'_, AppState>,
+    version_id: String,
+    target: String,
+) -> CmdResult<server::ServerPackExport> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || server::export_pack(&cfg, &version_id, &target))
+        .await
+        .map_err(|e| format!("导出服务端包失败：{e}"))?
+        .map_err(err)
 }
 
 #[tauri::command]

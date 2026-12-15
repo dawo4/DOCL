@@ -465,10 +465,10 @@ pub fn set_concurrency_limit(limit: usize) {
 }
 
 /// 占住一个全局并发名额；取消时直接返回，交给上层报错
-struct GatePermit;
+pub(crate) struct GatePermit;
 
 impl GatePermit {
-    async fn acquire(progress: &ProgressState) -> Option<Self> {
+    pub(crate) async fn acquire(progress: &ProgressState) -> Option<Self> {
         let gate = global_gate();
         loop {
             if progress.is_cancelled() {
@@ -535,6 +535,11 @@ async fn throttle(bytes: u64) {
         let remain_ms = 1000u64.saturating_sub(elapsed).max(10);
         tokio::time::sleep(Duration::from_millis(remain_ms)).await;
     }
+}
+
+/// 供链接下载等旁路模块复用同一份全局限速配额。
+pub(crate) async fn throttle_bytes(bytes: u64) {
+    throttle(bytes).await;
 }
 
 /// 镜像速度下限（字节/秒）：低于它在探测窗口后判定源不合格并换源，PCL 同样用 256 KB/s

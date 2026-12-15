@@ -84,6 +84,8 @@ pub struct ModImportOutcome {
 struct Requirement {
     id: String,
     mandatory: bool,
+    /// 依赖声明的版本约束；多个约束用 ` || ` 连接
+    range: Option<String>,
 }
 
 fn zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
@@ -97,16 +99,28 @@ fn zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
     }
 }
 
-/// fabric.mod.json 里的版本约束可以是字符串，也可以是字符串数组。
-fn json_ranges(value: &serde_json::Value) -> bool {
+/// fabric.mod.json 里的版本约束可以是字符串，也可以是字符串数组（数组表示多选一）。
+fn json_range(value: &serde_json::Value) -> Option<String> {
     match value {
-        serde_json::Value::String(_) => true,
-        serde_json::Value::Array(items) => items.iter().all(|item| item.is_string()),
-        _ => false,
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(str::to_string)
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" || "))
+        }
+        _ => None,
     }
 }
 
-fn push_requirement(list: &mut Vec<Requirement>, id: &str, mandatory: bool) {
+fn push_requirement(
+    list: &mut Vec<Requirement>,
+    id: &str,
+    mandatory: bool,
+    range: Option<String>,
+) {
     let id = id.trim().to_lowercase();
     if id.is_empty() || !mandatory {
         return;
@@ -121,7 +135,11 @@ fn push_requirement(list: &mut Vec<Requirement>, id: &str, mandatory: bool) {
     if list.iter().any(|item| item.id == id) {
         return;
     }
-    list.push(Requirement { id, mandatory });
+    list.push(Requirement {
+        id,
+        mandatory,
+        range: range.filter(|value| !value.trim().is_empty()),
+    });
 }
 
 fn parse_fabric(text: &str, list: &mut Vec<Requirement>) {
@@ -132,9 +150,7 @@ fn parse_fabric(text: &str, list: &mut Vec<Requirement>) {
         return;
     };
     for (id, range) in depends {
-        if json_ranges(range) {
-            push_requirement(list, id, true);
-        }
+        push_requirement(list, id, true, json_range(range));
     }
 }
 
@@ -151,7 +167,7 @@ fn parse_quilt(text: &str, list: &mut Vec<Requirement>) {
     };
     for item in depends {
         if let Some(id) = item.as_str() {
-            push_requirement(list, id, true);
+            push_requirement(list, id, true, None);
         } else if let Some(object) = item.as_object() {
             let id = object.get("id").and_then(|value| value.as_str());
             let optional = object
@@ -159,7 +175,7 @@ fn parse_quilt(text: &str, list: &mut Vec<Requirement>) {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
             if let Some(id) = id {
-                push_requirement(list, id, !optional);
+                push_requirement(list, id, !optional, object.get("versions").and_then(json_range));
             }
         }
     }
@@ -174,11 +190,11 @@ fn toml_field(line: &str, key: &str) -> Option<String> {
 /// mods.toml / neoforge.mods.toml 的前置写在 [[dependencies.<modid>]] 段里。
 fn parse_forge(text: &str, list: &mut Vec<Requirement>) {
     let mut in_section = false;
-    let mut current: Option<(String, bool)> = None;
+    let mut current: Option<(String, bool, Option<String>)> = None;
 
-    fn flush(current: &mut Option<(String, bool)>, list: &mut Vec<Requirement>) {
-        if let Some((id, mandatory)) = current.take() {
-            push_requirement(list, &id, mandatory);
+    fn flush(current: &mut Option<(String, bool, Option<String>)>, list: &mut Vec<Requirement>) {
+        if let Some((id, mandatory, range)) = current.take() {
+            push_requirement(list, &id, mandatory, range);
         }
     }
 
@@ -196,12 +212,23 @@ fn parse_forge(text: &str, list: &mut Vec<Requirement>) {
         if let Some(id) = toml_field(trimmed, "modId") {
             // 新的一段开始，先把上一段收尾
             flush(&mut current, list);
-            current = Some((id, true));
+            current = Some((id, true, None));
             continue;
         }
-        if let Some(value) = toml_field(trimmed, "mandatory") {
-            if let Some((_, mandatory)) = current.as_mut() {
+        if let Some((_, mandatory, range)) = current.as_mut() {
+            if let Some(value) = toml_field(trimmed, "mandatory") {
                 *mandatory = value.eq_ignore_ascii_case("true");
+            }
+            if range.is_none() {
+                if let Some(value) = toml_field(trimmed, "versionRange") {
+                    // Forge 的单个版本号只是「推荐版本」，不构成限制；只保留真正的区间写法
+                    let constrained = value
+                        .chars()
+                        .any(|ch| matches!(ch, '[' | '(' | '>' | '<' | '=' | '~' | '^'));
+                    if constrained || value.trim() == "*" {
+                        *range = Some(value);
+                    }
+                }
             }
         }
     }
@@ -248,11 +275,12 @@ fn read_requirements(path: &Path, loader: &str) -> Vec<Requirement> {
     list
 }
 
-/// jar 里声明的 Mod 元数据：id 与显示名。
+/// jar 里声明的 Mod 元数据：id、显示名与版本。
 /// 显示名用来区分「同一个 id 的不同分支 / 替换版」，例如 Mekalus 与 Oculus。
 struct JarMeta {
     id: String,
     name: Option<String>,
+    version: Option<String>,
 }
 
 fn jar_meta(path: &Path) -> Option<JarMeta> {
@@ -267,26 +295,39 @@ fn jar_meta(path: &Path) -> Option<JarMeta> {
                         .get("name")
                         .and_then(|item| item.as_str())
                         .map(str::to_string),
+                    version: value
+                        .get("version")
+                        .and_then(|item| item.as_str())
+                        .map(str::to_string),
                 });
             }
         }
     }
     if let Some(text) = zip_text(&mut archive, "quilt.mod.json") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(id) = value
-                .get("quilt_loader")
-                .and_then(|item| item.get("id"))
-                .and_then(|item| item.as_str())
-            {
-                return Some(JarMeta {
-                    id: id.to_lowercase(),
-                    name: value
-                        .get("metadata")
-                        .and_then(|item| item.get("name"))
-                        .and_then(|item| item.as_str())
-                        .or_else(|| value.get("name").and_then(|item| item.as_str()))
-                        .map(str::to_string),
-                });
+            if let Some(loader) = value.get("quilt_loader") {
+                if let Some(id) = loader.get("id").and_then(|item| item.as_str()) {
+                    return Some(JarMeta {
+                        id: id.to_lowercase(),
+                        name: loader
+                            .get("metadata")
+                            .and_then(|item| item.get("name"))
+                            .and_then(|item| item.as_str())
+                            .or_else(|| {
+                                value
+                                    .get("metadata")
+                                    .and_then(|item| item.get("name"))
+                                    .and_then(|item| item.as_str())
+                            })
+                            .or_else(|| value.get("name").and_then(|item| item.as_str()))
+                            .map(str::to_string),
+                        version: loader
+                            .get("version")
+                            .and_then(|item| item.as_str())
+                            .map(str::to_string)
+                            .or_else(|| value.get("version").and_then(|item| item.as_str()).map(str::to_string)),
+                    });
+                }
             }
         }
     }
@@ -295,6 +336,7 @@ fn jar_meta(path: &Path) -> Option<JarMeta> {
             let mut in_mods = false;
             let mut id: Option<String> = None;
             let mut display: Option<String> = None;
+            let mut version: Option<String> = None;
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("[[") {
@@ -312,10 +354,17 @@ fn jar_meta(path: &Path) -> Option<JarMeta> {
                     if display.is_none() {
                         display = toml_field(trimmed, "displayName");
                     }
+                    if version.is_none() {
+                        version = toml_field(trimmed, "version");
+                    }
                 }
             }
             if let Some(id) = id {
-                return Some(JarMeta { id, name: display });
+                return Some(JarMeta {
+                    id,
+                    name: display,
+                    version,
+                });
             }
         }
     }
@@ -329,24 +378,79 @@ fn jar_mod_id(path: &Path) -> Option<String> {
 
 /// 已安装模组提供的 ID 集合。
 pub fn installed_ids(mods_dir: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
+    installed_meta(mods_dir)
+        .into_iter()
+        .map(|item| item.id)
+        .collect()
+}
+
+/// 已安装模组的元数据，供依赖检查比对版本。
+#[derive(Debug, Clone, Serialize)]
+pub struct InstalledModInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub file: String,
+}
+
+pub fn installed_meta(mods_dir: &Path) -> Vec<InstalledModInfo> {
+    let mut list = Vec::new();
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
-        return set;
+        return list;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if !name.ends_with(".jar") {
+        let file = entry.file_name().to_string_lossy().to_string();
+        if !file.to_lowercase().ends_with(".jar") {
             continue;
         }
-        if let Some(id) = jar_mod_id(&path) {
-            set.insert(id);
+        if let Some(meta) = jar_meta(&path) {
+            list.push(InstalledModInfo {
+                id: meta.id,
+                name: meta.name,
+                version: meta.version,
+                file,
+            });
         }
     }
-    set
+    list.sort_by(|a, b| a.id.cmp(&b.id).then(a.file.cmp(&b.file)));
+    list
+}
+
+/// jar 声明的必需前置（含版本约束），供依赖检查使用。
+#[derive(Debug, Clone)]
+pub struct DeclaredDependency {
+    pub id: String,
+    pub range: Option<String>,
+    pub required_by: String,
+}
+
+pub fn declared_dependencies(mods_dir: &Path, loader: &str) -> Vec<DeclaredDependency> {
+    let mut list = Vec::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return list;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file = entry.file_name().to_string_lossy().to_string();
+        if !file.to_lowercase().ends_with(".jar") {
+            continue;
+        }
+        for requirement in read_requirements(&path, loader) {
+            list.push(DeclaredDependency {
+                id: requirement.id,
+                range: requirement.range,
+                required_by: file.clone(),
+            });
+        }
+    }
+    list
 }
 
 /// 同一个 mod id 装了多份的详情。

@@ -539,7 +539,8 @@ fn jar_readable(path: &Path) -> bool {
 
 /// LWJGL2 的库坐标；Prism 用 org.lwjgl3 组件替换后，旧库必须从 classpath 移掉，
 /// 否则同一批 org.lwjgl 类会重复。
-fn is_lwjgl2(name: &str) -> bool {    let lower = name.to_ascii_lowercase();
+fn is_lwjgl2(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     lower.starts_with("org.lwjgl.lwjgl:")
         || (lower.starts_with("org.lwjgl:")
             && lower
@@ -972,8 +973,13 @@ fn component_supported(loader: &str, source: &str) -> bool {
         "" | "vanilla" => true,
         "forge" | "neoforge" | "fabric" | "quilt" | "liteloader" => true,
         "cleanroom" => source == "bundle",
-        // 包内自带的其他补丁（lwjgl3ify 的 forgepatches / launchargs 等）会在导入时合并
-        _ => source == "bundle",
+        // 包内自带、只需合并 patches/*.json 的组件（GTNH 的 lwjgl3ify forgepatches /
+        // launchargs、LWJGL 与 Minecraft 本体）没有「安装」动作，但要按名字逐个列出。
+        // 以前这里是 `_ => source == "bundle"`，会把 OptiFine 这类「包里有 patch、
+        // 但 DOCL 没有合并逻辑」的组件一起静默掉，用户只会看到导入成功后启动失败。
+        "minecraft" | "lwjgl" | "lwjgl2" | "lwjgl3" | "lwjgl3ify" | "forgepatches"
+        | "launchargs" => source == "bundle",
+        _ => false,
     }
 }
 
@@ -1291,16 +1297,20 @@ pub async fn import(
                 }
             }
             other => {
-                // Prism 的辅助补丁组件（lwjgl3ify 的 forgepatches / launchargs、
-                // org.lwjgl3 等）不是可安装的加载器：它们的补丁会由 read_patch_plan
-                // 合并进实例清单，包内自带时直接略过，不再报「暂不支持，已跳过」。
-                if component.source == "bundle" {
+                // 包内自带的补丁组件（GTNH 的 forgepatches / launchargs 等）不是加载器：
+                // 它们的 patches/*.json 会在后面由 read_patch_plan 合并成启动清单，
+                // 这里只是没有「安装」动作，不该提示暂不支持。
+                if component_supported(other, &component.source) {
                     continue;
                 }
-                warnings.push(format!(
-                    "{} 暂不支持，已跳过",
-                    install::loader_display_name(other)
-                ));
+                let label = install::loader_display_name(other);
+                if component.source == "bundle" {
+                    // 补丁就在包里，但启动器没有对应的合并逻辑：必须说出来，
+                    // 否则用户只会看到「导入成功」然后启动失败
+                    warnings.push(format!("{label} 的补丁未合并，可能无法启动"));
+                } else {
+                    warnings.push(format!("{label} 暂不支持，已跳过"));
+                }
             }
         }
     }
@@ -1906,6 +1916,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
     }
 
+    /// GTNH 2.9.2 这类包：forgepatches 组件只提供 JVM 参数与本地库（RFB 在
+    /// lwjgl3ify-<版本>-forgePatches.jar 里），launchargs 只改主类。
+    /// 导入时要合并进启动清单，并让本地库进入 classpath。
+    #[test]
+    fn merges_gtnh_style_local_patch_library_and_main_class() {
+        use std::io::Write;
+
+        let root = temp_dir("gtnh");
+        let zip_path = root.join("pack.zip");
+        let options = zip::write::SimpleFileOptions::default();
+
+        // 包内的本地库：一个只含 RFB 类的小 jar
+        let mut jar_bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut jar_bytes));
+            writer
+                .start_file(
+                    "com/gtnewhorizons/retrofuturabootstrap/RfbSystemClassLoader.class",
+                    options,
+                )
+                .unwrap();
+            writer.write_all(b"class").unwrap();
+            writer.finish().unwrap();
+        }
+
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let mut put = |name: &str, data: &[u8]| {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data).unwrap();
+            };
+            put(
+                "Pack/mmc-pack.json",
+                br#"{"formatVersion":1,"components":[
+                    {"uid":"net.minecraft","version":"1.7.10"},
+                    {"uid":"me.eigenraven.lwjgl3ify.forgepatches"},
+                    {"uid":"net.minecraftforge","version":"10.13.4.1614"},
+                    {"uid":"me.eigenraven.lwjgl3ify.launchargs"}
+                ]}"#,
+            );
+            put(
+                "Pack/patches/me.eigenraven.lwjgl3ify.forgepatches.json",
+                br#"{"formatVersion":1,"uid":"me.eigenraven.lwjgl3ify.forgepatches",
+                    "version":"3.1.0","order":3,
+                    "+jvmArgs":["-Djava.system.class.loader=com.gtnewhorizons.retrofuturabootstrap.RfbSystemClassLoader"],
+                    "libraries":[{"name":"com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches","MMC-hint":"local"}]}"#,
+            );
+            put(
+                "Pack/patches/me.eigenraven.lwjgl3ify.launchargs.json",
+                br#"{"formatVersion":1,"uid":"me.eigenraven.lwjgl3ify.launchargs",
+                    "version":"3.1.0","order":100,
+                    "mainClass":"com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread"}"#,
+            );
+            put("Pack/libraries/lwjgl3ify-3.1.0-forgePatches.jar", &jar_bytes);
+            zip.finish().unwrap();
+        }
+
+        let source = Source::open(zip_path.to_str().unwrap()).unwrap();
+        let plan = read_patch_plan(&source);
+        assert_eq!(
+            plan.main_class.as_deref(),
+            Some("com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread")
+        );
+        assert!(plan
+            .jvm_args
+            .iter()
+            .any(|arg| arg.contains("java.system.class.loader")));
+        assert_eq!(
+            plan.local_libraries,
+            vec!["com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches"]
+        );
+        assert_eq!(
+            source
+                .read("libraries/lwjgl3ify-3.1.0-forgePatches.jar")
+                .unwrap()
+                .map(|data| data.len()),
+            Some(jar_bytes.len())
+        );
+
+        // 合并后的库进入 classpath，且能扫到 RFB 类（启动前的防呆依赖这个结果）
+        let libraries: Vec<crate::models::Library> = plan
+            .libraries
+            .iter()
+            .filter_map(|value| serde_json::from_value(value.clone()).ok())
+            .collect();
+        let detail: crate::models::VersionDetail = serde_json::from_value(serde_json::json!({
+            "id": "probe",
+            "libraries": libraries,
+        }))
+        .unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let paths = crate::install::library_file_paths(&cfg, &detail);
+        assert!(paths
+            .iter()
+            .any(|path| path.to_string_lossy().contains("forgePatches")));
+
+        // 模拟导入时把本地库落到 classpath 位置
+        let dest = paths
+            .iter()
+            .find(|path| path.to_string_lossy().contains("forgePatches"))
+            .unwrap()
+            .clone();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &jar_bytes).unwrap();
+        assert!(crate::install::classpath_contains_class(
+            &paths,
+            "com.gtnewhorizons.retrofuturabootstrap.RfbSystemClassLoader"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 实例目录名只留 ASCII，中文只进 display_name
     #[test]
     fn slugify_drops_non_ascii_for_directories() {
@@ -1962,6 +2085,8 @@ mod tests {
         // 包内自带的辅助补丁会合并，不再当成「不支持的加载器」告警
         assert!(component_supported("forgepatches", "bundle"));
         assert!(!component_supported("forgepatches", "missing"));
+        // 包里有补丁、但启动器没有对应合并逻辑的组件不能静默：必须走告警分支
+        assert!(!component_supported("optifine", "bundle"));
     }
 
     /// 补丁按 order 叠加：主类取最后一条，库/参数累加，Java 要求取最小值

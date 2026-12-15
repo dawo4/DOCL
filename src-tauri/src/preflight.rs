@@ -166,15 +166,16 @@ pub fn check(cfg: &Config, version_id: &str) -> PreflightReport {
     }
 
     // 3. 启动库
+    let library_paths = install::library_file_paths(cfg, &merged.detail);
     let mut missing = 0usize;
     let mut first_missing: Option<std::path::PathBuf> = None;
-    for path in install::library_file_paths(cfg, &merged.detail) {
-        if file_ready(&path) {
+    for path in &library_paths {
+        if file_ready(path) {
             continue;
         }
         missing += 1;
         if first_missing.is_none() {
-            first_missing = Some(path);
+            first_missing = Some(path.clone());
         }
     }
     if missing > 0 {
@@ -191,7 +192,27 @@ pub fn check(cfg: &Config, version_id: &str) -> PreflightReport {
         );
     }
 
-    // 4. Mod 重复：同一个 mod id 装了多份，加载器会直接报 DuplicateModsFoundException。
+    // 4. 自定义系统类加载器（GTNH 的 RFB）：jar 不在 classpath 时 JVM 初始化就会失败。
+    //    口径必须与 launch 一致：用合并后的 java_args（含全局 / 实例）加版本 JSON 的
+    //    arguments.jvm，否则会出现自检通过、点启动才被 launch 拦下的情况。
+    let mut loader_args: Vec<String> =
+        crate::launch::split_args(&crate::launch::normalized_java_args(&cfg.java_args));
+    loader_args.extend(crate::launch::profile_jvm_args(&merged.detail));
+    if let Some(class) = install::system_class_loader_from_args(loader_args) {
+        let classpath = install::merged_classpath_entries(cfg, &merged.detail, merged.jar_id.as_deref());
+        if !install::classpath_contains_class(&classpath, &class) {
+            push(
+                &mut issues,
+                "system-class-loader",
+                "缺少自定义系统类加载器",
+                install::system_class_loader_error(&class),
+                true,
+                false,
+            );
+        }
+    }
+
+    // 5. Mod 重复：同一个 mod id 装了多份，加载器会直接报 DuplicateModsFoundException。
     //    同名不同分支（例如 Oculus 与 Mekalus）不能盲目只留一份，单独给手动提示。
     let duplicates = moddeps::duplicate_mods(&game_dir.join("mods"));
     if !duplicates.is_empty() {

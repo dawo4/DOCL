@@ -87,6 +87,13 @@ const form = reactive<Config>({
   source_curseforge: "auto",
   concurrency: 16,
   speed_limit: 0,
+  link_download_dir: "",
+  link_smart_detect: false,
+  link_segments: 4,
+  link_max_size_mb: 0,
+  link_domain_blacklist: "",
+  bt_enabled: false,
+  bt_download_dir: "",
   animations: true,
   version_isolation: true,
   selected_version: null,
@@ -174,6 +181,13 @@ const autoSaveKeys: (keyof Config)[] = [
   "source_curseforge",
   "concurrency",
   "speed_limit",
+  "link_download_dir",
+  "link_smart_detect",
+  "link_segments",
+  "link_max_size_mb",
+  "link_domain_blacklist",
+  "bt_enabled",
+  "bt_download_dir",
   "version_isolation",
   "window_vibrancy",
   "mcmod_names",
@@ -949,6 +963,7 @@ function normalizeSources(config: Config) {
 }
 
 /* ---------- 下载源测速 ---------- */
+
 const probes = ref<SourceProbe[]>([]);
 const probeBusy = ref(false);
 
@@ -2378,7 +2393,7 @@ async function removeJava(path: string, source: string) {
     >
       <div class="group-head">
         <div class="group-titles">
-          <div class="section-title">下载</div>
+          <div class="section-title">下载源与速度</div>
         </div>
         <span class="group-line" />
       </div>
@@ -3569,6 +3584,7 @@ async function removeJava(path: string, source: string) {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  min-width: 0;
 }
 
 .group-line {
@@ -4609,6 +4625,17 @@ async function removeJava(path: string, source: string) {
 }
 
 /* ---------- 下载源测速 ---------- */
+.link-dir {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.link-dir :deep(.input) {
+  flex: 1;
+}
+
 .probe {
   display: flex;
   flex-direction: column;

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, type Favorite, type LoaderOption, type LoaderVersion } from "../api";
 import AppIcon from "../components/AppIcon.vue";
 import DownloadTasks from "../components/DownloadTasks.vue";
+import LinkDownloadDialog from "../components/LinkDownloadDialog.vue";
 import IconButton from "../components/IconButton.vue";
 import LoaderIcon from "../components/LoaderIcon.vue";
 import VersionIcon from "../components/VersionIcon.vue";
@@ -48,6 +49,7 @@ const categories: { value: Category; label: string; icon: string }[] = [
 
 const category = ref<Category>("vanilla");
 const detailId = ref<string | null>(null);
+const linkOpen = ref(false);
 const loaders = ref<LoaderOption[]>([]);
 const loadersLoading = ref(false);
 const expandedLoader = ref<string | null>(null);
@@ -280,6 +282,10 @@ function launchLoader(id: string | null) {
             </div>
           </transition>
         </div>
+        <WoodButton variant="soft" size="sm" @click="linkOpen = true">
+          <AppIcon name="link" :size="14" />
+          链接下载
+        </WoodButton>
         <IconButton
           v-if="category === 'vanilla' && !detailId"
           icon="refresh"
@@ -588,6 +594,8 @@ function launchLoader(id: string | null) {
         </template>
       </div>
     </div>
+
+    <LinkDownloadDialog v-if="linkOpen" @close="linkOpen = false" />
   </div>
 </template>
 

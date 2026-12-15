@@ -262,6 +262,34 @@ fn loader_id(loader: &str) -> Option<&'static str> {
     }
 }
 
+/// 按项目 slug 精确查项目；CF 搜索接口支持 `slug` 参数，比全文搜索可靠。
+pub async fn project_by_slug(
+    client: &reqwest::Client,
+    class_id: i64,
+    slug: &str,
+) -> Result<Option<CfProject>> {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return Ok(None);
+    }
+    let mut url = reqwest::Url::parse(&format!("{BASE}/mods/search"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("gameId", "432")
+            .append_pair("classId", &class_id.to_string())
+            .append_pair("slug", slug)
+            .append_pair("pageSize", "10");
+    }
+    let response: CfSearchResponse =
+        get_json_api(client, &relative_path(url.as_str()), true).await?;
+    Ok(response
+        .data
+        .into_iter()
+        .map(to_project)
+        .find(|item| item.slug.eq_ignore_ascii_case(slug)))
+}
+
 pub async fn search(
     client: &reqwest::Client,
     class_id: i64,
@@ -272,8 +300,7 @@ pub async fn search(
     index: u32,
     page_size: u32,
     sort_field: u32,
-) -> Result<CfSearchResult> {
-    let mut url = reqwest::Url::parse(&format!("{BASE}/mods/search"))?;
+) -> Result<CfSearchResult> {    let mut url = reqwest::Url::parse(&format!("{BASE}/mods/search"))?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs
@@ -311,8 +338,7 @@ pub async fn search(
     })
 }
 
-fn to_project(project: CfMod) -> CfProject {
-    let links = project.links.unwrap_or_default();
+fn to_project(project: CfMod) -> CfProject {    let links = project.links.unwrap_or_default();
     // CF 模组的网页路径是 mc-mods，mods 路径会 404；其余分类由 websiteUrl 官方地址兜底
     let website_url = if links.website_url.is_empty() {
         format!("https://www.curseforge.com/minecraft/mc-mods/{}", project.slug)

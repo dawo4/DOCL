@@ -2106,6 +2106,49 @@ pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// 从 JVM 参数里取 `-Djava.system.class.loader=` 指定的类名。
+pub(crate) fn system_class_loader_from_args(args: impl IntoIterator<Item = String>) -> Option<String> {
+    args.into_iter().find_map(|arg| {
+        arg.strip_prefix("-Djava.system.class.loader=")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// classpath 里是否真的存在这个类：逐个 jar 查中央目录，目录形式的 classpath 直接看文件。
+pub(crate) fn classpath_contains_class(entries: &[PathBuf], class: &str) -> bool {
+    let entry = format!("{}.class", class.replace('.', "/"));
+    for path in entries {
+        if path.is_dir() {
+            if path.join(&entry).is_file() {
+                return true;
+            }
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        if archive.by_name(&entry).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 自定义系统类加载器缺失时的说明：GTNH 的 RFB 就属于这种情况。
+pub(crate) fn system_class_loader_error(class: &str) -> String {
+    format!(
+        "启动参数要求系统类加载器 {class}，但 classpath 里没有任何 jar 提供它。\n\
+         这通常是 Prism / GTNH 实例缺少包内自带的本地库（libraries/lwjgl3ify-*-forgePatches.jar）。\n\
+         请用 1.7.9 或更新版本重新导入整合包；已经导入过的旧实例请删除后重新导入。\n\
+         手动修复：把整合包里的 lwjgl3ify-*-forgePatches.jar 放到 \
+         <游戏目录>/libraries/com/github/GTNewHorizons/lwjgl3ify/<版本>/ 下。"
+    )
+}
+
 pub fn library_file_paths(cfg: &Config, detail: &VersionDetail) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut versions: Vec<Option<String>> = Vec::new();
@@ -5468,4 +5511,52 @@ fn remove_pristine_loader_dir(cfg: &Config, version_id: &str) {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod loader_guard_tests {
+    use super::{classpath_contains_class, system_class_loader_from_args};
+    use std::io::Write;
+
+    #[test]
+    fn reads_system_class_loader_argument() {
+        let args = vec![
+            "-Xmx4G".to_string(),
+            "-Djava.system.class.loader=com.example.Boot".to_string(),
+        ];
+        assert_eq!(
+            system_class_loader_from_args(args).as_deref(),
+            Some("com.example.Boot")
+        );
+        assert!(system_class_loader_from_args(Vec::<String>::new()).is_none());
+        assert!(system_class_loader_from_args(vec![
+            "-Djava.system.class.loader=  ".to_string()
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn finds_class_inside_classpath_jar() {
+        let dir = std::env::temp_dir().join(format!("docl-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("probe.jar");
+        {
+            let file = std::fs::File::create(&jar).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "com/example/Boot.class",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"class").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(classpath_contains_class(
+            &[jar.clone()],
+            "com.example.Boot"
+        ));
+        assert!(!classpath_contains_class(&[jar], "com.example.Missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

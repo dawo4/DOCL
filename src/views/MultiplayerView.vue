@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   api,
   openExternal,
@@ -9,6 +9,10 @@ import {
   type LanView,
   type ServerEntry,
   type ServerPingResult,
+  type ServerBackup,
+  type ServerModCheck,
+  type ServerPlugin,
+  type ServerPluginUpdateReport,
   type ServerSnapshot,
   type ServerVersionOption,
   type TcState,
@@ -78,7 +82,24 @@ const serverForm = reactive({
   eula: false,
   playerName: selectedAccount.value?.name ?? "",
   memory: 0,
+  backupInterval: 0,
+  backupKeep: 5,
+  backupKeepDays: 0,
+  backupBeforeStart: true,
+  autoRestart: true,
 });
+const serverBackups = ref<ServerBackup[]>([]);
+const backupBusy = ref(false);
+const modCheck = ref<ServerModCheck | null>(null);
+const modCheckBusy = ref(false);
+const modCheckOpen = ref(false);
+const pluginsOpen = ref(false);
+const plugins = ref<ServerPlugin[]>([]);
+const pluginsBusy = ref(false);
+const pluginTargetId = ref("");
+const pluginUpdates = ref<ServerPluginUpdateReport | null>(null);
+const pluginUpdateNote = ref("");
+const exportBusy = ref(false);
 /// 控制台输入的本地预检结果：jvm / cjk / unknown，只在输入有问题时显示提示
 const consoleHint = ref<"" | "jvm" | "cjk" | "unknown">("");
 
@@ -175,6 +196,11 @@ const serverVersionOptions = computed(() =>
 
 const selectedServerLoader = computed(
   () => serverVersions.value.find((item) => item.id === serverVersionId.value)?.loader ?? "vanilla"
+);
+
+/// 未开服时按下拉里选中的版本判断是否支持插件
+const formPluginPlatform = computed(() =>
+  ["paper", "spigot", "purpur", "folia", "fabric"].includes(selectedServerLoader.value)
 );
 
 /// 服务端整合包显示导入时记录的名称，普通版本直接显示版本 ID
@@ -591,7 +617,30 @@ async function joinHallRoom(room: HallRoom) {
   await joinTc();
 }
 
-async function join(address: string) {
+/// 局域网房间加入前先探一次端口：连不上就给中文原因，不把玩家直接丢进
+/// Minecraft 的「无法快速进入游戏」英文报错页。
+async function preflightLan(address: string) {
+  try {
+    await api.lanProbe(address);
+    return true;
+  } catch (err) {
+    const reason = String(err);
+    let hint = "两台电脑可能不在同一网段，或任一方的 VPN / 加速器占用了路由。";
+    if (reason.includes("超时")) {
+      hint = "常见原因是房主的 Windows 防火墙拦了这个端口，或热点开了客户端隔离。";
+    } else if (reason.includes("拒绝")) {
+      hint = "房主的世界可能已关闭或换了端口，让房主重新「对局域网开放」后再试。";
+    } else if (reason.includes("不可达") || reason.toLowerCase().includes("unreachable")) {
+      hint = "房主可能拿到的是 169.254.x.x 这类无效地址，或你们被分到了不同网段。";
+    }
+    return await confirm(
+      `连不上 ${address}\n\n${reason}\n\n${hint}\n\n可以先用游戏内「直接连接」输入这个地址排查。仍要启动游戏尝试吗？`,
+      { title: "局域网连接自检", kind: "warning" }
+    );
+  }
+}
+
+async function join(address: string, opts?: { lan?: boolean }) {
   if (joining.value) return;
   if (!versionId.value) {
     notify("请先安装并选择一个游戏版本", "err");
@@ -600,6 +649,7 @@ async function join(address: string) {
   }
   joining.value = address;
   try {
+    if (opts?.lan && !(await preflightLan(address))) return;
     await rememberServer(address);
     await launchServer(address, versionId.value);
   } finally {
@@ -758,6 +808,11 @@ async function startServer() {
       accept_eula: true,
       player_name: serverForm.playerName.trim(),
       memory_mb: serverForm.memory > 0 ? serverForm.memory : undefined,
+      backup_interval_min: Number(serverForm.backupInterval) || 0,
+      backup_keep: Number(serverForm.backupKeep) || 5,
+      backup_keep_days: Number(serverForm.backupKeepDays) || 0,
+      backup_before_start: serverForm.backupBeforeStart,
+      auto_restart: serverForm.autoRestart,
     });
     notify("服务端已启动，正在等待就绪");
   } catch (err) {
@@ -935,6 +990,223 @@ async function copyReport() {
 function openServerDir() {
   if (serverStatus.value?.dir) openFolder(serverStatus.value.dir);
 }
+
+/// 备份与校验都针对当前服务端；停止后也能查看该服务端的备份
+const backupTargetId = computed(
+  () => serverStatus.value?.version_id ?? serverVersionId.value
+);
+
+function formatBackupTime(seconds: number) {
+  if (!seconds) return "";
+  return new Date(seconds * 1000).toLocaleString();
+}
+
+function formatSize(bytes: number) {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function loadServerBackups() {
+  const id = backupTargetId.value;
+  if (!id) {
+    serverBackups.value = [];
+    return;
+  }
+  try {
+    serverBackups.value = await api.serverBackups(id);
+  } catch {
+    serverBackups.value = [];
+  }
+}
+
+async function backupNow() {
+  if (backupBusy.value) return;
+  const id = backupTargetId.value;
+  if (!id) return;
+  backupBusy.value = true;
+  try {
+    const backup = await api.serverBackupNow(id);
+    notify(
+      backup.consistent
+        ? "已备份服务端世界"
+        : "已备份服务端世界（运行中，世界可能处于写入中间状态）"
+    );
+    await loadServerBackups();
+  } catch (err) {
+    notify(`备份失败：${String(err)}`, "err");
+  } finally {
+    backupBusy.value = false;
+  }
+}
+
+async function removeBackup(item: ServerBackup) {
+  const ok = await confirm(
+    `将删除备份「${formatBackupTime(item.created)}」，无法恢复。是否继续？`,
+    { title: "删除备份", kind: "warning" }
+  );
+  if (!ok) return;
+  try {
+    await api.serverBackupDelete(backupTargetId.value, item.path);
+    await loadServerBackups();
+  } catch (err) {
+    notify(`删除备份失败：${String(err)}`, "err");
+  }
+}
+
+/// 对比客户端实例与服务端 mods；只提示差异，不阻止进入游戏
+async function checkServerMods() {
+  if (modCheckBusy.value) return;
+  const id = backupTargetId.value;
+  if (!id) return;
+  modCheckBusy.value = true;
+  try {
+    modCheck.value = await api.serverModCheck(id);
+    modCheckOpen.value = true;
+  } catch (err) {
+    notify(`校验 Mod 失败：${String(err)}`, "err");
+  } finally {
+    modCheckBusy.value = false;
+  }
+}
+
+/// 只有 Bukkit 系与 Fabric 服务端会加载 plugins 目录
+const pluginPlatform = computed(() =>
+  ["paper", "spigot", "purpur", "folia", "fabric"].includes(serverStatus.value?.loader ?? "")
+);
+
+const pluginUpdateMap = computed(() => {
+  const map: Record<string, string> = {};
+  for (const item of pluginUpdates.value?.updates ?? []) map[item.file] = item.latest;
+  return map;
+});
+
+/// 运行中的服务端可能独占 jar，重命名 / 删除容易失败，先要求停止
+const pluginLocked = computed(() => Boolean(serverStatus.value));
+
+async function loadPlugins() {
+  const id = pluginTargetId.value;
+  if (!id) return;
+  pluginsBusy.value = true;
+  try {
+    plugins.value = await api.serverPlugins(id);
+  } catch (err) {
+    plugins.value = [];
+    notify(`读取插件列表失败：${String(err)}`, "err");
+  } finally {
+    pluginsBusy.value = false;
+  }
+}
+
+async function openPlugins() {
+  // 记住打开时的服务端，避免弹层打开后下拉又切到别的版本
+  pluginTargetId.value = backupTargetId.value;
+  pluginsOpen.value = true;
+  pluginUpdates.value = null;
+  pluginUpdateNote.value = "";
+  await loadPlugins();
+}
+
+async function togglePlugin(plugin: ServerPlugin, enabled: boolean) {
+  const id = pluginTargetId.value;
+  if (!id) return;
+  try {
+    await api.serverPluginToggle(id, plugin.file, enabled);
+    pluginUpdates.value = null;
+    await loadPlugins();
+  } catch (err) {
+    notify(`切换插件状态失败：${String(err)}`, "err");
+  }
+}
+
+async function removePlugin(plugin: ServerPlugin) {
+  const id = pluginTargetId.value;
+  if (!id) return;
+  const ok = await confirm(`将删除插件「${plugin.name}」，无法恢复。是否继续？`, {
+    title: "删除插件",
+    kind: "warning",
+  });
+  if (!ok) return;
+  try {
+    await api.serverPluginRemove(id, plugin.file);
+    pluginUpdates.value = null;
+    await loadPlugins();
+  } catch (err) {
+    notify(`删除插件失败：${String(err)}`, "err");
+  }
+}
+
+async function importPlugins() {
+  const id = pluginTargetId.value;
+  if (!id) return;
+  const picked = await openDialog({
+    title: "选择插件 jar",
+    multiple: true,
+    filters: [{ name: "服务端插件", extensions: ["jar"] }],
+  });
+  const paths = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(
+    (item): item is string => typeof item === "string"
+  );
+  if (!paths.length) return;
+  pluginsBusy.value = true;
+  try {
+    const count = await api.serverPluginImport(id, paths);
+    notify(`已导入 ${count} 个插件，重启服务端后生效`);
+    pluginUpdates.value = null;
+    await loadPlugins();
+  } catch (err) {
+    notify(`导入插件失败：${String(err)}`, "err");
+  } finally {
+    pluginsBusy.value = false;
+  }
+}
+
+async function checkPluginUpdates() {
+  const id = pluginTargetId.value;
+  if (!id || pluginsBusy.value) return;
+  pluginsBusy.value = true;
+  pluginUpdateNote.value = "";
+  try {
+    const report = await api.serverPluginsUpdates(id);
+    pluginUpdates.value = report;
+    const parts = [`已检查 ${report.checked} 个`];
+    if (report.updates.length) parts.push(`${report.updates.length} 个可更新`);
+    if (report.unmatched.length) parts.push(`${report.unmatched.length} 个未收录`);
+    if (report.truncated) parts.push(`另有 ${report.truncated} 个本轮未检查`);
+    pluginUpdateNote.value = parts.join(" · ");
+  } catch (err) {
+    notify(`检查插件更新失败：${String(err)}`, "err");
+  } finally {
+    pluginsBusy.value = false;
+  }
+}
+
+async function exportServerPack() {
+  if (exportBusy.value) return;
+  const id = backupTargetId.value;
+  if (!id) return;
+  const label = serverVersionLabel(id).replace(/[<>:"/\\|?*]/g, "-");
+  const target = await saveDialog({
+    title: "导出服务端包",
+    defaultPath: `${label}-server.zip`,
+    filters: [{ name: "服务端包 ZIP", extensions: ["zip"] }],
+  });
+  if (!target) return;
+  exportBusy.value = true;
+  try {
+    const result = await api.serverPackExport(id, target);
+    notify(`已导出 ${result.files} 个文件（${formatSize(result.bytes)}）`);
+  } catch (err) {
+    notify(`导出服务端包失败：${String(err)}`, "err");
+  } finally {
+    exportBusy.value = false;
+  }
+}
+
+watch(
+  () => serverStatus.value?.version_id,
+  () => void loadServerBackups()
+);
 
 async function copyAddress(text: string) {
   try {
@@ -1116,6 +1388,7 @@ watch(tab, (value) => {
   if (value === "server") {
     void loadServerVersions();
     void refreshServer();
+    void loadServerBackups();
   }
   if (value === "room") {
     void syncTc();
@@ -1146,6 +1419,7 @@ onMounted(() => {
   void refreshLan();
   void loadServerVersions();
   void refreshServer();
+  void loadServerBackups();
   timer = window.setInterval(skipWhenHidden(() => void refreshLan()), 2500);
   serverTimer = window.setInterval(skipWhenHidden(() => void refreshServer()), 1500);
 });
@@ -1409,11 +1683,17 @@ onBeforeUnmount(() => {
             <span class="mono">{{ room.address }}</span>
           </span>
           <span class="mp-room__time mono">{{ secondsLabel(room.last_seen) }}</span>
+          <IconButton
+            icon="copy"
+            label="复制地址"
+            :size="28"
+            @click="copyAddress(room.address)"
+          />
           <WoodButton
             variant="primary"
             size="sm"
             :disabled="!!joining"
-            @click="join(room.address)"
+            @click="join(room.address, { lan: true })"
           >
             <AppIcon name="play" :size="12" />
             {{ joining === room.address ? "连接中…" : "加入" }}
@@ -1752,9 +2032,11 @@ onBeforeUnmount(() => {
                 {{
                   serverStatus.attached
                     ? "已接管上次运行的服务端"
-                    : serverStatus.online
-                      ? "服务端已就绪"
-                      : "服务端启动中…"
+                    : serverStatus.restarting
+                      ? "服务端异常退出，等待自动重启…"
+                      : serverStatus.online
+                        ? "服务端已就绪"
+                        : "服务端启动中…"
                 }}
               </div>
             </div>
@@ -1803,6 +2085,60 @@ onBeforeUnmount(() => {
           <span v-else-if="serverStatus.attached" class="mp-badge mp-badge--warn">
             白名单为空
           </span>
+          <span v-if="serverStatus.restarting" class="mp-badge mp-badge--warn">
+            自动重启中
+          </span>
+        </div>
+
+        <div class="mp-ops">
+          <div class="mp-ops__head">
+            <span class="muted small">世界备份与 Mod 一致性</span>
+            <div class="mp-ops__actions">
+              <WoodButton variant="ghost" size="sm" :disabled="backupBusy" @click="backupNow">
+                {{ backupBusy ? "备份中…" : "立即备份" }}
+              </WoodButton>
+              <WoodButton
+                v-if="!serverStatus.version_id.startsWith('pack:')"
+                variant="ghost"
+                size="sm"
+                :disabled="modCheckBusy"
+                @click="checkServerMods"
+              >
+                {{ modCheckBusy ? "校验中…" : "校验客户端 Mod" }}
+              </WoodButton>
+              <WoodButton
+                v-if="pluginPlatform"
+                variant="ghost"
+                size="sm"
+                :disabled="pluginsBusy"
+                @click="openPlugins"
+              >
+                <AppIcon name="package" :size="13" />
+                插件管理
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                :disabled="exportBusy"
+                @click="exportServerPack"
+              >
+                {{ exportBusy ? "导出中…" : "导出服务端包" }}
+              </WoodButton>
+            </div>
+          </div>
+          <div v-if="serverBackups.length" class="mp-ops__list">
+            <div v-for="item in serverBackups" :key="item.path" class="mp-ops__item">
+              <span class="mono small">{{ formatBackupTime(item.created) }}</span>
+              <span class="muted small">{{ formatSize(item.size) }}</span>
+              <span v-if="!item.consistent" class="mp-badge mp-badge--warn">
+                运行中，可能不一致
+              </span>
+              <button class="mp-console__act" @click="removeBackup(item)">删除</button>
+            </div>
+          </div>
+          <p v-else class="muted small">
+            还没有备份。开服前和正常关服时会自动各备份一次，也可以点「立即备份」。
+          </p>
         </div>
 
         <div v-if="serverStatus.attached" class="mp-attached">
@@ -1940,12 +2276,43 @@ onBeforeUnmount(() => {
               <span class="mp-field__label">你的游戏 ID</span>
               <WoodInput v-model="serverForm.playerName" placeholder="开启白名单时自动加入" />
             </div>
+            <div class="mp-field">
+              <span class="mp-field__label">备份间隔 (分钟)</span>
+              <WoodInput
+                :model-value="String(serverForm.backupInterval)"
+                placeholder="0 关闭定时备份"
+                @update:model-value="serverForm.backupInterval = Math.max(0, Number($event) || 0)"
+              />
+            </div>
+            <div class="mp-field">
+              <span class="mp-field__label">保留备份份数</span>
+              <WoodInput
+                :model-value="String(serverForm.backupKeep)"
+                @update:model-value="serverForm.backupKeep = Math.max(1, Number($event) || 5)"
+              />
+            </div>
+            <div class="mp-field">
+              <span class="mp-field__label">备份保留天数</span>
+              <WoodInput
+                :model-value="String(serverForm.backupKeepDays)"
+                placeholder="0 不限天数"
+                @update:model-value="serverForm.backupKeepDays = Math.max(0, Number($event) || 0)"
+              />
+            </div>
           </div>
 
           <div class="mp-toggles">
             <div class="mp-toggle">
               <span>正版验证</span>
               <WoodToggle v-model="serverForm.onlineMode" />
+            </div>
+            <div class="mp-toggle">
+              <span>开服前备份</span>
+              <WoodToggle v-model="serverForm.backupBeforeStart" />
+            </div>
+            <div class="mp-toggle">
+              <span>崩溃自动重启</span>
+              <WoodToggle v-model="serverForm.autoRestart" />
             </div>
             <div class="mp-toggle">
               <span>白名单</span>
@@ -1956,6 +2323,10 @@ onBeforeUnmount(() => {
               <WoodToggle v-model="serverForm.eula" />
             </div>
           </div>
+
+          <p class="muted small mp-hint">
+            备份间隔为 0 时只在开服前和正常关服时备份；运行中备份会标注「可能不一致」。崩溃自动重启最多 3 次，超过后停止并保留日志。
+          </p>
 
           <p v-if="serverForm.onlineMode && accountIsOffline" class="muted small mp-hint mp-hint--warn">
             当前登录的是离线账号，开启正版验证后会被服务端拒绝。自己或朋友都离线玩时，请关闭「正版验证」。
@@ -1976,6 +2347,23 @@ onBeforeUnmount(() => {
 
           <div class="mp-bar__right">
             <WoodButton
+              v-if="formPluginPlatform"
+              variant="ghost"
+              size="md"
+              :disabled="pluginsBusy"
+              @click="openPlugins"
+            >
+              插件管理
+            </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="md"
+              :disabled="exportBusy"
+              @click="exportServerPack"
+            >
+              {{ exportBusy ? "导出中…" : "导出服务端包" }}
+            </WoodButton>
+            <WoodButton
               variant="primary"
               size="md"
               :disabled="serverBusy"
@@ -1991,6 +2379,121 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </div>
+
+  <WoodModal
+    v-if="modCheckOpen && modCheck"
+    title="客户端 / 服务端 Mod 对比"
+    :width="640"
+    @close="modCheckOpen = false"
+  >
+    <p class="muted small mp-report__hint">
+      服务端 {{ modCheck.server_count }} 个文件 · 客户端 {{ modCheck.client_count }} 个 · 完全一致
+      {{ modCheck.same }} 个。差异只做提示，不会阻止进入游戏。
+    </p>
+    <div class="mp-modcheck">
+      <div v-if="modCheck.missing.length" class="mp-modcheck__group">
+        <strong>客户端缺少（{{ modCheck.missing.length }}）</strong>
+        <p class="mono small">{{ modCheck.missing.join("、") }}</p>
+      </div>
+      <div v-if="modCheck.extra.length" class="mp-modcheck__group">
+        <strong>客户端多出（{{ modCheck.extra.length }}）</strong>
+        <p class="mono small">{{ modCheck.extra.join("、") }}</p>
+      </div>
+      <div v-if="modCheck.changed.length" class="mp-modcheck__group">
+        <strong>同名但版本不同（{{ modCheck.changed.length }}）</strong>
+        <p v-for="item in modCheck.changed" :key="item.file" class="mono small">
+          {{ item.file }}
+        </p>
+      </div>
+      <p
+        v-if="!modCheck.missing.length && !modCheck.extra.length && !modCheck.changed.length"
+        class="muted small"
+      >
+        两边 Mod 完全一致，可以放心进入。
+      </p>
+    </div>
+    <template #footer>
+      <WoodButton variant="primary" size="sm" @click="modCheckOpen = false">关闭</WoodButton>
+    </template>
+  </WoodModal>
+
+  <WoodModal
+    v-if="pluginsOpen"
+    title="服务端插件"
+    :width="620"
+    @close="pluginsOpen = false"
+  >
+    <div class="mp-plugin__bar">
+      <span class="muted small">
+        {{ plugins.length }} 个插件 · 启用 / 禁用后重启服务端生效
+      </span>
+      <div class="mp-plugin__actions">
+        <WoodButton variant="ghost" size="sm" :disabled="pluginsBusy" @click="importPlugins">
+          <AppIcon name="plus" :size="13" />
+          导入
+        </WoodButton>
+        <WoodButton
+          variant="soft"
+          size="sm"
+          :disabled="pluginsBusy || !plugins.length"
+          @click="checkPluginUpdates"
+        >
+          {{ pluginsBusy ? "处理中…" : "检查更新" }}
+        </WoodButton>
+      </div>
+    </div>
+
+    <p v-if="pluginUpdateNote" class="muted small">{{ pluginUpdateNote }}</p>
+    <p v-if="pluginUpdates?.unmatched.length" class="muted small">
+      未收录（Modrinth 查不到，无法自动判断版本）：
+      <span class="mono">{{ pluginUpdates.unmatched.join("、") }}</span>
+    </p>
+
+    <div v-if="pluginsBusy && !plugins.length" class="file-state">
+      <span class="skeleton" />
+      <span class="muted small">正在读取…</span>
+    </div>
+    <div v-else-if="!plugins.length" class="mp-empty">
+      还没有插件。把 .jar 放进服务端 plugins 目录，或点「导入」。
+    </div>
+    <div v-else class="mp-plugin__list">
+      <div v-for="plugin in plugins" :key="plugin.file" class="mp-plugin__row">
+        <div class="mp-plugin__main">
+          <span class="mp-plugin__name">
+            {{ plugin.name }}
+            <span v-if="plugin.version" class="muted small mono">{{ plugin.version }}</span>
+          </span>
+          <span class="muted small mono">{{ plugin.file }} · {{ formatSize(plugin.size) }}</span>
+          <span v-if="pluginUpdateMap[plugin.file]" class="mp-badge mp-badge--warn">
+            可更新到 {{ pluginUpdateMap[plugin.file] }}
+          </span>
+          <span v-else-if="!plugin.enabled" class="mp-badge">已禁用</span>
+        </div>
+        <WoodToggle
+          :model-value="plugin.enabled"
+          :disabled="pluginLocked"
+          :title="pluginLocked ? '停止服务端后可启用 / 禁用' : plugin.enabled ? '禁用' : '启用'"
+          @update:model-value="togglePlugin(plugin, $event)"
+        />
+        <IconButton
+          icon="trash"
+          label="删除插件"
+          variant="danger-quiet"
+          :size="30"
+          :disabled="pluginLocked"
+          @click="removePlugin(plugin)"
+        />
+      </div>
+    </div>
+
+    <p class="muted small mp-plugin__hint">
+      <template v-if="pluginLocked">服务端运行中，启用 / 禁用 / 删除请先停止服务端。</template>
+      更新检查通过 Modrinth 文件哈希匹配；未收录的插件会单独列出，不会自动下载或替换。
+    </p>
+    <template #footer>
+      <WoodButton variant="primary" size="sm" @click="pluginsOpen = false">关闭</WoodButton>
+    </template>
+  </WoodModal>
 
   <WoodModal
     v-if="reportOpen"
@@ -2893,6 +3396,121 @@ onBeforeUnmount(() => {
 
 .mp-report__hint {
   margin: 0 0 10px;
+}
+
+.mp-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-2);
+}
+
+.mp-ops__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mp-ops__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mp-ops__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.mp-ops__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  border-top: 1px dashed color-mix(in srgb, var(--line-strong) 70%, transparent);
+}
+
+.mp-plugin__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.mp-plugin__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mp-plugin__list {
+  display: flex;
+  flex-direction: column;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.mp-plugin__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 2px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.mp-plugin__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.mp-plugin__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mp-plugin__hint {
+  margin: 10px 0 0;
+}
+
+.mp-modcheck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 50vh;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.mp-modcheck__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mp-modcheck__group p {
+  margin: 0;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 .mp-report {

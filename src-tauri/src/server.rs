@@ -5,14 +5,14 @@ use crate::launch;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 400;
 
@@ -47,6 +47,8 @@ pub struct ServerSnapshot {
     /// 当前白名单里的玩家名
     pub white_list: Vec<String>,
     pub log: Vec<String>,
+    /// 崩溃后正在按退避等待重启
+    pub restarting: bool,
 }
 
 /// 启动器退出后仍保留的服务端信息，用于下次启动时接管。
@@ -81,6 +83,21 @@ pub struct ServerOptions {
     /// 手动指定的内存（MB）；None / 0 表示跟随整合包脚本或启动器全局
     #[serde(default)]
     pub memory_mb: Option<u32>,
+    /// 自动备份间隔（分钟）；0 = 关闭
+    #[serde(default)]
+    pub backup_interval_min: u32,
+    /// 自动备份保留份数；0 表示按默认 5 份
+    #[serde(default)]
+    pub backup_keep: u32,
+    /// 自动备份保留天数；0 = 不按天数清理
+    #[serde(default)]
+    pub backup_keep_days: u32,
+    /// 开服前自动备份一次
+    #[serde(default)]
+    pub backup_before_start: bool,
+    /// 异常退出时按退避自动重启
+    #[serde(default)]
+    pub auto_restart: bool,
 }
 
 impl Default for ServerOptions {
@@ -95,6 +112,11 @@ impl Default for ServerOptions {
             accept_eula: false,
             player_name: String::new(),
             memory_mb: None,
+            backup_interval_min: 0,
+            backup_keep: 5,
+            backup_keep_days: 0,
+            backup_before_start: true,
+            auto_restart: true,
         }
     }
 }
@@ -115,6 +137,10 @@ pub struct ServerRuntime {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     online: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    /// 用户主动停止：用于和崩溃退出区分，避免停止后又被自动拉起
+    stopping: Arc<AtomicBool>,
+    /// 崩溃后处于退避等待中
+    restarting: Arc<AtomicBool>,
     attached: bool,
     loader: String,
 }
@@ -151,6 +177,7 @@ impl ServerRuntime {
             online_mode: self.online_mode,
             white_list,
             log,
+            restarting: self.restarting.load(Ordering::Relaxed),
         }
     }
 }
@@ -255,6 +282,8 @@ fn attach_persisted() -> Option<ServerSnapshot> {
         stdin: Arc::new(Mutex::new(None)),
         online,
         alive: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+        restarting: Arc::new(AtomicBool::new(false)),
         attached: true,
         loader: saved.loader,
     };
@@ -673,6 +702,10 @@ pub fn status() -> Option<ServerSnapshot> {
             return Some(snapshot);
         }
         if !runtime.alive.load(Ordering::Relaxed) {
+            // 退避等待重启期间保持运行状态，前端能显示「正在重启」而不是闪回开服页
+            if runtime.restarting.load(Ordering::Relaxed) {
+                return Some(runtime.snapshot());
+            }
             *guard = None;
             return None;
         }
@@ -682,6 +715,7 @@ pub fn status() -> Option<ServerSnapshot> {
     attach_persisted()
 }
 
+#[derive(Clone)]
 enum LaunchMode {
     Jar(PathBuf),
     Args(Vec<PathBuf>),
@@ -1106,7 +1140,7 @@ pub async fn start(
         other => bail!("{other} 服务端暂未支持"),
     };
 
-    spawn_server(
+    spawn_server_blocking(
         cfg,
         &dir,
         &java,
@@ -1118,6 +1152,7 @@ pub async fn start(
         &loader,
         log,
     )
+    .await
 }
 
 /// 过滤掉由启动器统一管理的 JVM 参数，避免 -Xmx / GC 策略重复出现造成冲突。
@@ -1131,6 +1166,60 @@ fn server_extra_args(raw: &str) -> Vec<String> {
         })
         .map(|arg| arg.to_string())
         .collect()
+}
+
+/// 一次启动所需的全部信息：自动重启时原样复用，保证端口、内存与启动方式一致。
+#[derive(Clone)]
+struct LaunchBundle {
+    cfg: Config,
+    dir: PathBuf,
+    java: crate::java::JavaInfo,
+    mode: LaunchMode,
+    options: ServerOptions,
+    memory_mb: Option<u32>,
+    version_id: String,
+    game_version: String,
+    loader: String,
+    log: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// 异常退出后的最大自动重启次数与退避秒数。
+const MAX_RESTARTS: u32 = 3;
+const RESTART_BACKOFF: [u64; MAX_RESTARTS as usize] = [5, 15, 30];
+/// 运行超过这个时长后再崩溃，重启次数重新计算，避免隔几天崩一次就被永久停掉。
+const RESTART_STABLE_SECS: u64 = 120;
+
+/// 区分正常停止与崩溃：用户主动停止或退出码为 0 都算正常。
+fn is_crash(user_stop: bool, exit_code: Option<i32>) -> bool {
+    !user_stop && exit_code != Some(0)
+}
+
+fn should_restart(crashed: bool, enabled: bool, uptime_secs: u64, attempts: u32) -> bool {
+    let attempts = if uptime_secs >= RESTART_STABLE_SECS {
+        0
+    } else {
+        attempts
+    };
+    crashed && enabled && attempts < MAX_RESTARTS
+}
+
+fn push_log(log: &Arc<Mutex<VecDeque<String>>>, line: impl Into<String>) {
+    if let Ok(mut lines) = log.lock() {
+        lines.push_back(line.into());
+        while lines.len() > MAX_LOG_LINES {
+            lines.pop_front();
+        }
+    }
+}
+
+/// 崩溃后把最近的控制台输出留一份文件，重启上限用尽或启动器关闭后仍能排查。
+fn save_crash_log(dir: &Path, log: &Arc<Mutex<VecDeque<String>>>) {
+    let tail: Vec<String> = log
+        .lock()
+        .map(|lines| lines.iter().rev().take(200).rev().cloned().collect())
+        .unwrap_or_default();
+    let path = dir.join(format!("docl-crash-{}.log", now_secs()));
+    let _ = std::fs::write(path, tail.join("\n"));
 }
 
 /// 真正拉起服务端进程：写 eula / server.properties、启动 Java、接管日志与状态。
@@ -1147,17 +1236,99 @@ fn spawn_server(
     loader: &str,
     log: Arc<Mutex<VecDeque<String>>>,
 ) -> Result<ServerSnapshot> {
-    std::fs::write(dir.join("eula.txt"), "eula=true\n")?;
-    let port = pick_port(options.port);
-    update_properties(dir, options, port)?;
-    ensure_whitelist(dir, options, &log)?;
+    let bundle = LaunchBundle {
+        cfg: cfg.clone(),
+        dir: dir.to_path_buf(),
+        java: java.clone(),
+        mode: mode.clone(),
+        options: options.clone(),
+        memory_mb,
+        version_id: version_id.to_string(),
+        game_version: game_version.to_string(),
+        loader: loader.to_string(),
+        log,
+    };
+    // 开服前备份上一次的世界；首次开服没有世界时静默跳过
+    if bundle.options.backup_before_start {
+        run_backup(&bundle, false, "开服前自动备份");
+    }
+    let stopping = Arc::new(AtomicBool::new(false));
+    begin_process(&bundle, 0, None, stopping)
+}
 
-    let memory = options
+/// `spawn_server` 的异步包装：开服前备份整个世界、逐个 jar 算 SHA-1 都是同步重活，
+/// 直接放在 async 命令里会把 Tokio worker 占住几十秒，其它命令一起卡住。
+#[allow(clippy::too_many_arguments)]
+async fn spawn_server_blocking(
+    cfg: &Config,
+    dir: &Path,
+    java: &crate::java::JavaInfo,
+    mode: &LaunchMode,
+    options: &ServerOptions,
+    memory_mb: Option<u32>,
+    version_id: &str,
+    game_version: &str,
+    loader: &str,
+    log: Arc<Mutex<VecDeque<String>>>,
+) -> Result<ServerSnapshot> {
+    let cfg = cfg.clone();
+    let dir = dir.to_path_buf();
+    let java = java.clone();
+    let mode = mode.clone();
+    let options = options.clone();
+    let version_id = version_id.to_string();
+    let game_version = game_version.to_string();
+    let loader = loader.to_string();
+    tokio::task::spawn_blocking(move || {
+        spawn_server(
+            &cfg,
+            &dir,
+            &java,
+            &mode,
+            &options,
+            memory_mb,
+            &version_id,
+            &game_version,
+            &loader,
+            log,
+        )
+    })
+    .await
+    .map_err(|err| anyhow!("启动服务端失败：{err}"))?
+}
+
+/// 启动（或自动重启）一次 Java 进程，并接上退出等待与定时备份。
+fn begin_process(
+    bundle: &LaunchBundle,
+    attempts: u32,
+    port_hint: Option<u16>,
+    stopping: Arc<AtomicBool>,
+) -> Result<ServerSnapshot> {
+    // 退避期间用户已经点了停止，不要再拉起来
+    if stopping.load(Ordering::Relaxed) {
+        bail!("用户已停止服务端");
+    }
+    let dir = &bundle.dir;
+    std::fs::write(dir.join("eula.txt"), "eula=true\n")?;
+    // 每次启动都刷新服务端 Mod 清单，客户端在服务端页可直接对照校验
+    match write_mod_manifest(&bundle.version_id, dir) {
+        Ok(manifest) => push_log(
+            &bundle.log,
+            format!("Mod 清单：{} 个文件（SHA-1）", manifest.count),
+        ),
+        Err(e) => push_log(&bundle.log, format!("生成 Mod 清单失败：{e}")),
+    }
+    let port = port_hint.unwrap_or_else(|| pick_port(bundle.options.port));
+    update_properties(dir, &bundle.options, port)?;
+    ensure_whitelist(dir, &bundle.options, &bundle.log)?;
+
+    let memory = bundle
+        .options
         .memory_mb
         .filter(|mb| *mb >= 512)
-        .or(memory_mb)
-        .unwrap_or_else(|| launch::effective_memory_mb(cfg));
-    let mut command = Command::new(&java.path);
+        .or(bundle.memory_mb)
+        .unwrap_or_else(|| launch::effective_memory_mb(&bundle.cfg));
+    let mut command = Command::new(&bundle.java.path);
     command
         .current_dir(dir)
         .arg(format!("-Xmx{memory}M"))
@@ -1166,10 +1337,10 @@ fn spawn_server(
         .arg("-Dfile.encoding=UTF-8")
         .arg("-Dstdout.encoding=UTF-8")
         .arg("-Dstderr.encoding=UTF-8");
-    for extra in server_extra_args(&cfg.java_args) {
+    for extra in server_extra_args(&bundle.cfg.java_args) {
         command.arg(extra);
     }
-    match &mode {
+    match &bundle.mode {
         LaunchMode::Jar(path) => {
             let relative = path.strip_prefix(dir).unwrap_or(path);
             command.arg("-jar").arg(relative).arg("nogui");
@@ -1200,6 +1371,12 @@ fn spawn_server(
     }
 
     let mut child = command.spawn().context("启动服务端进程失败")?;
+    // spawn 到接管之间用户也可能点了停止，别把刚拉起的进程留在后台
+    if stopping.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("用户已停止服务端");
+    }
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1207,33 +1384,98 @@ fn spawn_server(
 
     let online = Arc::new(AtomicBool::new(false));
     let alive = Arc::new(AtomicBool::new(true));
+    let restarting = Arc::new(AtomicBool::new(false));
     let stdin_slot = Arc::new(Mutex::new(stdin));
 
     {
-        let mut lines = log.lock().unwrap();
-        lines.push_back(format!("使用 Java：{}", java.path));
+        let mut lines = bundle.log.lock().unwrap();
+        lines.push_back(format!("使用 Java：{}", bundle.java.path));
         lines.push_back(format!("端口：{port}"));
     }
 
-    spawn_reader(stdout, log.clone(), online.clone(), false);
-    spawn_reader(stderr, log.clone(), online.clone(), true);
+    spawn_reader(stdout, bundle.log.clone(), online.clone(), false);
+    spawn_reader(stderr, bundle.log.clone(), online.clone(), true);
+    spawn_backup_loop(bundle, alive.clone());
 
     let alive_for_wait = alive.clone();
-    let log_for_wait = log.clone();
+    let log_for_wait = bundle.log.clone();
     let online_for_wait = online.clone();
+    let stopping_for_wait = stopping.clone();
+    let restarting_for_wait = restarting.clone();
+    let bundle_for_wait = bundle.clone();
     std::thread::spawn(move || {
+        let started = Instant::now();
         let status = child.wait();
+        let code = status.as_ref().ok().and_then(|value| value.code());
+        let uptime = started.elapsed().as_secs();
         alive_for_wait.store(false, Ordering::Relaxed);
         online_for_wait.store(false, Ordering::Relaxed);
-        if let Ok(mut lines) = log_for_wait.lock() {
-            lines.push_back(format!(
+        push_log(
+            &log_for_wait,
+            format!(
                 "服务端已退出：{}",
-                status
-                    .ok()
-                    .and_then(|status| status.code())
-                    .map(|code| format!("退出码 {code}"))
+                code.map(|value| format!("退出码 {value}"))
                     .unwrap_or_else(|| "进程结束".into())
-            ));
+            ),
+        );
+
+        let user_stop = stopping_for_wait.load(Ordering::Relaxed);
+        let crashed = is_crash(user_stop, code);
+        if crashed {
+            save_crash_log(&bundle_for_wait.dir, &log_for_wait);
+        }
+
+        if should_restart(crashed, bundle_for_wait.options.auto_restart, uptime, attempts) {
+            let next = if uptime >= RESTART_STABLE_SECS {
+                1
+            } else {
+                attempts + 1
+            };
+            let backoff = RESTART_BACKOFF[(next - 1).min(MAX_RESTARTS - 1) as usize];
+            restarting_for_wait.store(true, Ordering::Relaxed);
+            push_log(
+                &log_for_wait,
+                format!("[自动重启] 异常退出，{backoff} 秒后第 {next}/{MAX_RESTARTS} 次重启"),
+            );
+            let mut remaining = backoff;
+            while remaining > 0 && !stopping_for_wait.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(1));
+                remaining -= 1;
+            }
+            if stopping_for_wait.load(Ordering::Relaxed) {
+                restarting_for_wait.store(false, Ordering::Relaxed);
+                return;
+            }
+            let result = begin_process(
+                &bundle_for_wait,
+                next,
+                Some(port),
+                stopping_for_wait.clone(),
+            );
+            // 新运行时已经接管 slot，或重启失败；这之前保持 restarting，
+            // 避免状态短暂变成「已停止」让用户又点一次启动
+            restarting_for_wait.store(false, Ordering::Relaxed);
+            match result {
+                Ok(_) => push_log(&log_for_wait, "[自动重启] 服务端已重新启动"),
+                Err(e) => {
+                    push_log(&log_for_wait, format!("[自动重启] 重启失败：{e}"));
+                    clear_persisted();
+                    // 只清掉这次已经退出的旧 runtime，别动别人刚拉起来的新实例
+                    let _ = slot().lock().map(|mut guard| {
+                        if guard.as_ref().map(|runtime| runtime.pid) == Some(pid) {
+                            guard.take();
+                        }
+                    });
+                }
+            }
+            return;
+        }
+
+        if crashed && bundle_for_wait.options.auto_restart {
+            push_log(
+                &log_for_wait,
+                format!("[自动重启] 已达到 {MAX_RESTARTS} 次上限，停止重启并保留日志"),
+            );
         }
         if load_persisted()
             .map(|saved| saved.pid == pid)
@@ -1241,32 +1483,94 @@ fn spawn_server(
         {
             clear_persisted();
         }
-        let _ = slot().lock().map(|mut guard| guard.take());
+        let _ = slot().lock().map(|mut guard| {
+            if guard.as_ref().map(|runtime| runtime.pid) == Some(pid) {
+                guard.take();
+            }
+        });
+        // 只有干净退出（退出码 0）才补关服备份；强制结束的进程世界可能不一致
+        if code == Some(0)
+            && (bundle_for_wait.options.backup_interval_min > 0
+                || bundle_for_wait.options.backup_before_start)
+        {
+            run_backup(&bundle_for_wait, false, "关服备份");
+        }
     });
 
     let runtime = ServerRuntime {
-        version_id: version_id.to_string(),
-        game_version: game_version.to_string(),
+        version_id: bundle.version_id.clone(),
+        game_version: bundle.game_version.clone(),
         pid,
         port,
         lan_address: format!("{}:{port}", lan_ip()),
         local_address: format!("127.0.0.1:{port}"),
         started_at: now_secs(),
         dir: dir.to_path_buf(),
-        java: java.path.clone(),
-        online_mode: property_bool(dir, "online-mode", options.online_mode),
+        java: bundle.java.path.clone(),
+        online_mode: property_bool(dir, "online-mode", bundle.options.online_mode),
         white_list: read_whitelist(dir),
-        log,
+        log: bundle.log.clone(),
         stdin: stdin_slot,
         online,
         alive,
+        stopping: stopping.clone(),
+        restarting,
         attached: false,
-        loader: loader.to_string(),
+        loader: bundle.loader.clone(),
     };
     let snapshot = runtime.snapshot();
+    // 进程已拉起但用户在这期间点了停止：收掉刚启动的进程，不写入接管记录
+    if stopping.load(Ordering::Relaxed) {
+        let _ = launch::kill(pid);
+        bail!("用户已停止服务端");
+    }
     save_persisted(&snapshot, dir)?;
     *slot().lock().unwrap() = Some(runtime);
     Ok(snapshot)
+}
+
+/// 定时备份：间隔到点且服务端仍在运行就打包一次，运行中标注「可能不一致」。
+fn spawn_backup_loop(bundle: &LaunchBundle, alive: Arc<AtomicBool>) {
+    let interval = bundle.options.backup_interval_min;
+    if interval == 0 {
+        return;
+    }
+    let bundle = bundle.clone();
+    std::thread::spawn(move || {
+        let mut waited = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            waited += 10;
+            if waited < interval as u64 * 60 {
+                continue;
+            }
+            waited = 0;
+            run_backup(&bundle, true, "定时备份（运行中，可能不一致）");
+        }
+    });
+}
+
+fn run_backup(bundle: &LaunchBundle, running: bool, label: &str) {
+    match create_backup(
+        &bundle.dir,
+        Some((bundle.options.backup_keep, bundle.options.backup_keep_days)),
+        running,
+        false,
+    ) {
+        Ok(Some(backup)) => push_log(
+            &bundle.log,
+            format!(
+                "{label}：{}（{:.1} MB）",
+                backup.path,
+                backup.size as f64 / 1048576.0
+            ),
+        ),
+        Ok(None) => {}
+        Err(e) => push_log(&bundle.log, format!("{label}失败：{e}")),
+    }
 }
 
 fn spawn_reader(
@@ -1343,8 +1647,13 @@ pub fn stop() -> Result<()> {
         match guard.as_ref() {
             None => StopAction::Persisted,
             Some(runtime) if runtime.attached => StopAction::Attached(runtime.pid),
-            Some(runtime) if !runtime.alive.load(Ordering::Relaxed) => StopAction::Cleanup,
+            Some(runtime) if !runtime.alive.load(Ordering::Relaxed) => {
+                // 可能正在退避等待自动重启：标记为用户停止，让等待线程放弃重启
+                runtime.stopping.store(true, Ordering::Relaxed);
+                StopAction::Cleanup
+            }
             Some(runtime) => {
+                runtime.stopping.store(true, Ordering::Relaxed);
                 let mut stdin = runtime.stdin.lock().unwrap();
                 match stdin.as_mut() {
                     Some(stdin) => {
@@ -1363,9 +1672,12 @@ pub fn stop() -> Result<()> {
     match action {
         StopAction::Sent => Ok(()),
         StopAction::Attached(pid) | StopAction::Kill(pid) => {
+            // 先杀进程再清状态：kill 失败时保留状态，用户还能重试，
+            // 不至于界面显示「未运行」而端口仍被占用、又无法再接管
+            launch::kill(pid)?;
             *slot().lock().unwrap() = None;
             clear_persisted();
-            launch::kill(pid)
+            Ok(())
         }
         StopAction::Cleanup => {
             *slot().lock().unwrap() = None;
@@ -1374,8 +1686,8 @@ pub fn stop() -> Result<()> {
         }
         StopAction::Persisted => {
             if let Some(saved) = load_persisted() {
-                clear_persisted();
                 launch::kill(saved.pid)?;
+                clear_persisted();
             }
             Ok(())
         }
@@ -2359,7 +2671,7 @@ pub async fn start_pack(
     }
     let mode = mode.ok_or_else(|| anyhow!("服务端安装完成，但仍未找到启动文件"))?;
 
-    spawn_server(
+    spawn_server_blocking(
         cfg,
         &dir,
         &java,
@@ -2371,6 +2683,605 @@ pub async fn start_pack(
         &pack.loader,
         log,
     )
+    .await
+}
+
+/* ---------- 服务端备份 ---------- */
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerBackup {
+    pub path: String,
+    pub size: u64,
+    pub created: u64,
+    /// 是否在服务端运行中生成：世界可能处于写入中间状态
+    pub consistent: bool,
+}
+
+pub(crate) fn resolved_server_dir(cfg: &Config, version_id: &str) -> PathBuf {
+    if let Some(pack) = load_packs().into_iter().find(|item| item.id == version_id) {
+        let dir = PathBuf::from(&pack.dir);
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    server_dir(cfg, version_id)
+}
+
+fn backup_root(dir: &Path) -> PathBuf {
+    dir.join("docl-backups")
+}
+
+fn level_name(dir: &Path) -> String {
+    let raw = property_value(dir, "level-name")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "world".into());
+    // server.properties 可能被手改或来自导入包：带分隔符时备份与世界目录都会跑出
+    // 服务端目录之外，这里只保留安全字符，`.` / `..` 退回默认世界名
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "world".into()
+    } else {
+        cleaned
+    }
+}
+
+/// 主世界 + 地狱 + 末地；只打包实际存在的目录。
+fn world_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let level = level_name(dir);
+    let mut list = Vec::new();
+    for name in [
+        level.clone(),
+        format!("{level}_nether"),
+        format!("{level}_the_end"),
+    ] {
+        let path = dir.join(&name);
+        if path.is_dir() {
+            list.push((name, path));
+        }
+    }
+    list
+}
+
+fn list_backup_entries(root: &Path) -> Vec<(String, u64)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if !name.ends_with(".zip") {
+                return None;
+            }
+            let created = entry
+                .metadata()
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some((path.to_string_lossy().to_string(), created))
+        })
+        .collect()
+}
+
+/// 手动备份（文件名带 `__manual-`）不参与自动轮转。
+fn is_manual_backup(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().contains("__manual-"))
+        .unwrap_or(false)
+}
+
+/// 备份轮转：保留最新 N 份，并按天数清理；`keep` 为 0 时按 5 份处理。
+fn plan_rotation(entries: &[(String, u64)], keep: usize, keep_days: u32, now: u64) -> Vec<String> {
+    let keep = if keep == 0 { 5 } else { keep };
+    let mut sorted: Vec<&(String, u64)> = entries.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    let cutoff = if keep_days == 0 {
+        None
+    } else {
+        Some(now.saturating_sub(keep_days as u64 * 86400))
+    };
+    let mut remove = Vec::new();
+    for (index, (path, created)) in sorted.into_iter().enumerate() {
+        let too_many = index >= keep;
+        let too_old = cutoff
+            .map(|cutoff| *created > 0 && *created < cutoff)
+            .unwrap_or(false);
+        if too_many || too_old {
+            remove.push(path.clone());
+        }
+    }
+    remove
+}
+
+fn add_zip_tree(
+    writer: &mut zip::ZipWriter<std::fs::File>,
+    prefix: &str,
+    dir: &Path,
+    options: zip::write::SimpleFileOptions,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().replace('\\', "/");
+        let key = format!("{prefix}/{name}");
+        if path.is_dir() {
+            writer.add_directory(format!("{key}/"), options)?;
+            add_zip_tree(writer, &key, &path, options)?;
+            continue;
+        }
+        // 运行中个别文件可能被独占打开，跳过而不是让整份备份失败
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        writer.start_file(&key, options)?;
+        std::io::copy(&mut file, writer)?;
+    }
+    Ok(())
+}
+
+fn write_worlds_zip(dest: &Path, worlds: &[(String, PathBuf)]) -> Result<()> {
+    let file = std::fs::File::create(dest)
+        .with_context(|| format!("无法创建备份：{}", dest.display()))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, path) in worlds {
+        add_zip_tree(&mut writer, name, path, options)?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+/// 打包一次世界；没有世界目录时返回 None（首次开服还没生成）。
+/// `rotation` 为 Some 时按份数 / 天数清理旧备份；手动备份传 None，且在文件名里带
+/// `__manual`，自动轮转只统计非手动备份——否则用户特意留的那份会被份数规则删掉。
+fn create_backup(
+    dir: &Path,
+    rotation: Option<(u32, u32)>,
+    running: bool,
+    manual: bool,
+) -> Result<Option<ServerBackup>> {
+    let worlds = world_dirs(dir);
+    if worlds.is_empty() {
+        return Ok(None);
+    }
+    let root = backup_root(dir);
+    std::fs::create_dir_all(&root)?;
+    let stamp = now_secs();
+    let level = level_name(dir);
+    let name = if manual {
+        if running {
+            format!("{level}__manual-{stamp}-live.zip")
+        } else {
+            format!("{level}__manual-{stamp}.zip")
+        }
+    } else if running {
+        format!("{level}__{stamp}-live.zip")
+    } else {
+        format!("{level}__{stamp}.zip")
+    };
+    let dest = root.join(name);
+    let temp = root.join(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = write_worlds_zip(&temp, &worlds) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temp, &dest) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e).with_context(|| format!("无法保存备份：{}", dest.display()));
+    }
+    if let Some((keep, keep_days)) = rotation {
+        // 手动备份不参与自动轮转：用户特意点「立即备份」留下的那份不能被份数规则删掉
+        let entries: Vec<(String, u64)> = list_backup_entries(&root)
+            .into_iter()
+            .filter(|(path, _)| !is_manual_backup(path))
+            .collect();
+        for path in plan_rotation(&entries, keep as usize, keep_days, now_secs()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let meta = std::fs::metadata(&dest)?;
+    Ok(Some(ServerBackup {
+        path: dest.to_string_lossy().to_string(),
+        size: meta.len(),
+        created: stamp,
+        consistent: !running,
+    }))
+}
+
+/// 手动立即备份；服务端运行中也能备份，但会标注「可能不一致」。
+pub fn backup_now(cfg: &Config, version_id: &str) -> Result<ServerBackup> {
+    let dir = resolved_server_dir(cfg, version_id);
+    if !dir.is_dir() {
+        bail!("服务端目录不存在，还没有可备份的世界");
+    }
+    let running = status()
+        .map(|snapshot| snapshot.version_id == version_id)
+        .unwrap_or(false);
+    // 手动备份不参与轮转：运行中的参数可能已和当前表单不同，避免误删自动备份
+    create_backup(&dir, None, running, true)?
+        .ok_or_else(|| anyhow!("还没有可备份的世界（缺少世界目录）"))
+}
+
+pub fn backups(cfg: &Config, version_id: &str) -> Vec<ServerBackup> {
+    let dir = resolved_server_dir(cfg, version_id);
+    let mut list: Vec<ServerBackup> = list_backup_entries(&backup_root(&dir))
+        .into_iter()
+        .map(|(path, created)| ServerBackup {
+            size: std::fs::metadata(&path)
+                .map(|meta| meta.len())
+                .unwrap_or(0),
+            consistent: !path.to_lowercase().ends_with("-live.zip"),
+            path,
+            created,
+        })
+        .collect();
+    list.sort_by(|a, b| b.created.cmp(&a.created));
+    list
+}
+
+/// 只允许删除该服务端备份目录内的文件，挡掉前端传入的任意路径。
+pub fn delete_backup(cfg: &Config, version_id: &str, path: &str) -> Result<()> {
+    let dir = resolved_server_dir(cfg, version_id);
+    let root = std::fs::canonicalize(backup_root(&dir)).context("备份目录不存在")?;
+    let file = std::fs::canonicalize(path).with_context(|| format!("备份文件不存在：{path}"))?;
+    if !file.starts_with(&root) {
+        bail!("备份文件不在该服务端的备份目录内");
+    }
+    if !file.is_file() {
+        bail!("备份路径不是文件");
+    }
+    std::fs::remove_file(&file)?;
+    Ok(())
+}
+
+/* ---------- 服务端包导出 ---------- */
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerPackExport {
+    pub path: String,
+    pub files: u32,
+    pub bytes: u64,
+}
+
+/// 导出时只带服务端真正需要的内容：Mod / 配置 / 插件，世界与运行日志不打包。
+const EXPORT_DIRS: &[&str] = &[
+    "mods",
+    "config",
+    "defaultconfigs",
+    "plugins",
+    "kubejs",
+    "scripts",
+    "datapacks",
+];
+const EXPORT_FILES: &[&str] = &["server.properties", "user_jvm_args.txt", "java9args.txt"];
+
+fn collect_export_tree(
+    root: &Path,
+    dir: &Path,
+    skip: &[PathBuf],
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if skip.iter().any(|item| item == &path) {
+            continue;
+        }
+        if entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_export_tree(root, &path, skip, out)?;
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push((path, relative));
+    }
+    Ok(())
+}
+
+pub(crate) fn server_context(cfg: &Config, version_id: &str) -> Result<(String, String, String)> {
+    if let Some(pack) = load_packs().into_iter().find(|item| item.id == version_id) {
+        return Ok((pack.game_version, pack.loader, pack.loader_version));
+    }
+    let merged = install::resolve_detail(cfg, version_id)?;
+    let game_version = merged
+        .chain
+        .last()
+        .cloned()
+        .unwrap_or_else(|| version_id.to_string());
+    let info = loader_info(&merged);
+    let loader = info
+        .as_ref()
+        .map(|item| item.loader.clone())
+        .unwrap_or_else(|| "vanilla".into());
+    Ok((
+        game_version,
+        loader,
+        info.map(|item| item.version).unwrap_or_default(),
+    ))
+}
+
+/// 把服务端实际加载的 Mod / 配置 / 插件打包成可分发的服务端包。
+/// 不含世界、日志、备份与 libraries；Forge / NeoForge 导入后会自动补装加载器。
+pub fn export_pack(cfg: &Config, version_id: &str, target: &str) -> Result<ServerPackExport> {
+    let dir = resolved_server_dir(cfg, version_id);
+    if !dir.is_dir() {
+        bail!("服务端目录不存在，请先启动一次服务端");
+    }
+    let target = PathBuf::from(target.trim());
+    if target.as_os_str().is_empty() {
+        bail!("请选择保存位置");
+    }
+    let target = if target
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false)
+    {
+        target
+    } else {
+        target.with_extension("zip")
+    };
+    if let Some(parent) = target.parent().filter(|path| !path.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = target.with_file_name(format!(".{}.part", uuid::Uuid::new_v4().simple()));
+    let skip = vec![target.clone(), temp.clone()];
+    let (game_version, loader, loader_version) = server_context(cfg, version_id)?;
+
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for name in EXPORT_DIRS {
+        let path = dir.join(name);
+        if path.is_dir() {
+            collect_export_tree(&dir, &path, &skip, &mut files)?;
+        }
+    }
+    for name in EXPORT_FILES {
+        let path = dir.join(name);
+        if path.is_file() {
+            files.push((path, name.to_string()));
+        }
+    }
+    // 只有原版 / Paper 系的启动 jar 是自包含的；Forge / Fabric 缺 libraries 时
+    // 反而会让导入误判为可直接启动，所以交给导入流程自动安装加载器。
+    if matches!(loader.as_str(), "vanilla" | "paper") {
+        if let Some(LaunchMode::Jar(jar)) = detect_pack_launch(&dir) {
+            if jar.starts_with(&dir) && jar.is_file() {
+                let relative = jar
+                    .strip_prefix(&dir)
+                    .unwrap_or(&jar)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((jar, relative));
+            }
+        }
+    }
+    if files.is_empty() {
+        bail!("没有可导出的服务端内容（mods / config / plugins 都是空的）");
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let manifest = serde_json::json!({
+        "minecraftVersion": game_version,
+        "modloader": loader,
+        "modloaderVersion": loader_version,
+        "doclExport": true,
+    });
+    let mut bytes = 0u64;
+    {
+        let file = std::fs::File::create(&temp)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("manifest.json", options)?;
+        zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        for (path, relative) in &files {
+            // 运行中的服务端可能独占个别文件，跳过而不是让整份导出失败
+            let Ok(mut source) = std::fs::File::open(path) else {
+                continue;
+            };
+            zip.start_file(relative, options)?;
+            bytes += std::io::copy(&mut source, &mut zip)?;
+        }
+        zip.finish()?;
+    }
+    let _ = std::fs::remove_file(&target);
+    if let Err(e) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e).with_context(|| format!("无法保存服务端包：{}", target.display()));
+    }
+    Ok(ServerPackExport {
+        path: target.to_string_lossy().to_string(),
+        files: files.len() as u32,
+        bytes,
+    })
+}
+
+/* ---------- 客户端-服务端 Mod 一致性 ---------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModFileEntry {
+    pub file: String,
+    pub sha1: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerModManifest {
+    pub version_id: String,
+    pub count: usize,
+    pub total_size: u64,
+    pub generated: u64,
+    pub entries: Vec<ModFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModChanged {
+    pub file: String,
+    pub server_sha1: String,
+    pub client_sha1: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerModCheck {
+    /// 服务端目录（整合包为解压目录）
+    pub server_dir: String,
+    /// 客户端实例目录
+    pub client_dir: String,
+    pub server_count: usize,
+    pub client_count: usize,
+    pub same: usize,
+    /// 服务端有、客户端缺少的文件名
+    pub missing: Vec<String>,
+    /// 客户端多出来的文件名
+    pub extra: Vec<String>,
+    /// 同名但内容不同
+    pub changed: Vec<ModChanged>,
+}
+
+fn hash_file(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn jar_mod_entries(root: &Path) -> Vec<ModFileEntry> {
+    let mods = root.join("mods");
+    let Ok(entries) = std::fs::read_dir(&mods) else {
+        return Vec::new();
+    };
+    let mut list: Vec<ModFileEntry> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let file = entry.file_name().to_string_lossy().to_string();
+            if !file.to_lowercase().ends_with(".jar") {
+                return None;
+            }
+            let size = entry.metadata().ok()?.len();
+            let sha1 = hash_file(&path)?;
+            Some(ModFileEntry { file, sha1, size })
+        })
+        .collect();
+    list.sort_by_key(|entry| entry.file.to_lowercase());
+    list
+}
+
+fn diff_mod_entries(
+    server: &[ModFileEntry],
+    client: &[ModFileEntry],
+) -> (usize, Vec<String>, Vec<String>, Vec<ModChanged>) {
+    let server_map: HashMap<String, &ModFileEntry> = server
+        .iter()
+        .map(|entry| (entry.file.to_lowercase(), entry))
+        .collect();
+    let client_map: HashMap<String, &ModFileEntry> = client
+        .iter()
+        .map(|entry| (entry.file.to_lowercase(), entry))
+        .collect();
+    let mut same = 0;
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    for entry in server {
+        match client_map.get(&entry.file.to_lowercase()) {
+            None => missing.push(entry.file.clone()),
+            Some(other) if other.sha1 == entry.sha1 => same += 1,
+            Some(other) => changed.push(ModChanged {
+                file: entry.file.clone(),
+                server_sha1: entry.sha1.clone(),
+                client_sha1: other.sha1.clone(),
+            }),
+        }
+    }
+    let mut extra: Vec<String> = client
+        .iter()
+        .filter(|entry| !server_map.contains_key(&entry.file.to_lowercase()))
+        .map(|entry| entry.file.clone())
+        .collect();
+    missing.sort_by_key(|name| name.to_lowercase());
+    extra.sort_by_key(|name| name.to_lowercase());
+    changed.sort_by(|a, b| a.file.to_lowercase().cmp(&b.file.to_lowercase()));
+    (same, missing, extra, changed)
+}
+
+fn write_mod_manifest(version_id: &str, dir: &Path) -> Result<ServerModManifest> {
+    let entries = jar_mod_entries(dir);
+    let manifest = ServerModManifest {
+        version_id: version_id.to_string(),
+        count: entries.len(),
+        total_size: entries.iter().map(|entry| entry.size).sum(),
+        generated: now_secs(),
+        entries,
+    };
+    std::fs::write(
+        dir.join("docl-mods-manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(manifest)
+}
+
+/// 对比同一实例的客户端 mods 与服务端 mods，只列差异，不阻止进入游戏。
+pub fn mod_check(cfg: &Config, version_id: &str) -> Result<ServerModCheck> {
+    let server = resolved_server_dir(cfg, version_id);
+    let server_root = if server.is_dir() {
+        server
+    } else {
+        crate::instance::game_dir(cfg, version_id)
+    };
+    let client_root = crate::instance::game_dir(cfg, version_id);
+    let server_entries = jar_mod_entries(&server_root);
+    let client_entries = jar_mod_entries(&client_root);
+    let (same, missing, extra, changed) = diff_mod_entries(&server_entries, &client_entries);
+    Ok(ServerModCheck {
+        server_dir: server_root.to_string_lossy().to_string(),
+        client_dir: client_root.to_string_lossy().to_string(),
+        server_count: server_entries.len(),
+        client_count: client_entries.len(),
+        same,
+        missing,
+        extra,
+        changed,
+    })
 }
 
 #[cfg(test)]
@@ -2424,6 +3335,11 @@ mod tests {
             accept_eula: true,
             player_name: "Tank".into(),
             memory_mb: None,
+            backup_interval_min: 0,
+            backup_keep: 5,
+            backup_keep_days: 0,
+            backup_before_start: false,
+            auto_restart: false,
         };
         update_properties(&dir, &options, 25566).unwrap();
         let content = std::fs::read_to_string(dir.join("server.properties")).unwrap();
@@ -2464,6 +3380,11 @@ mod tests {
             accept_eula: true,
             player_name: "Tank".into(),
             memory_mb: None,
+            backup_interval_min: 0,
+            backup_keep: 5,
+            backup_keep_days: 0,
+            backup_before_start: false,
+            auto_restart: false,
         };
         let log = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         ensure_whitelist(&dir, &options, &log).unwrap();
@@ -2834,5 +3755,168 @@ mod tests {
         let list = versions(&cfg);
         println!("{list:?}");
         assert!(!list.is_empty(), "本机没有可开服的原版版本");
+    }
+
+    #[test]
+    fn classifies_normal_exit_and_crash() {
+        assert!(!is_crash(true, Some(1)), "用户主动停止不算崩溃");
+        assert!(!is_crash(false, Some(0)), "退出码 0 是正常关服");
+        assert!(is_crash(false, Some(1)), "非 0 退出码是崩溃");
+        assert!(is_crash(false, None), "被外部结束且不是用户停止，按崩溃处理");
+
+        assert!(!should_restart(false, true, 10, 0));
+        assert!(!should_restart(true, false, 10, 0));
+        assert!(should_restart(true, true, 10, 0));
+        assert!(!should_restart(true, true, 10, MAX_RESTARTS));
+        // 稳定运行超过阈值后崩溃：重启次数重新计算
+        assert!(should_restart(
+            true,
+            true,
+            RESTART_STABLE_SECS,
+            MAX_RESTARTS
+        ));
+    }
+
+    #[test]
+    fn rotates_backups_by_count_and_days() {
+        let now = 1_700_000_000u64;
+        let entries = vec![
+            ("a.zip".to_string(), now - 10),
+            ("b.zip".to_string(), now - 20),
+            ("c.zip".to_string(), now - 30),
+            ("old.zip".to_string(), now - 5 * 86400),
+        ];
+        let removed = plan_rotation(&entries, 2, 0, now);
+        assert!(removed.contains(&"c.zip".to_string()));
+        assert!(removed.contains(&"old.zip".to_string()));
+        assert!(!removed.contains(&"a.zip".to_string()));
+
+        let removed = plan_rotation(&entries, 5, 1, now);
+        assert_eq!(removed, vec!["old.zip".to_string()]);
+    }
+
+    #[test]
+    fn builds_backup_zip_for_all_dimensions() {
+        let dir = std::env::temp_dir().join(format!("docl-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("world/region")).unwrap();
+        std::fs::create_dir_all(dir.join("world_nether")).unwrap();
+        std::fs::write(dir.join("server.properties"), "level-name=world\n").unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"level").unwrap();
+        std::fs::write(dir.join("world/region/r.0.0.mca"), b"chunk").unwrap();
+        std::fs::write(dir.join("world_nether/level.dat"), b"nether").unwrap();
+
+        let backup = create_backup(&dir, Some((5, 0)), false, false).unwrap().unwrap();
+        assert!(backup.consistent);
+        let file = std::fs::File::open(&backup.path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(archive.by_index(index).unwrap().name().to_string());
+        }
+        assert!(names.iter().any(|name| name == "world/level.dat"));
+        assert!(names.iter().any(|name| name == "world/region/r.0.0.mca"));
+        assert!(names.iter().any(|name| name == "world_nether/level.dat"));
+
+        // 运行中备份文件名带 -live，界面上可标注可能不一致
+        let live = create_backup(&dir, Some((5, 0)), true, false).unwrap().unwrap();
+        assert!(!live.consistent);
+        assert!(live.path.ends_with("-live.zip"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 手动备份必须活过自动轮转：用户特意点「立即备份」留下的那份不能被份数规则删掉
+    #[test]
+    fn manual_backup_survives_rotation() {
+        let dir = std::env::temp_dir().join(format!("docl-backup-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("world")).unwrap();
+        std::fs::write(dir.join("server.properties"), "level-name=world\n").unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"level").unwrap();
+
+        let manual = create_backup(&dir, None, false, true).unwrap().unwrap();
+        assert!(is_manual_backup(&manual.path));
+        // 份数设成 1 后连续两次自动备份，旧自动备份会被清掉，手动备份必须还在
+        create_backup(&dir, Some((1, 0)), false, false).unwrap();
+        create_backup(&dir, Some((1, 0)), false, false).unwrap();
+        assert!(
+            std::path::Path::new(&manual.path).is_file(),
+            "手动备份被自动轮转删掉了"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// level-name 可能来自导入包或手改：不能带分隔符，否则备份与世界目录会跑出服务端目录
+    #[test]
+    fn sanitizes_level_name_for_paths() {
+        let dir = std::env::temp_dir().join(format!("docl-level-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("server.properties"), "level-name=../../evil\n").unwrap();
+        let name = level_name(&dir);
+        assert!(!name.contains('/') && !name.contains('\\'), "unexpected: {name}");
+        assert_ne!(name, "..");
+
+        std::fs::write(dir.join("server.properties"), "level-name=..\n").unwrap();
+        assert_eq!(level_name(&dir), "world");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 导出只收 mods / config / plugins 等目录，世界与日志不能进包
+    #[test]
+    fn export_collects_server_content_without_worlds() {
+        let dir = std::env::temp_dir().join(format!("docl-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(dir.join("world/region")).unwrap();
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(dir.join("mods/a.jar"), b"a").unwrap();
+        std::fs::write(dir.join("config/x.toml"), b"x").unwrap();
+        std::fs::write(dir.join("plugins/p.jar"), b"p").unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"w").unwrap();
+        std::fs::write(dir.join("logs/latest.log"), b"l").unwrap();
+
+        let mut files = Vec::new();
+        for name in EXPORT_DIRS {
+            let path = dir.join(name);
+            if path.is_dir() {
+                collect_export_tree(&dir, &path, &[], &mut files).unwrap();
+            }
+        }
+        let names: Vec<&str> = files.iter().map(|(_, rel)| rel.as_str()).collect();
+        assert!(names.contains(&"mods/a.jar"));
+        assert!(names.contains(&"config/x.toml"));
+        assert!(names.contains(&"plugins/p.jar"));
+        assert!(!names.iter().any(|name| name.starts_with("world/")));
+        assert!(!names.iter().any(|name| name.starts_with("logs/")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diffs_client_and_server_mods() {
+        let entry = |file: &str, sha1: &str| ModFileEntry {
+            file: file.into(),
+            sha1: sha1.into(),
+            size: 1,
+        };
+        let server = vec![
+            entry("jei.jar", "a"),
+            entry("sodium.jar", "b"),
+            entry("old.jar", "c"),
+        ];
+        let client = vec![
+            entry("jei.jar", "a"),
+            entry("sodium.jar", "x"),
+            entry("extra.jar", "d"),
+        ];
+        let (same, missing, extra, changed) = diff_mod_entries(&server, &client);
+        assert_eq!(same, 1);
+        assert_eq!(missing, vec!["old.jar"]);
+        assert_eq!(extra, vec!["extra.jar"]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].file, "sodium.jar");
     }
 }

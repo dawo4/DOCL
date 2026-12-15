@@ -4,6 +4,10 @@
 
 DOCL 是一个用 Rust 写的 Minecraft 启动器：安装包 4.5 MB，空闲时主进程只占 5 MB 左右内存，双击就能进来装版本、开联机、换皮肤。
 
+## 超短简介（仓库描述 / 发布页开头）
+
+DOCL 是一个面向 Windows 的轻量 Minecraft 启动器，安装包约 4.5 MB，空闲内存约 5 MB。基于 Tauri 2 + Rust + Vue 3，支持原版与 Forge / NeoForge / Fabric / Quilt、整合包导入导出、Modrinth / CurseForge 模组、联机开服、皮肤与崩溃诊断，界面为中文木纹玻璃风。
+
 ## 短文案（发布页 / 群公告可直接用）
 
 DOCL 是一个面向 Windows 的 Minecraft 第三方启动器，技术栈是 Tauri 2 + Rust + Vue 3。

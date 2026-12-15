@@ -69,6 +69,8 @@ const stageText: Record<string, string> = {
   java: "安装 Java 运行时",
   shader: "安装光影加载器",
   terracotta: "准备联机组件",
+  link: "链接下载",
+  bt: "BT 下载",
 };
 
 function percentOf(job: DownloadJob) {

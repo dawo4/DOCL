@@ -82,6 +82,16 @@ export interface ServerOptions {
   player_name: string;
   /// 手动指定内存（MB）；不填跟随整合包脚本或启动器全局
   memory_mb?: number;
+  /// 自动备份间隔（分钟）；0 = 关闭
+  backup_interval_min: number;
+  /// 自动备份保留份数；0 表示默认 5 份
+  backup_keep: number;
+  /// 自动备份保留天数；0 = 不按天数清理
+  backup_keep_days: number;
+  /// 开服前自动备份一次
+  backup_before_start: boolean;
+  /// 异常退出时按退避自动重启
+  auto_restart: boolean;
 }
 
 export interface ServerSnapshot {
@@ -102,6 +112,66 @@ export interface ServerSnapshot {
   /// 当前白名单里的玩家名
   white_list: string[];
   log: string[];
+  /// 崩溃后正在按退避等待自动重启
+  restarting: boolean;
+}
+
+export interface ServerBackup {
+  path: string;
+  size: number;
+  created: number;
+  /// 运行中备份：世界可能处于写入中间状态
+  consistent: boolean;
+}
+
+export interface ServerModChanged {
+  file: string;
+  server_sha1: string;
+  client_sha1: string;
+}
+
+export interface ServerModCheck {
+  server_dir: string;
+  client_dir: string;
+  server_count: number;
+  client_count: number;
+  same: number;
+  /// 服务端有、客户端缺少的文件名
+  missing: string[];
+  /// 客户端多出来的文件名
+  extra: string[];
+  /// 同名但内容不同
+  changed: ServerModChanged[];
+}
+
+export interface ServerPlugin {
+  file: string;
+  name: string;
+  version: string;
+  size: number;
+  enabled: boolean;
+  modified: number;
+}
+
+export interface ServerPluginUpdate {
+  file: string;
+  current: string;
+  latest: string;
+}
+
+export interface ServerPluginUpdateReport {
+  checked: number;
+  updates: ServerPluginUpdate[];
+  /// Modrinth 没有收录、无法判断更新的文件
+  unmatched: string[];
+  /// 超出单次检查上限、本轮未检查的数量
+  truncated: number;
+}
+
+export interface ServerPackExport {
+  path: string;
+  files: number;
+  bytes: number;
 }
 
 export interface TcProfile {
@@ -211,6 +281,20 @@ export interface Config {
   concurrency: number;
   /// 全局下载限速（MiB/s），0 表示不限速
   speed_limit: number;
+  /// 链接下载默认保存目录；空表示启动器数据目录下的 downloads
+  link_download_dir: string;
+  /// 链接下载时是否识别 MC 内容并提示导入实例
+  link_smart_detect: boolean;
+  /// 链接下载的分块连接数：1 表示单连接
+  link_segments: number;
+  /// 链接下载单文件大小上限（MB），0 表示不限
+  link_max_size_mb: number;
+  /// 链接下载域名黑名单，逗号或换行分隔
+  link_domain_blacklist: string;
+  /// 是否启用 BT / 磁力下载（默认关闭）
+  bt_enabled: boolean;
+  /// BT 下载保存目录；空表示跟随链接下载目录
+  bt_download_dir: string;
   animations: boolean;
   version_isolation: boolean;
   selected_version: string | null;
@@ -698,6 +782,51 @@ export interface ModUpdateReport {
   notes: string[];
 }
 
+export interface MissingDependency {
+  id: string;
+  /// jar 里声明的版本约束；没有声明时为空
+  range: string | null;
+  required_by: string[];
+}
+
+export interface VersionMismatch {
+  id: string;
+  installed_version: string;
+  installed_file: string;
+  range: string;
+  required_by: string[];
+}
+
+export interface DuplicateGroup {
+  id: string;
+  files: string[];
+  names: string[];
+}
+
+export interface UnparsedDependency {
+  id: string;
+  range: string;
+  required_by: string[];
+}
+
+export interface ModConflict {
+  kind: string;
+  title: string;
+  files: string[];
+  hint: string;
+}
+
+export interface ModCheckReport {
+  scanned: number;
+  missing: MissingDependency[];
+  mismatched: VersionMismatch[];
+  duplicates: DuplicateGroup[];
+  conflicts: ModConflict[];
+  /// 约束写法暂时无法判断的依赖，只展示不误报
+  unparsed: UnparsedDependency[];
+  notes: string[];
+}
+
 export interface InstanceMeta {
   display_name: string | null;
   description: string;
@@ -752,6 +881,80 @@ export interface InstanceFile {
   modified: number;
   enabled: boolean;
   is_dir: boolean;
+}
+
+export interface SchematicRegion {
+  name: string;
+  size: [number, number, number];
+  position: [number, number, number];
+  volume: number;
+}
+
+export interface SchematicInfo {
+  name: string;
+  author: string;
+  description: string;
+  /// litematic / schem / schematic / nbt
+  format: string;
+  data_version: number;
+  width: number;
+  height: number;
+  length: number;
+  region_count: number;
+  total_blocks: number;
+  total_volume: number;
+  /// Litematica 记录的毫秒时间戳
+  time_created: number;
+  time_modified: number;
+  /// litematic 里是否带内嵌预览图
+  has_preview: boolean;
+  regions: SchematicRegion[];
+}
+
+export interface SchematicEntry {
+  name: string;
+  display_name: string;
+  is_dir: boolean;
+  size: number;
+  modified: number;
+  info: SchematicInfo | null;
+}
+
+export interface ProjectionModStatus {
+  litematica: string | null;
+  malilib: string | null;
+  worldedit: string | null;
+}
+
+export interface MaterialCount {
+  name: string;
+  count: number;
+}
+
+export interface SchematicMaterials {
+  total: number;
+  items: MaterialCount[];
+}
+
+export interface SchematicScene {
+  width: number;
+  height: number;
+  length: number;
+  /// x(12) | y(12) | z(12) | palette(16)
+  blocks: number[];
+  /// 调色板颜色，#rrggbb
+  palette: string[];
+  visible: number;
+  total: number;
+  truncated: boolean;
+}
+
+/// 投影重复组：hash = 内容相同；name = 同名但内容不同
+export interface SchematicDuplicateGroup {
+  kind: string;
+  hash: string;
+  size: number;
+  files: string[];
 }
 
 /// config 目录里的一个条目，path 为相对 config 的 `/` 分隔路径
@@ -1340,6 +1543,37 @@ export interface ProgressSnapshot {
   paused: boolean;
 }
 
+export interface LinkMeta {
+  url: string;
+  final_url: string;
+  file_name: string;
+  size: number;
+  content_type: string;
+  supports_range: boolean;
+  /// 按扩展名给出的初步分类；压缩包要下载后再细判
+  kind: string;
+  label: string;
+}
+
+export interface LinkResult {
+  path: string;
+  file_name: string;
+  size: number;
+  kind: string;
+  label: string;
+  sha1: string;
+  /// 实际使用的连接数，1 表示单连接
+  segments: number;
+}
+
+/// BT / 磁力下载结果：只落盘，不自动安装
+export interface TorrentResult {
+  path: string;
+  name: string;
+  size: number;
+  files: number;
+}
+
 export interface LogLine {
   stream: string;
   line: string;
@@ -1467,6 +1701,45 @@ export const api = {
     invoke<InstanceModMeta[]>("instance_mod_meta", { versionId }),
   instanceImportFiles: (versionId: string, kind: string, paths: string[]) =>
     invoke<number>("instance_import_files", { versionId, kind, paths }),
+  schematicsList: (versionId: string, subdir: string) =>
+    invoke<SchematicEntry[]>("schematics_list", { versionId, subdir }),
+  schematicsMkdir: (versionId: string, subdir: string, name: string) =>
+    invoke<void>("schematics_mkdir", { versionId, subdir, name }),
+  schematicsRename: (
+    versionId: string,
+    subdir: string,
+    name: string,
+    newName: string
+  ) =>
+    invoke<void>("schematics_rename", { versionId, subdir, name, newName }),
+  schematicsMove: (
+    versionId: string,
+    subdir: string,
+    names: string[],
+    target: string
+  ) => invoke<number>("schematics_move", { versionId, subdir, names, target }),
+  schematicsDelete: (versionId: string, subdir: string, name: string) =>
+    invoke<void>("schematics_delete", { versionId, subdir, name }),
+  schematicsImport: (versionId: string, subdir: string, paths: string[]) =>
+    invoke<number>("schematics_import", { versionId, subdir, paths }),
+  schematicsPreview: (versionId: string, subdir: string, name: string) =>
+    invoke<string | null>("schematics_preview", { versionId, subdir, name }),
+  schematicsMaterials: (versionId: string, subdir: string, name: string) =>
+    invoke<SchematicMaterials>("schematics_materials", { versionId, subdir, name }),
+  schematicsExportMaterials: (
+    versionId: string,
+    subdir: string,
+    name: string,
+    target: string
+  ) => invoke<number>("schematics_export_materials", { versionId, subdir, name, target }),
+  schematicsScene: (versionId: string, subdir: string, name: string) =>
+    invoke<SchematicScene>("schematics_scene", { versionId, subdir, name }),
+  schematicsDuplicates: (versionId: string, subdir: string) =>
+    invoke<SchematicDuplicateGroup[]>("schematics_duplicates", { versionId, subdir }),
+  installProjectionMods: (versionId: string, jobId?: string) =>
+    invoke<string[]>("instance_install_projection_mods", { versionId, jobId }),
+  projectionModStatus: (versionId: string) =>
+    invoke<ProjectionModStatus>("instance_projection_status", { versionId }),
   instanceImportMods: (versionId: string, paths: string[], jobId?: string) =>
     invoke<ModImportOutcome>("instance_import_mods", { versionId, paths, jobId }),
   dropInspect: (paths: string[]) => invoke<DroppedItem[]>("drop_inspect", { paths }),
@@ -1550,12 +1823,18 @@ export const api = {
   sponsorsList: () => invoke<SponsorsView>("sponsors_list"),
   modUpdates: (versionId: string) =>
     invoke<ModUpdateReport>("mod_updates", { versionId }),
+  /// 只读检查 Mod 依赖、重复与已知冲突
+  instanceModCheck: (versionId: string) =>
+    invoke<ModCheckReport>("instance_mod_check", { versionId }),
+  instanceInstallDeps: (versionId: string, ids: string[], jobId?: string) =>
+    invoke<DependencyReport>("instance_install_deps", { versionId, ids, jobId }),
   modUpdateInstall: (
     versionId: string,
     url: string,
     fileName: string,
     oldName: string,
-    sha1: string | null
+    sha1: string | null,
+    batchId?: string
   ) =>
     invoke<string>("mod_update_install", {
       versionId,
@@ -1563,7 +1842,10 @@ export const api = {
       fileName,
       oldName,
       sha1,
+      batchId: batchId ?? null,
     }),
+  modUpdateRollback: (versionId: string, batchId: string) =>
+    invoke<number>("mod_update_rollback", { versionId, batchId }),
   modpackInspect: (path: string) => invoke<PackPreview>("modpack_inspect", { path }),
   mmcInspect: (path: string) => invoke<MmcPreview>("mmc_inspect", { path }),
   mmcImport: (
@@ -1575,6 +1857,31 @@ export const api = {
     invoke<MmcImportOutcome>("mmc_import", { path, instanceId, instanceName, jobId }),
   modpackDownload: (url: string, fileName: string, jobId?: string) =>
     invoke<string>("modpack_download", { url, fileName, jobId }),
+  linkProbe: (url: string, versionId?: string | null) =>
+    invoke<LinkMeta>("link_probe", { url, versionId: versionId ?? null }),
+  linkDownload: (
+    url: string,
+    fileName?: string,
+    dir?: string,
+    sha1?: string,
+    jobId?: string,
+    versionId?: string | null
+  ) =>
+    invoke<LinkResult>("link_download", {
+      url,
+      fileName: fileName ?? null,
+      dir: dir ?? null,
+      sha1: sha1 ?? null,
+      jobId,
+      versionId: versionId ?? null,
+    }),
+  /// BT / 磁力下载：只落盘；需要先在设置里启用
+  torrentDownload: (url: string, dir?: string, jobId?: string) =>
+    invoke<TorrentResult>("torrent_download", {
+      url,
+      dir: dir ?? null,
+      jobId,
+    }),
   modpackTempRemove: (path: string) => invoke<void>("modpack_temp_remove", { path }),
   modpackImport: (path: string, options: ModpackImportOptions, jobId?: string) =>
     invoke<ModpackImportResult>("modpack_import", { path, options, jobId }),
@@ -1772,6 +2079,8 @@ export const api = {
   launchServer: (versionId: string, address: string) =>
     invoke<number>("launch_server", { versionId, address }),
   lanRooms: () => invoke<LanView>("lan_rooms"),
+  /// 加入局域网房间前的最小连通性探测；连不上会直接报错
+  lanProbe: (address: string) => invoke<null>("lan_probe", { address }),
   hallRooms: () => invoke<HallRoom[]>("hall_rooms"),
   roomModCheck: (
     versionId: string,
@@ -1807,6 +2116,26 @@ export const api = {
   serverCommand: (command: string) => invoke<void>("server_command", { command }),
   serverStop: () => invoke<void>("server_stop"),
   serverDiagnostic: () => invoke<string>("server_diagnostic"),
+  serverBackupNow: (versionId: string) =>
+    invoke<ServerBackup>("server_backup_now", { versionId }),
+  serverBackups: (versionId: string) =>
+    invoke<ServerBackup[]>("server_backups", { versionId }),
+  serverBackupDelete: (versionId: string, path: string) =>
+    invoke<void>("server_backup_delete", { versionId, path }),
+  serverModCheck: (versionId: string) =>
+    invoke<ServerModCheck>("server_mod_check", { versionId }),
+  serverPlugins: (versionId: string) =>
+    invoke<ServerPlugin[]>("server_plugins", { versionId }),
+  serverPluginToggle: (versionId: string, file: string, enabled: boolean) =>
+    invoke<void>("server_plugin_toggle", { versionId, file, enabled }),
+  serverPluginRemove: (versionId: string, file: string) =>
+    invoke<void>("server_plugin_remove", { versionId, file }),
+  serverPluginImport: (versionId: string, paths: string[]) =>
+    invoke<number>("server_plugin_import", { versionId, paths }),
+  serverPluginsUpdates: (versionId: string) =>
+    invoke<ServerPluginUpdateReport>("server_plugins_updates", { versionId }),
+  serverPackExport: (versionId: string, target: string) =>
+    invoke<ServerPackExport>("server_pack_export", { versionId, target }),
   terracottaPrepare: () => invoke<TcStatus>("terracotta_prepare"),
   terracottaStatus: () => invoke<TcStatus>("terracotta_status"),
   terracottaHost: (room: string | null, player: string | null) =>
