@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 use tauri::AppHandle;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
@@ -690,22 +689,14 @@ async fn fetch_temurin_majors(cfg: &Config) -> Result<Vec<u32>> {
     Ok(adoptium_majors(&releases))
 }
 
-async fn fetch_zulu_packages(_cfg: &Config) -> Result<Vec<ZuluPackage>> {
+async fn fetch_zulu_packages(cfg: &Config) -> Result<Vec<ZuluPackage>> {
     let client = crate::http::client();
-    let response = client
-        .get(ZULU_PACKAGES_URL)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(30))
-        .send()
+    // 与其它元数据请求走同一条路径（候选列表 + 重试 + 45s 总超时）：
+    // 原来是裸发一次、30s 就放弃，Azul 偶发 5xx 时整个版本列表直接变空
+    let bytes = download::get_bytes(&client, ZULU_PACKAGES_URL, cfg.use_mirror())
         .await
         .context("查询 Azul Zulu 版本列表失败")?;
-    if !response.status().is_success() {
-        bail!("Azul Zulu 版本列表返回 HTTP {}", response.status());
-    }
-    response
-        .json::<Vec<ZuluPackage>>()
-        .await
-        .context("解析 Azul Zulu 返回失败")
+    serde_json::from_slice(&bytes).context("解析 Azul Zulu 返回失败")
 }
 
 fn zulu_majors(packages: &[ZuluPackage]) -> Vec<u32> {
