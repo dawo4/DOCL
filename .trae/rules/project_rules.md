@@ -40,7 +40,8 @@
   ```
 
   端口以系统代理实际设置为准（`HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyServer`）。
-- 本机 git 未配置全局身份。提交时用 `-c` 临时指定历史作者，避免写入配置：
+- 本仓库已配置**仓库级**提交身份（`git config user.name/user.email`，只影响本仓库，全局仍未配置），
+  在本仓库直接 `git commit` 即可。其他仓库仍需提交时用 `-c` 临时指定，避免写入全局配置：
 
   ```powershell
   git -c user.name="dawo4" -c user.email="dawo4@users.noreply.github.com" commit -m "..."
