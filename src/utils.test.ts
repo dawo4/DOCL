@@ -3,6 +3,8 @@ import {
   formatBytes,
   formatDuration,
   formatSpeed,
+  filterJavaRuntimeMajors,
+  isLtsJavaMajor,
   isSupportedLoader,
   loaderLabel,
   matchVersionFilter,
@@ -77,5 +79,23 @@ describe("isSupportedLoader", () => {
     expect(isSupportedLoader("cleanroom")).toBe(true);
     expect(isSupportedLoader("liteloader")).toBe(true);
     expect(isSupportedLoader("unknown")).toBe(false);
+  });
+});
+
+describe("Java 运行时版本筛选", () => {
+  it("只把 8、11 与 17 之后的 LTS 当成长版本", () => {
+    expect(isLtsJavaMajor(8)).toBe(true);
+    expect(isLtsJavaMajor(11)).toBe(true);
+    expect(isLtsJavaMajor(16)).toBe(false);
+    expect(isLtsJavaMajor(17)).toBe(true);
+    expect(isLtsJavaMajor(21)).toBe(true);
+    expect(isLtsJavaMajor(25)).toBe(true);
+    expect(isLtsJavaMajor(29)).toBe(true);
+  });
+
+  it("只显示 LTS 时隐藏非 LTS 版本，关闭后恢复全部版本", () => {
+    const all = [8, 16, 17, 21, 25];
+    expect(filterJavaRuntimeMajors(all, true)).toEqual([8, 17, 21, 25]);
+    expect(filterJavaRuntimeMajors(all, false)).toEqual(all);
   });
 });

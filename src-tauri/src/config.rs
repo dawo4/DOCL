@@ -61,6 +61,9 @@ pub struct Config {
     pub extra_java_paths: Vec<String>,
     /// 启动器下载 Java 时的安装根目录，留空表示用内置 runtime 目录
     pub java_install_dir: Option<String>,
+    /// 下载 Java 运行时的版本下拉只显示长期支持（LTS）大版本；关闭后显示全部版本
+    #[serde(default = "default_true")]
+    pub java_runtime_lts_only: bool,
     /// 最大内存（MB）
     pub memory_mb: u32,
     /// 自动按系统内存推荐分配
@@ -69,6 +72,11 @@ pub struct Config {
     pub memory_mode: String,
     /// 额外 JVM 参数
     pub java_args: String,
+    /// 额外 classpath 前置项（jar 或目录）。相对路径按游戏目录解析；
+    /// 启动时会放在启动器生成的 classpath 最前面，GTNH / lwjgl3ify 用它固定
+    /// RfbSystemClassLoader 所在 jar 的顺序。
+    #[serde(default)]
+    pub extra_classpath: Vec<String>,
     /// 额外游戏参数
     pub game_args: String,
     /// 启动前执行的命令
@@ -169,10 +177,12 @@ impl Default for Config {
             java_path: None,
             extra_java_paths: Vec::new(),
             java_install_dir: None,
+            java_runtime_lts_only: true,
             memory_mb: 4096,
             memory_auto: true,
             memory_mode: "auto".into(),
             java_args: String::new(),
+            extra_classpath: Vec::new(),
             game_args: String::new(),
             pre_launch: String::new(),
             disable_launch_wrapper: false,
@@ -630,6 +640,18 @@ mod tests {
         value.as_object_mut().unwrap().remove("extra_java_paths");
         let cfg: Config = serde_json::from_value(value).unwrap();
         assert!(cfg.extra_java_paths.is_empty());
+    }
+
+    /// 旧配置没有 Java 下载筛选字段时默认只看 LTS 版本
+    #[test]
+    fn old_config_without_java_lts_filter_defaults_to_lts_only() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("java_runtime_lts_only");
+        let cfg: Config = serde_json::from_value(value).unwrap();
+        assert!(cfg.java_runtime_lts_only);
     }
 
     /// 整包搬家：旧根目录下的路径要改成新根，且不能误伤前缀相同的兄弟目录

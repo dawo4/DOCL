@@ -7,12 +7,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::AppHandle;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
 const RUNTIME_ALL_URL: &str =
     "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+
+const ADOPTIUM_RELEASES_URL: &str = "https://api.adoptium.net/v3/info/available_releases";
+const ZULU_PACKAGES_URL: &str = "https://api.azul.com/metadata/v1/zulu/packages/?os=windows&arch=x64&java_package_type=jdk&archive_type=zip&release_status=ga&availability_types=CA&latest=true&page_size=1000";
+const CORRETTO_CATALOG_URL: &str =
+    "https://corretto.github.io/corretto-downloads/latest_links/indexmap_with_checksum.json";
+const ORACLE_VERSIONS_URL: &str = "https://java.oraclecloud.com/javaVersions";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct JavaInfo {
@@ -315,7 +322,7 @@ pub fn detect(cfg: &Config) -> Vec<JavaInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_vendor, pick_for_major, pick_runtime_component, vendor_majors, JavaInfo};
+    use super::*;
     use crate::models::{RuntimeEntry, RuntimeManifestRef, RuntimeVersion};
 
     fn java(major: u32) -> JavaInfo {
@@ -353,10 +360,82 @@ mod tests {
     }
 
     #[test]
-    fn oracle_majors_are_limited_to_supported_lts() {
-        assert_eq!(vendor_majors("oracle"), vec![17, 21, 25]);
-        assert!(vendor_majors("temurin").contains(&21));
+    fn vendor_fallbacks_cover_all_released_feature_versions() {
+        assert_eq!(vendor_majors("oracle"), (17..=27).collect::<Vec<_>>());
+        assert!(vendor_majors("temurin").contains(&16));
+        assert!(vendor_majors("temurin").contains(&27));
+        assert!(vendor_majors("corretto").contains(&15));
+        assert!(vendor_majors("corretto").contains(&27));
+        assert!(vendor_majors("zulu").contains(&9));
+        assert!(vendor_majors("zulu").contains(&27));
     }
+
+    /// 各发行版目录接口返回的版本都要能解析成完整的大版本列表，
+    /// 而不是只保留 LTS 或旧版写死的几个版本。
+    #[test]
+    fn vendor_catalog_parsers_collect_all_majors() {
+        let adoptium = AdoptiumReleases {
+            available_releases: vec![25, 8, 17, 21, 16, 27, 17],
+        };
+        assert_eq!(adoptium_majors(&adoptium), vec![8, 16, 17, 21, 25, 27]);
+
+        let zulu = vec![
+            ZuluPackage {
+                name: "zulu16.32.15-ca-fx-jdk16.0.2-win_x64.zip".into(),
+                download_url: "https://example.com/16.zip".into(),
+                java_version: vec![16, 0, 2],
+            },
+            ZuluPackage {
+                name: "zulu27.30.201-ca-jdk27.0.1.1-win_x64.zip".into(),
+                download_url: "https://example.com/27.zip".into(),
+                java_version: vec![27, 0, 1, 1],
+            },
+        ];
+        assert_eq!(zulu_majors(&zulu), vec![16, 27]);
+
+        let oracle = OracleVersions {
+            items: vec![
+                OracleVersion {
+                    jdk_version: "27".into(),
+                },
+                OracleVersion {
+                    jdk_version: "18".into(),
+                },
+                OracleVersion {
+                    jdk_version: "invalid".into(),
+                },
+            ],
+        };
+        assert_eq!(oracle_majors(&oracle), vec![17, 18, 27]);
+
+        let mut jdks = HashMap::new();
+        for major in ["8", "15", "27"] {
+            jdks.insert(
+                major.to_string(),
+                CorrettoJdk {
+                    zip: Some(CorrettoZip {
+                        resource: format!("/r/{major}.zip"),
+                        checksum_sha256: "x".into(),
+                    }),
+                },
+            );
+        }
+        // 没有 Windows zip 的条目不能出现在可下载版本里
+        jdks.insert("99".into(), CorrettoJdk { zip: None });
+        let catalog = CorrettoCatalog {
+            windows: Some(CorrettoPlatform {
+                x64: Some(CorrettoArch { jdk: Some(jdks) }),
+            }),
+        };
+        assert_eq!(corretto_majors(&catalog), vec![8, 15, 27]);
+        assert_eq!(
+            corretto_jdks(&catalog)
+                .get(&27)
+                .map(|zip| zip.resource.as_str()),
+            Some("/r/27.zip")
+        );
+    }
+
 
     #[test]
     fn exact_major_wins_over_newer_runtime() {
@@ -486,13 +565,192 @@ pub(crate) fn pick_runtime_component(
     candidates.into_iter().next()
 }
 
-/// 第三方发行版固定提供这些大版本；Mojang 官方目录另行动态读取。
+/// 第三方发行版目录接口不可用时的兜底列表。正常情况下列表由
+/// `available_vendor_majors` 从各发行版官方目录实时读取。
 pub fn vendor_majors(source: &str) -> Vec<u32> {
     match source {
-        "temurin" | "zulu" => vec![8, 11, 16, 17, 21, 25],
-        "corretto" => vec![8, 11, 17, 21, 25],
-        "oracle" => vec![17, 21, 25],
+        "temurin" => vec![8, 11, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+        "zulu" => (8..=27).collect(),
+        "corretto" => vec![8, 11, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+        "oracle" => (17..=27).collect(),
         _ => Vec::new(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct AdoptiumReleases {
+    #[serde(default)]
+    available_releases: Vec<u32>,
+}
+
+fn adoptium_majors(releases: &AdoptiumReleases) -> Vec<u32> {
+    let mut majors: Vec<u32> = releases
+        .available_releases
+        .iter()
+        .copied()
+        .filter(|major| *major >= 8)
+        .collect();
+    majors.sort_unstable();
+    majors.dedup();
+    majors
+}
+
+#[derive(Deserialize, Default)]
+struct CorrettoCatalog {
+    #[serde(default)]
+    windows: Option<CorrettoPlatform>,
+}
+
+#[derive(Deserialize, Default)]
+struct CorrettoPlatform {
+    #[serde(default)]
+    x64: Option<CorrettoArch>,
+}
+
+#[derive(Deserialize, Default)]
+struct CorrettoArch {
+    #[serde(default)]
+    jdk: Option<HashMap<String, CorrettoJdk>>,
+}
+
+#[derive(Deserialize, Default)]
+struct CorrettoJdk {
+    #[serde(default)]
+    zip: Option<CorrettoZip>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct CorrettoZip {
+    #[serde(default)]
+    resource: String,
+    #[serde(default)]
+    checksum_sha256: String,
+}
+
+fn corretto_jdks(catalog: &CorrettoCatalog) -> HashMap<u32, CorrettoZip> {
+    let mut out = HashMap::new();
+    let Some(platform) = catalog.windows.as_ref() else {
+        return out;
+    };
+    let Some(arch) = platform.x64.as_ref() else {
+        return out;
+    };
+    let Some(jdks) = arch.jdk.as_ref() else {
+        return out;
+    };
+    for (key, entry) in jdks {
+        let Ok(major) = key.parse::<u32>() else {
+            continue;
+        };
+        if let Some(zip) = entry.zip.as_ref().filter(|zip| !zip.resource.is_empty()) {
+            out.insert(major, zip.clone());
+        }
+    }
+    out
+}
+
+fn corretto_majors(catalog: &CorrettoCatalog) -> Vec<u32> {
+    let mut majors: Vec<u32> = corretto_jdks(catalog).into_keys().collect();
+    majors.sort_unstable();
+    majors
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct OracleVersion {
+    #[serde(default)]
+    jdk_version: String,
+}
+
+#[derive(Deserialize, Default)]
+struct OracleVersions {
+    #[serde(default)]
+    items: Vec<OracleVersion>,
+}
+
+fn oracle_majors(response: &OracleVersions) -> Vec<u32> {
+    let mut majors: Vec<u32> = response
+        .items
+        .iter()
+        .filter_map(|item| item.jdk_version.parse::<u32>().ok())
+        // 官方 Java 下载直链只覆盖 17 及以上；8/11 需要 OTN 账号，不能直接下载
+        .filter(|major| *major >= 17)
+        .collect();
+    // Oracle 的版本清单接口目前不列 17，但 17 的归档直链仍然可用
+    majors.push(17);
+    majors.sort_unstable();
+    majors.dedup();
+    majors
+}
+
+async fn fetch_temurin_majors(cfg: &Config) -> Result<Vec<u32>> {
+    let client = crate::http::client();
+    let releases: AdoptiumReleases =
+        download::get_json(&client, ADOPTIUM_RELEASES_URL, cfg.use_mirror()).await?;
+    Ok(adoptium_majors(&releases))
+}
+
+async fn fetch_zulu_packages(_cfg: &Config) -> Result<Vec<ZuluPackage>> {
+    let client = crate::http::client();
+    let response = client
+        .get(ZULU_PACKAGES_URL)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .context("查询 Azul Zulu 版本列表失败")?;
+    if !response.status().is_success() {
+        bail!("Azul Zulu 版本列表返回 HTTP {}", response.status());
+    }
+    response
+        .json::<Vec<ZuluPackage>>()
+        .await
+        .context("解析 Azul Zulu 返回失败")
+}
+
+fn zulu_majors(packages: &[ZuluPackage]) -> Vec<u32> {
+    let mut majors: Vec<u32> = packages
+        .iter()
+        .filter_map(|package| package.java_version.first().copied())
+        .filter(|major| *major >= 8)
+        .collect();
+    majors.sort_unstable();
+    majors.dedup();
+    majors
+}
+
+async fn fetch_zulu_majors(cfg: &Config) -> Result<Vec<u32>> {
+    Ok(zulu_majors(&fetch_zulu_packages(cfg).await?))
+}
+
+async fn fetch_corretto_catalog(cfg: &Config) -> Result<CorrettoCatalog> {
+    let client = crate::http::client();
+    download::get_json(&client, CORRETTO_CATALOG_URL, cfg.use_mirror()).await
+}
+
+async fn fetch_corretto_majors(cfg: &Config) -> Result<Vec<u32>> {
+    Ok(corretto_majors(&fetch_corretto_catalog(cfg).await?))
+}
+
+async fn fetch_oracle_majors(cfg: &Config) -> Result<Vec<u32>> {
+    let client = crate::http::client();
+    let versions: OracleVersions =
+        download::get_json(&client, ORACLE_VERSIONS_URL, cfg.use_mirror()).await?;
+    Ok(oracle_majors(&versions))
+}
+
+/// 从发行版官方目录读取所有可下载的大版本；目录接口失败时退回内置兜底列表。
+pub async fn available_vendor_majors(cfg: &Config, source: &str) -> Vec<u32> {
+    let fetched = match source {
+        "temurin" => fetch_temurin_majors(cfg).await.ok(),
+        "zulu" => fetch_zulu_majors(cfg).await.ok(),
+        "corretto" => fetch_corretto_majors(cfg).await.ok(),
+        "oracle" => fetch_oracle_majors(cfg).await.ok(),
+        _ => None,
+    };
+    match fetched {
+        Some(majors) if !majors.is_empty() => majors,
+        _ => vendor_majors(source),
     }
 }
 
@@ -580,10 +838,15 @@ struct TemurinPackage {
     size: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ZuluPackage {
     #[serde(default)]
     download_url: String,
+    #[serde(default)]
+    name: String,
+    /// 例如 [21, 0, 2]；第一个元素即大版本
+    #[serde(default)]
+    java_version: Vec<u32>,
 }
 
 struct RuntimeZip {
@@ -649,19 +912,17 @@ async fn install_zulu(
 ) -> Result<JavaInfo> {
     let client = crate::http::client();
     progress.set_message(format!("正在查询 Azul Zulu Java {major}…"));
-    let url = format!(
-        "https://api.azul.com/metadata/v1/zulu/packages/?java_version={major}&os=windows&arch=x64&java_package_type=jdk&archive_type=zip&release_status=ga&availability_types=CA&latest=true"
-    );
-    let response = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .context("查询 Azul Zulu 下载地址失败")?;
-    let packages: Vec<ZuluPackage> = response.json().await.context("解析 Azul Zulu 返回失败")?;
+    let packages = fetch_zulu_packages(cfg).await?;
     let package = packages
         .iter()
-        .find(|item| !item.download_url.is_empty())
+        .filter(|item| {
+            !item.download_url.is_empty() && item.java_version.first() == Some(&major)
+        })
+        // 同一个大版本会同时返回普通 JDK、带 JavaFX 和 CRaC 的构建，优先普通 JDK
+        .min_by_key(|item| {
+            let name = item.name.to_ascii_lowercase();
+            u8::from(name.contains("-fx-") || name.contains("-crac-"))
+        })
         .ok_or_else(|| anyhow!("Azul Zulu 没有 Java {major} 的 Windows x64 JDK"))?;
     let size = remote_size(&client, &package.download_url).await;
     install_zip_runtime(
@@ -685,14 +946,24 @@ async fn install_corretto(
     major: u32,
     progress: Arc<ProgressState>,
 ) -> Result<JavaInfo> {
-    if !vendor_majors("corretto").contains(&major) {
-        bail!("Amazon Corretto 没有 Java {major} 的 Windows x64 JDK");
-    }
     let client = crate::http::client();
     progress.set_message(format!("正在查询 Amazon Corretto Java {major}…"));
-    let url = format!(
-        "https://corretto.aws/downloads/latest/amazon-corretto-{major}-x64-windows-jdk.zip"
-    );
+    let catalog = fetch_corretto_catalog(cfg).await.ok();
+    let entry = catalog.as_ref().and_then(|catalog| corretto_jdks(catalog).get(&major).cloned());
+    let (url, sha256) = if let Some(entry) = entry {
+        (
+            format!("https://corretto.aws{}", entry.resource),
+            (!entry.checksum_sha256.is_empty()).then_some(entry.checksum_sha256),
+        )
+    } else {
+        if !vendor_majors("corretto").contains(&major) {
+            bail!("Amazon Corretto 没有 Java {major} 的 Windows x64 JDK");
+        }
+        (
+            format!("https://corretto.aws/downloads/latest/amazon-corretto-{major}-x64-windows-jdk.zip"),
+            None,
+        )
+    };
     let size = remote_size(&client, &url).await;
     install_zip_runtime(
         app,
@@ -701,7 +972,7 @@ async fn install_corretto(
         RuntimeZip {
             url,
             size,
-            sha256: None,
+            sha256,
             label: format!("Corretto Java {major}"),
             dir_name: format!("corretto-jdk-{major}"),
         },
@@ -717,30 +988,35 @@ async fn install_oracle(
     major: u32,
     progress: Arc<ProgressState>,
 ) -> Result<JavaInfo> {
-    let (version, url) = match major {
+    let (version, url): (String, String) = match major {
         17 => (
-            "17.0.12",
-            "https://download.oracle.com/java/17/archive/jdk-17.0.12_windows-x64_bin.zip",
+            "17.0.12".into(),
+            "https://download.oracle.com/java/17/archive/jdk-17.0.12_windows-x64_bin.zip".into(),
         ),
         21 => (
-            "21.0.2",
-            "https://download.oracle.com/java/21/archive/jdk-21.0.2_windows-x64_bin.zip",
+            "21.0.2".into(),
+            "https://download.oracle.com/java/21/archive/jdk-21.0.2_windows-x64_bin.zip".into(),
         ),
         25 => (
-            "25",
-            "https://download.oracle.com/java/25/latest/jdk-25_windows-x64_bin.zip",
+            "25".into(),
+            "https://download.oracle.com/java/25/latest/jdk-25_windows-x64_bin.zip".into(),
         ),
-        _ => bail!("Oracle JDK 暂只提供 Java 17 / 21 / 25 的 Windows x64 包"),
+        other => (
+            other.to_string(),
+            format!(
+                "https://download.oracle.com/java/{other}/archive/jdk-{other}_windows-x64_bin.zip"
+            ),
+        ),
     };
     let client = crate::http::client();
     progress.set_message(format!("正在查询 Oracle JDK {version}…"));
-    let size = remote_size(&client, url).await;
+    let size = remote_size(&client, &url).await;
     install_zip_runtime(
         app,
         cfg,
         progress,
         RuntimeZip {
-            url: url.to_string(),
+            url,
             size,
             sha256: None,
             label: format!("Oracle JDK {version}"),

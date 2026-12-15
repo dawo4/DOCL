@@ -74,6 +74,49 @@ pub(crate) fn split_args(raw: &str) -> Vec<String> {
     out
 }
 
+/// 旧版 Prism 导入按 token 去重，把重复的 `--add-opens` / `--add-exports` /
+/// `--add-reads` 标志合并掉了，只剩一串 `java.base/...=ALL-UNNAMED`。JVM 会把
+/// 第一个裸值之后的内容当成主类 / 应用参数，后面的 `-cp` 也就失效了。
+/// 这里按目标格式把缺失的标志补回来；已经正确的参数不会变化。
+pub(crate) fn normalized_java_args(raw: &str) -> String {
+    fn is_target(value: &str) -> bool {
+        !value.starts_with('-')
+            && value.contains('/')
+            && value.contains('=')
+            && !value.chars().any(char::is_whitespace)
+    }
+    let tokens = split_args(raw);
+    let mut out: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        out.push(token.clone());
+        if matches!(token.as_str(), "--add-opens" | "--add-exports" | "--add-reads") {
+            if let Some(value) = tokens.get(index + 1) {
+                if is_target(value) {
+                    out.push(value.clone());
+                    index += 2;
+                    while let Some(next) = tokens.get(index) {
+                        if is_target(next) {
+                            out.push(token.clone());
+                            out.push(next.clone());
+                            index += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    out.iter()
+        .map(|token| quote_arg(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 内存管理预设，返回需要追加的 GC 参数。
 fn memory_args(mode: &str, java_major: u32) -> Vec<&'static str> {
     match mode {
@@ -86,7 +129,11 @@ fn memory_args(mode: &str, java_major: u32) -> Vec<&'static str> {
             "-XX:G1HeapRegionSize=32M",
         ],
         "zgc" => {
-            if java_major >= 21 {
+            // ZGenerational 在 Java 24 已被移除，继续传入只会得到一条 VM 警告；
+            // Java 24+ 的 ZGC 默认就是分代模式，无需再显式开启。
+            if java_major >= 24 {
+                vec!["-XX:+UseZGC"]
+            } else if java_major >= 21 {
                 vec!["-XX:+UseZGC", "-XX:+ZGenerational"]
             } else if java_major >= 15 {
                 vec!["-XX:+UseZGC"]
@@ -253,6 +300,353 @@ fn version_meta_jar(game_root: &Path, root_id: &str) -> Option<PathBuf> {
     Some(dest)
 }
 
+/// 同一条 classpath 路径的比较键（Windows 大小写不敏感）
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+}
+
+/// 用当前平台的路径分隔符（Windows 是 `;`）拼 classpath。
+fn join_classpath(entries: &[PathBuf]) -> String {
+    match std::env::join_paths(entries.iter().map(|p| p.as_os_str())) {
+        Ok(joined) => joined.to_string_lossy().to_string(),
+        Err(_) => entries
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// jar 里是否带 RetroFuturaBootstrap 的系统类加载器。
+fn jar_has_rfb_loader(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let found = archive
+        .by_name("com/gtnewhorizons/retrofuturabootstrap/RfbSystemClassLoader.class")
+        .is_ok();
+    found
+}
+
+/// 只遍历 jar 文件名，按需再打开 jar 检查内容。
+fn scan_jars(dir: &Path, depth: u8, visit: &mut impl FnMut(&Path, &str)) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            scan_jars(&path, depth - 1, visit);
+        } else if kind.is_file() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".jar") {
+                visit(&path, &name);
+            }
+        }
+    }
+}
+
+fn push_extra(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.exists() {
+        return;
+    }
+    let key = path_key(&path);
+    if out.iter().any(|item| path_key(item) == key) {
+        return;
+    }
+    out.push(path);
+}
+
+/// 把配置里的额外 classpath 项解析成真实路径。相对路径依次按游戏根目录、
+/// 实例目录、实例版本目录解析，方便用户写 `libraries/.../forgePatches.jar`。
+fn resolve_extra_path(cfg: &Config, version_id: &str, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        return path.exists().then_some(path);
+    }
+    let game_root = cfg.game_root();
+    let game_dir = crate::instance::game_dir(cfg, version_id);
+    for base in [
+        game_root.clone(),
+        game_dir,
+        game_root.join("versions").join(version_id),
+    ] {
+        let candidate = base.join(raw);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 这个实例是否使用 GTNH / lwjgl3ify 的 RetroFuturaBootstrap 启动链。
+fn is_rfb_instance(cfg: &Config, version_id: &str, detail: &VersionDetail) -> bool {
+    let main = detail.main_class.as_deref().unwrap_or_default().to_ascii_lowercase();
+    if main.contains("retrofuturabootstrap") || main.contains("rfbsystemclassloader") {
+        return true;
+    }
+    let custom = cfg.java_args.to_ascii_lowercase();
+    if custom.contains("rfbsystemclassloader") || custom.contains("retrofuturabootstrap") {
+        return true;
+    }
+    if let Some(args) = &detail.arguments {
+        if arg_values(&args.jvm).iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.contains("rfbsystemclassloader") || lower.contains("retrofuturabootstrap")
+        }) {
+            return true;
+        }
+    }
+    if detail
+        .libraries
+        .iter()
+        .any(|lib| lib.name.to_ascii_lowercase().contains("lwjgl3ify"))
+    {
+        return true;
+    }
+    let game_dir = crate::instance::game_dir(cfg, version_id);
+    std::fs::read_dir(game_dir.join("mods"))
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("lwjgl3ify-") && name.ends_with(".jar")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn library_classpath_path(cfg: &Config, lib: &Library) -> Option<PathBuf> {
+    let path = lib
+        .downloads
+        .as_ref()
+        .and_then(|d| d.artifact.as_ref())
+        .and_then(|a| a.path.clone())
+        .or_else(|| install::maven_path(&lib.name))?;
+    let full = cfg
+        .game_root()
+        .join("libraries")
+        .join(path.replace('/', "\\"));
+    full.is_file().then_some(full)
+}
+
+/// 解析要前置到 `-cp` 的额外项：先放配置里的显式项，再为 GTNH / RFB 实例
+/// 自动查找 `lwjgl3ify-*-forgePatches.jar`（`mods/lwjgl3ify-*.jar` 仅作为识别依据，
+/// 不带 RfbSystemClassLoader 的模组 jar 不会塞进系统 classpath）。
+fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &VersionDetail) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in &cfg.extra_classpath {
+        if let Some(path) = resolve_extra_path(cfg, version_id, raw) {
+            push_extra(&mut out, path);
+        }
+    }
+    if !is_rfb_instance(cfg, version_id, detail) {
+        return out;
+    }
+
+    let game_root = cfg.game_root();
+    let game_dir = crate::instance::game_dir(cfg, version_id);
+    let version_dir = game_root.join("versions").join(version_id);
+
+    // 清单里已经声明过的本地库优先按声明路径找；找到正确的 forgePatches jar
+    // 就停止自动搜索，避免把 libraries 里其他版本的旧 jar 也塞进系统 classpath。
+    let mut found = false;
+    for lib in &detail.libraries {
+        let lower = lib.name.to_ascii_lowercase();
+        if lower.contains("forgepatches") || lower.contains("lwjgl3ify") {
+            if let Some(path) = library_classpath_path(cfg, lib) {
+                let is_forge = lower.contains("forgepatches")
+                    || path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_ascii_lowercase().contains("forgepatches"))
+                        .unwrap_or(false);
+                if is_forge || jar_has_rfb_loader(&path) {
+                    push_extra(&mut out, path);
+                    found = true;
+                }
+            }
+        }
+    }
+
+    let collect = |dir: &Path, depth: u8, out: &mut Vec<PathBuf>| {
+        scan_jars(dir, depth, &mut |path, name| {
+            if name.contains("forgepatches")
+                || (name.contains("lwjgl3ify") && jar_has_rfb_loader(path))
+            {
+                push_extra(out, path.to_path_buf());
+            }
+        });
+    };
+
+    // 实例根目录可能直接放着 forgePatches.jar；库目录按 Maven 路径深层查找。
+    // 按优先级逐处搜索，找到一份就停。
+    if !found {
+        for dir in [
+            version_dir.clone(),
+            game_dir.clone(),
+            version_dir.join("libraries"),
+            game_dir.join("libraries"),
+            game_root.join("libraries"),
+        ] {
+            let depth = if dir.ends_with("libraries") { 8 } else { 1 };
+            let before = out.len();
+            collect(&dir, depth, &mut out);
+            if out.len() > before {
+                found = true;
+                break;
+            }
+        }
+    }
+
+    // 兜底：mods/lwjgl3ify-*.jar 自己带 RfbSystemClassLoader 时也能启动
+    if !found {
+        for mods in [version_dir.join("mods"), game_dir.join("mods")] {
+            for entry in std::fs::read_dir(&mods).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("lwjgl3ify-") && name.ends_with(".jar") {
+                    let path = entry.path();
+                    if jar_has_rfb_loader(&path) {
+                        push_extra(&mut out, path);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 把 classpath 接到 JVM 参数里：已有 -cp / -classpath 时只把额外项前置合并到
+/// 原来的值，绝不再追加第二个 -cp；否则使用启动器生成（已含额外前置项）的 classpath。
+fn attach_classpath(combined_jvm: &mut Vec<String>, classpath: &str, extra: &[PathBuf]) {
+    if let Some(index) = combined_jvm
+        .iter()
+        .position(|arg| arg == "-cp" || arg == "-classpath")
+    {
+        if !extra.is_empty() {
+            if let Some(value) = combined_jvm.get(index + 1).cloned() {
+                let mut parts = extra.to_vec();
+                for path in std::env::split_paths(&value) {
+                    let key = path_key(&path);
+                    if !parts.iter().any(|item| path_key(item) == key) {
+                        parts.push(path);
+                    }
+                }
+                combined_jvm[index + 1] = join_classpath(&parts);
+            }
+        }
+    } else {
+        combined_jvm.push("-cp".into());
+        combined_jvm.push(classpath.to_string());
+    }
+}
+
+fn quote_arg(arg: &str) -> String {
+    if arg.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn redact_arg(arg: &str) -> String {
+    let lower = arg.to_ascii_lowercase();
+    for key in [
+        "--accesstoken",
+        "--auth_access_token",
+        "--session",
+        "--password",
+        "--clienttoken",
+    ] {
+        if lower == key {
+            return arg.to_string();
+        }
+        if lower.starts_with(&format!("{key}=")) {
+            let head = arg.split('=').next().unwrap_or(arg);
+            return format!("{head}=<已隐藏>");
+        }
+    }
+    arg.to_string()
+}
+
+/// 启动时打到界面与 game.log 的命令摘要：classpath 只列前几项，令牌隐藏。
+fn launch_summary_lines(
+    java: &Path,
+    args: &[String],
+    main_class: &str,
+    extra: &[String],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "额外 classpath（前置 {} 项）：{}",
+        extra.len(),
+        if extra.is_empty() {
+            "无".to_string()
+        } else {
+            extra.join("；")
+        }
+    ));
+    let main_index = args.iter().position(|arg| arg == main_class);
+    let jvm = &args[..main_index.unwrap_or(args.len())];
+    let mut shown: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < jvm.len() {
+        let arg = &jvm[index];
+        if arg == "-cp" || arg == "-classpath" {
+            shown.push(arg.clone());
+            if let Some(value) = jvm.get(index + 1) {
+                let entries: Vec<PathBuf> = std::env::split_paths(value).collect();
+                let first: Vec<String> = entries
+                    .iter()
+                    .take(3)
+                    .map(|path| quote_arg(&path.to_string_lossy()))
+                    .collect();
+                let has_rfb_jars = entries.iter().any(|path| {
+                    let lower = path.to_string_lossy().to_ascii_lowercase();
+                    lower.contains("lwjgl3ify") || lower.contains("forgepatches")
+                });
+                shown.push(format!(
+                    "<{} 项，前 {} 项：{}；含 lwjgl3ify/forgePatches：{}>",
+                    entries.len(),
+                    first.len(),
+                    first.join("; "),
+                    has_rfb_jars
+                ));
+                index += 2;
+                continue;
+            }
+        }
+        shown.push(quote_arg(&redact_arg(arg)));
+        index += 1;
+    }
+    lines.push(format!(
+        "最终启动命令摘要：{} {} {} <游戏参数 {} 个，accessToken 等令牌已隐藏>",
+        quote_arg(&java.to_string_lossy()),
+        shown.join(" "),
+        main_class,
+        args.get(main_index.map(|i| i + 1).unwrap_or(args.len())..)
+            .map(|game| game.len())
+            .unwrap_or(0)
+    ));
+    lines
+}
+
 /// 版本隔离时每个实例都有独立的 options.txt；首次启动补一份中文并跳过
 /// 无障碍引导，避免每个新版本都被语言 / 辅助功能向导拦一次。
 fn ensure_default_options(game_dir: &Path) {
@@ -339,6 +733,10 @@ pub fn build(
         }
     }
 
+    // 额外 classpath 前置项：显式配置 + GTNH / lwjgl3ify 自动识别。
+    // 必须放在启动器原有 classpath 之前：JVM 在 System.initPhase3 就通过
+    // -Djava.system.class.loader 加载 RfbSystemClassLoader，不能等到后面才找到。
+    let extra_classpath = extra_classpath_entries(cfg, version_id, detail);
     let classpath_entries = {
         let mut entries = install::merged_classpath_entries(cfg, detail, jar_id.as_deref());
         // Forge / NeoForge 的版本 jar 是补丁后的客户端，不含 version.json；
@@ -353,13 +751,16 @@ pub fn build(
                 }
             }
         }
-        entries
+        let mut ordered: Vec<PathBuf> = extra_classpath.clone();
+        for entry in entries {
+            let key = path_key(&entry);
+            if !extra_classpath.iter().any(|extra| path_key(extra) == key) {
+                ordered.push(entry);
+            }
+        }
+        ordered
     };
-    let classpath = classpath_entries
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(";");
+    let classpath = join_classpath(&classpath_entries);
 
     let mut vars: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
     vars.insert("natives_directory", natives_dir.to_string_lossy().to_string());
@@ -462,7 +863,9 @@ pub fn build(
         combined_jvm.push("-Dauthlibinjector.noShowServerName".into());
     }
     combined_jvm.extend(jvm_args);
-    for custom in split_args(&cfg.java_args) {
+    // 兼容旧版 Prism 导入写坏的 JVM 参数：补回被合并掉的 --add-opens 标志，
+    // 否则第一个裸值后的 -cp 会被 JVM 当成应用参数，RfbSystemClassLoader 找不到。
+    for custom in split_args(&normalized_java_args(&cfg.java_args)) {
         combined_jvm.push(custom);
     }
     if !combined_jvm.iter().any(|a| a.starts_with("-Djava.library.path")) {
@@ -471,10 +874,7 @@ pub fn build(
             natives_dir.to_string_lossy()
         ));
     }
-    if !combined_jvm.iter().any(|a| a == "-cp" || a == "-classpath") {
-        combined_jvm.push("-cp".into());
-        combined_jvm.push(classpath);
-    }
+    attach_classpath(&mut combined_jvm, &classpath, &extra_classpath);
 
     let mut game_args: Vec<String> = Vec::new();
     if let Some(args) = &detail.arguments {
@@ -517,7 +917,11 @@ pub fn build(
     }
     command_args.extend(game_args);
 
-    Ok((PathBuf::from(java.path), command_args, Vec::new()))
+    let extra_paths: Vec<String> = extra_classpath
+        .iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    Ok((PathBuf::from(java.path), command_args, extra_paths))
 }
 
 /// 让 Windows 为这个 java.exe 选择独立/高性能显卡。
@@ -681,7 +1085,19 @@ pub fn spawn(
     let game_dir = crate::instance::game_dir(cfg, version_id);
     let mods_dir = game_dir.join("mods");
     let snapshot_version = version_id.to_string();
-    let (java_path, args, _) = build(cfg, &merged, version_id, account, server)?;
+    let (java_path, args, extra_classpath) = build(cfg, &merged, version_id, account, server)?;
+    let main_class = merged
+        .detail
+        .main_class
+        .clone()
+        .unwrap_or_else(|| "net.minecraft.client.main.Main".into());
+    let mut summary = launch_summary_lines(&java_path, &args, &main_class, &extra_classpath);
+    if extra_classpath.is_empty() && is_rfb_instance(cfg, version_id, &merged.detail) {
+        summary.push(
+            "警告：GTNH / RFB 实例没有找到 lwjgl3ify-forgePatches.jar（或带 RfbSystemClassLoader 的 jar），RfbSystemClassLoader 可能无法加载；请重新导入整合包或补回该文件。"
+                .into(),
+        );
+    }
 
     let _ = app.emit(
         "game-log",
@@ -690,6 +1106,15 @@ pub fn spawn(
             line: format!("使用 Java：{}", java_path.display()),
         },
     );
+    for line in &summary {
+        let _ = app.emit(
+            "game-log",
+            LogLine {
+                stream: "system".into(),
+                line: line.clone(),
+            },
+        );
+    }
     let _ = app.emit(
         "game-log",
         LogLine {
@@ -756,6 +1181,9 @@ pub fn spawn(
                 "=== DOCL 启动 {version_id} · Java {} · pid {pid} ===",
                 java_path.display()
             );
+            for line in &summary {
+                let _ = writeln!(writer, "{line}");
+            }
             let _ = writer.flush();
         }
     }
@@ -842,6 +1270,170 @@ pub fn kill(pid: u32) -> Result<()> {
     }
     cmd.status()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod extra_classpath_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "docl-launch-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn write_jar(path: &Path, entries: &[&str]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for entry in entries {
+            writer
+                .start_file(*entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn config_at(root: &Path) -> Config {
+        Config {
+            game_dir: root.to_string_lossy().to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn detail(main_class: &str) -> VersionDetail {
+        VersionDetail {
+            id: "GTNH-2.9.2".into(),
+            kind: "release".into(),
+            main_class: Some(main_class.into()),
+            assets: None,
+            client_version: None,
+            asset_index: None,
+            downloads: None,
+            libraries: Vec::new(),
+            arguments: None,
+            minecraft_arguments: None,
+            java_version: None,
+            logging: None,
+            inherits_from: None,
+            docl: None,
+        }
+    }
+
+    /// GTNH 实例：即使清单里没有声明，也要在库目录里找到 forgePatches jar，
+    /// 并在 mods/lwjgl3ify-*.jar 存在时识别出这是 RFB 实例。
+    #[test]
+    fn finds_forgepatches_jar_and_puts_it_first() {
+        let root = temp_root("rfb");
+        let cfg = config_at(&root);
+        let id = "GTNH-2.9.2";
+        let game_dir = crate::instance::game_dir(&cfg, id);
+        write_jar(&game_dir.join("mods/lwjgl3ify-3.1.0.jar"), &["mods.toml"]);
+        let forge_patches = root
+            .join("libraries/com/github/GTNewHorizons/lwjgl3ify/3.1.0/lwjgl3ify-3.1.0-forgePatches.jar");
+        write_jar(
+            &forge_patches,
+            &["com/gtnewhorizons/retrofuturabootstrap/RfbSystemClassLoader.class"],
+        );
+
+        let extras = extra_classpath_entries(
+            &cfg,
+            id,
+            &detail("com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread"),
+        );
+        assert_eq!(extras.first(), Some(&forge_patches));
+        // 不带 RFB 类的 mods/lwjgl3ify-*.jar 只用于识别，不塞进系统 classpath
+        assert!(!extras.iter().any(|path| path.ends_with("lwjgl3ify-3.1.0.jar")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 非 GTNH 实例不自动加任何东西；显式配置的相对路径（含空格 / 中文）照常前置。
+    #[test]
+    fn explicit_extra_classpath_handles_spaces_and_chinese() {
+        let root = temp_root("explicit");
+        let mut cfg = config_at(&root);
+        let jar = root.join("libraries/额外 库.jar");
+        write_jar(&jar, &["a"]);
+        cfg.extra_classpath = vec!["libraries/额外 库.jar".into()];
+
+        let normal = detail("net.minecraft.client.main.Main");
+        let mut plain = cfg.clone();
+        plain.extra_classpath.clear();
+        assert!(extra_classpath_entries(&plain, "1.20.1", &normal).is_empty());
+        let extras = extra_classpath_entries(&cfg, "1.20.1", &normal);
+        assert_eq!(extras, vec![jar.clone()]);
+
+        let joined = join_classpath(&[jar.clone(), root.join("libraries/base.jar")]);
+        let expected = std::env::join_paths([jar.as_os_str(), root.join("libraries/base.jar").as_os_str()])
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(joined, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 额外项只合并进同一个 -cp，不追加第二个；用户自带的 -cp 也能合并。
+    #[test]
+    fn extra_entries_merge_into_single_classpath_argument() {
+        let root = temp_root("merge");
+        let extras = vec![root.join("libraries/extra.jar")];
+        let base = join_classpath(&[root.join("libraries/base.jar")]);
+        let expected = join_classpath(&[
+            root.join("libraries/extra.jar"),
+            root.join("libraries/base.jar"),
+        ]);
+
+        let mut generated = vec!["-Xmx1G".to_string()];
+        attach_classpath(&mut generated, &expected, &extras);
+        assert_eq!(generated.iter().filter(|arg| *arg == "-cp").count(), 1);
+        assert_eq!(generated.last().map(String::as_str), Some(expected.as_str()));
+
+        let mut custom = vec!["-Xmx1G".to_string(), "-cp".into(), base.clone()];
+        attach_classpath(&mut custom, "ignored", &extras);
+        assert_eq!(custom.iter().filter(|arg| *arg == "-cp").count(), 1);
+        assert_eq!(custom.get(2).map(String::as_str), Some(expected.as_str()));
+
+        // 已有项不重复追加
+        let mut already = vec!["-cp".to_string(), expected.clone()];
+        attach_classpath(&mut already, "ignored", &extras);
+        assert_eq!(already.get(1).map(String::as_str), Some(expected.as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Java 24+ 已移除 ZGenerational，不能再主动添加。
+    #[test]
+    fn zgc_does_not_add_removed_flag_on_java_24_plus() {
+        assert!(!memory_args("zgc", 25).contains(&"-XX:+ZGenerational"));
+        assert!(!memory_args("zgc", 24).contains(&"-XX:+ZGenerational"));
+        assert!(memory_args("zgc", 21).contains(&"-XX:+ZGenerational"));
+    }
+
+    /// 旧版导入写坏的参数在启动前补回 --add-opens，已正确的参数保持不变。
+    #[test]
+    fn repairs_collapsed_add_opens_options() {
+        let broken = "-Djava.system.class.loader=com.gtnewhorizons.retrofuturabootstrap.RfbSystemClassLoader --add-opens java.base/java.io=ALL-UNNAMED java.base/java.lang=ALL-UNNAMED -Dfoo=1";
+        let tokens = split_args(&normalized_java_args(broken));
+        assert_eq!(
+            tokens,
+            vec![
+                "-Djava.system.class.loader=com.gtnewhorizons.retrofuturabootstrap.RfbSystemClassLoader",
+                "--add-opens",
+                "java.base/java.io=ALL-UNNAMED",
+                "--add-opens",
+                "java.base/java.lang=ALL-UNNAMED",
+                "-Dfoo=1",
+            ]
+        );
+        let correct = "--add-opens java.base/java.io=ALL-UNNAMED --add-opens java.base/java.lang=ALL-UNNAMED";
+        assert_eq!(normalized_java_args(correct), correct);
+    }
 }
 
 #[cfg(all(test, windows))]

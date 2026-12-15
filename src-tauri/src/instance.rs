@@ -26,6 +26,9 @@ pub struct InstanceMeta {
     pub memory_mode: Option<String>,
     pub java_path: Option<String>,
     pub java_args: Option<String>,
+    /// 额外 classpath 前置项（jar 或目录）。GTNH / lwjgl3ify 实例用它把
+    /// RfbSystemClassLoader 所在 jar 固定到 -cp 最前面；设置页不展示，保存时保留。
+    pub extra_classpath: Option<Vec<String>>,
     pub game_args: Option<String>,
     pub pre_launch: Option<String>,
     pub disable_launch_wrapper: Option<bool>,
@@ -81,6 +84,9 @@ pub fn save(cfg: &Config, version_id: &str, meta: &InstanceMeta) -> Result<()> {
 pub(crate) fn preserve_managed(incoming: &mut InstanceMeta, existing: &InstanceMeta) {
     if incoming.owned_deps.is_none() {
         incoming.owned_deps = existing.owned_deps.clone();
+    }
+    if incoming.extra_classpath.is_none() {
+        incoming.extra_classpath = existing.extra_classpath.clone();
     }
     if incoming.isolated.is_none() {
         incoming.isolated = existing.isolated;
@@ -320,7 +326,16 @@ pub fn all(cfg: &Config) -> HashMap<String, InstanceMeta> {
 
 /// 把版本级覆盖项叠到全局配置上，供启动时使用。
 pub fn apply(cfg: &Config, version_id: &str) -> Config {
-    let meta = get(cfg, version_id);
+    let mut meta = get(cfg, version_id);
+    // 旧版 Prism 导入把重复的 --add-opens 标志去重掉了，这里在叠配置前修复并写回；
+    // 否则后面的 -cp 会被当成游戏参数，RfbSystemClassLoader 加载失败。
+    if let Some(args) = meta.java_args.as_deref() {
+        let normalized = crate::launch::normalized_java_args(args);
+        if normalized != args {
+            meta.java_args = Some(normalized);
+            let _ = save(cfg, version_id, &meta);
+        }
+    }
     let mut merged = cfg.clone();
     if let Some(memory) = meta.memory_mb {
         merged.memory_mb = memory.max(512);
@@ -334,6 +349,13 @@ pub fn apply(cfg: &Config, version_id: &str) -> Config {
     }
     if let Some(args) = meta.java_args {
         merged.java_args = args;
+    }
+    if let Some(extra) = meta.extra_classpath {
+        for path in extra {
+            if !merged.extra_classpath.contains(&path) {
+                merged.extra_classpath.push(path);
+            }
+        }
     }
     if let Some(args) = meta.game_args {
         merged.game_args = args;

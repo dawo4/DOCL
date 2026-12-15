@@ -433,7 +433,11 @@ fn read_patch_plan(source: &Source) -> PatchPlan {
             }
         }
     }
-    plan.jvm_args = dedup(plan.jvm_args);
+    // 不能按 token 去重：`--add-opens`、`--add-exports` 等选项本身可以重复出现，
+    // 每次都要带自己的值。之前把重复的 `--add-opens` 合并成一个后，清单变成
+    // `--add-opens a=... b=...`，JVM 会把第一个值之后的参数当成主类 / 应用参数，
+    // 后面的 `-cp` 不再被当作虚拟机选项，于是 RfbSystemClassLoader 找不到。
+    // 同一对参数重复出现对 JVM 无害，保留原样最安全。
     plan
 }
 
@@ -1287,6 +1291,12 @@ pub async fn import(
                 }
             }
             other => {
+                // Prism 的辅助补丁组件（lwjgl3ify 的 forgepatches / launchargs、
+                // org.lwjgl3 等）不是可安装的加载器：它们的补丁会由 read_patch_plan
+                // 合并进实例清单，包内自带时直接略过，不再报「暂不支持，已跳过」。
+                if component.source == "bundle" {
+                    continue;
+                }
                 warnings.push(format!(
                     "{} 暂不支持，已跳过",
                     install::loader_display_name(other)
@@ -1335,6 +1345,26 @@ pub async fn import(
         write_instance_json(cfg, &instance_id, &parent)?;
     }
 
+    // 自包含实例启动早期就要加载 RfbSystemClassLoader，把包内本地库（含
+    // lwjgl3ify-forgePatches.jar）记成额外 classpath 前置项，启动时固定放最前。
+    let extra_classpath = if compose {
+        let entries: Vec<String> = plan
+            .local_libraries
+            .iter()
+            .filter_map(|name| install::maven_path(name))
+            .map(|relative| {
+                cfg.game_root()
+                    .join("libraries")
+                    .join(relative.replace('/', "\\"))
+            })
+            .filter(|path| path.is_file())
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        (!entries.is_empty()).then_some(entries)
+    } else {
+        None
+    };
+
     let mut java_args = plan.jvm_args.join(" ");
     if cfg!(target_os = "macos") && plan.traits.iter().any(|item| item == "FirstThreadOnMacOS") {
         java_args = format!("-XstartOnFirstThread {java_args}");
@@ -1362,7 +1392,8 @@ pub async fn import(
             memory_mb: preview.memory_mb,
             java_path: preview.java_path.clone(),
             java_args,
-            owned_deps: Some(owned_deps),
+            extra_classpath,
+            owned_deps: Some(owned_deps.clone()),
             ..Default::default()
         },
     )?;
@@ -1401,6 +1432,17 @@ pub async fn import(
         }
     }
 
+    // 自包含实例已经不再依赖导入时新建的原版 / 加载器版本；把它们从 versions
+    // 目录清掉（仍被其他实例引用的保留），避免版本文件夹里多出两个 1.7.10。
+    if compose {
+        let remaining = cleanup_owned_parents(cfg, &instance_id, &owned_deps);
+        if remaining.len() != owned_deps.len() {
+            let mut meta = instance::get(cfg, &instance_id);
+            meta.owned_deps = Some(remaining);
+            instance::save(cfg, &instance_id, &meta)?;
+        }
+    }
+
     // 导入完成，保留本次创建的实例目录
     guard.keep = true;
     Ok(MmcImportOutcome {
@@ -1435,6 +1477,28 @@ fn write_instance_json(cfg: &Config, id: &str, parent: &str) -> Result<()> {
         &serde_json::to_vec_pretty(&json)?,
     )?;
     Ok(())
+}
+
+/// 清理导入时新建、并且已经没有任何版本继承的父版本。返回仍保留的依赖列表
+/// （被其他实例引用、或删除失败的版本继续隐藏，避免版本页冒出来）。
+fn cleanup_owned_parents(cfg: &Config, instance_id: &str, owned: &[String]) -> Vec<String> {
+    let mut remaining = Vec::new();
+    for dep in owned {
+        if dep == instance_id {
+            continue;
+        }
+        if install::is_referenced(cfg, dep, &[instance_id.to_string()]) {
+            remaining.push(dep.clone());
+            continue;
+        }
+        let dir = install::resolve_version_dir(cfg, dep);
+        if dir.exists() && std::fs::remove_dir_all(&dir).is_err() {
+            remaining.push(dep.clone());
+            continue;
+        }
+        let _ = instance::remove(cfg, dep);
+    }
+    remaining
 }
 
 /// 原子地占住一个版本目录：并发导入同名实例时，`create_dir` 只有一个能成功，
@@ -2143,6 +2207,82 @@ mod tests {
         assert_eq!(
             plan.tweakers,
             vec!["b.Tweaker".to_string(), "a.Tweaker".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--add-opens` 这类选项可以合法地重复出现；导入不能按 token 去重，
+    /// 否则第一个目标之后的裸值会被 JVM 当成主类，后面的 -cp 随之失效。
+    #[test]
+    fn repeated_jvm_option_flags_are_preserved() {
+        let dir = temp_dir("jvm-args-repeat");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("mmc-pack.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("patches/forgepatches.json"),
+            r#"{"order":3,"+jvmArgs":["-Djava.system.class.loader=com.gtnewhorizons.retrofuturabootstrap.RfbSystemClassLoader","--enable-native-access","ALL-UNNAMED","--add-opens","java.base/java.io=ALL-UNNAMED","--add-opens","java.base/java.lang=ALL-UNNAMED","--add-opens","java.base/java.util=ALL-UNNAMED"]}"#,
+        )
+        .unwrap();
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(plan.jvm_args.len(), 9);
+        assert_eq!(plan.jvm_args.iter().filter(|arg| *arg == "--add-opens").count(), 3);
+        let joined = plan.jvm_args.join(" ");
+        let tokens = crate::launch::split_args(&joined);
+        assert_eq!(tokens.iter().filter(|arg| *arg == "--add-opens").count(), 3);
+        assert_eq!(tokens[3], "--add-opens");
+        assert_eq!(tokens[4], "java.base/java.io=ALL-UNNAMED");
+        assert_eq!(tokens[5], "--add-opens");
+        assert_eq!(tokens[6], "java.base/java.lang=ALL-UNNAMED");
+        assert_eq!(tokens[7], "--add-opens");
+        assert_eq!(tokens[8], "java.base/java.util=ALL-UNNAMED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GTNH 的 forgepatches / launchargs 是随包补丁，不是可安装加载器；
+    /// 预览不能把它们报成不支持，本地 forgePatches 库要到补丁计划里。
+    #[test]
+    fn gtnh_auxiliary_components_are_bundled_patches() {
+        let dir = temp_dir("gtnh-aux");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("mmc-pack.json"),
+            r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.7.10"},{"uid":"me.eigenraven.lwjgl3ify.forgepatches"},{"uid":"net.minecraftforge","version":"10.13.4.1614"},{"uid":"me.eigenraven.lwjgl3ify.launchargs"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/me.eigenraven.lwjgl3ify.forgepatches.json"),
+            r#"{"order":3,"+jvmArgs":["--add-opens","java.base/java.io=ALL-UNNAMED"],"libraries":[{"name":"com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches","MMC-hint":"local"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/me.eigenraven.lwjgl3ify.launchargs.json"),
+            r#"{"order":100,"mainClass":"com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/net.minecraftforge.json"),
+            r#"{"order":5,"libraries":[{"name":"net.minecraftforge:forge:10.13.4.1614"}]}"#,
+        )
+        .unwrap();
+
+        let preview = inspect(dir.to_str().unwrap()).unwrap();
+        assert!(preview
+            .components
+            .iter()
+            .all(|component| component.source == "bundle" && component.supported));
+        assert!(preview.components.iter().any(|component| component.loader == "forgepatches"));
+        assert!(preview.components.iter().any(|component| component.loader == "launchargs"));
+        assert!(preview.warnings.is_empty());
+
+        let plan = read_patch_plan(&Source::open(dir.to_str().unwrap()).unwrap());
+        assert_eq!(
+            plan.local_libraries,
+            vec!["com.github.GTNewHorizons:lwjgl3ify:3.1.0:forgePatches".to_string()]
+        );
+        assert_eq!(
+            plan.main_class.as_deref(),
+            Some("com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
