@@ -176,20 +176,32 @@ async function start() {
   busy.value = true;
   error.value = "";
   try {
-    // 原版已经装过就直接复用，不重复下载
-    if (!store.installed.some((item) => item.id === mcVersion.value)) {
+    // 以磁盘上的实际版本为准：store 缓存可能过期（外部启动器或手动拷贝装过原版），
+    // 判断错了会把用户已有的原版实例当成「本次向导新建」而合并删掉
+    await refreshInstalled();
+    // Cleanroom 是自包含清单，装它不需要原版底座，别白下一整套原版
+    const needsBase = loader.value !== "cleanroom";
+    let createdBase = false;
+    if (needsBase && !store.installed.some((item) => item.id === mcVersion.value)) {
       const base = await installVersion(mcVersion.value);
       if (!base) {
         error.value = "Minecraft 安装未完成，请查看下载任务里的原因";
         return;
       }
+      createdBase = true;
     }
     let target = mcVersion.value;
     if (loader.value !== "vanilla") {
+      // 本次向导现建的原版只是加载器的底座：合并成自包含版本并把它清掉，
+      // 否则版本库里会多出一个永远用不到的原版条目。
+      // 原版是用户早就装好的就保留，不能把人家已有的实例「转换」掉；
+      // Cleanroom 这类本身就是自包含清单的加载器也无法合并。
+      const mergeBase = createdBase && loader.value !== "cleanroom";
       const installed = await installLoader(
         mcVersion.value,
         loader.value,
-        loaderVersion.value || undefined
+        loaderVersion.value || undefined,
+        mergeBase
       );
       if (!installed) {
         error.value = "加载器安装未完成，请查看下载任务里的原因";

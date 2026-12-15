@@ -213,8 +213,12 @@ impl ProgressState {
                 last.percent = 100.0;
             }
         }
-        // 总进度：每完成一步走掉剩余距离的 45%，所以跨阶段连续、单调，
+        // 总进度：每完成一步走掉剩余距离的 20%，所以跨阶段连续、单调，
         // 不会出现「加载器装完显示 100%，接着下载整合包又回到 0%」。
+        // 系数不能太大：原来每步吃 45%，而「准备安装 / 获取版本信息」这类步骤
+        // 都是秒完成的，几步之后读数就冲到 90% 以上，和真实工作量完全脱钩。
+        // 步骤最多 MAX_STEPS 条，所以运行中读数最多推到 80% 出头，
+        // 剩下那截由前端按「任务已完成」补到 100%。
         let overall = if steps.is_empty() {
             0.0
         } else {
@@ -225,7 +229,7 @@ impl ProgressState {
                 .find(|step| !step.done)
                 .map(|step| (step.percent / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
-            let value = 100.0 * (1.0 - 0.55_f64.powf(done + current));
+            let value = 100.0 * (1.0 - 0.8_f64.powf(done + current));
             // 步骤列表会裁剪旧条目，用高水位兜住，避免读数倒退
             let key = (value * 100.0) as u64;
             let high = self.overall_high.fetch_max(key, Ordering::Relaxed).max(key);
@@ -1597,6 +1601,25 @@ mod tests {
         let next = progress.snapshot().overall;
         assert!(next >= first_done - 0.01, "{next} < {first_done}");
         assert!(next > 0.0 && next < 100.0);
+    }
+
+    /// 进度曲线不能因为几个秒完成的步骤就冲到 90% 以上
+    #[test]
+    fn overall_progress_stays_gentle_while_running() {
+        let progress = ProgressState::new("install");
+        for index in 0..5 {
+            // 模拟「准备安装 → 获取版本信息 → 获取资源索引 → 下载文件」这类步骤，
+            // 每步都很快跑完
+            progress.set_message(format!("步骤 {index}"));
+            progress.begin_phase(1, 100);
+            progress.bytes_done.store(100, Ordering::Relaxed);
+            let value = progress.snapshot().overall;
+            assert!(value < 90.0, "第 {} 步就到 {value}%，曲线太陡", index + 1);
+            assert!(
+                value < 100.0,
+                "运行中不应顶到 100%（收尾交给任务状态）"
+            );
+        }
     }
 
     /// 失败批次按任务分开存：清空一个任务的失败项不能影响并行中的另一个任务

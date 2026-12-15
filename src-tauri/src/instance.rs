@@ -327,13 +327,14 @@ pub fn all(cfg: &Config) -> HashMap<String, InstanceMeta> {
 /// 把版本级覆盖项叠到全局配置上，供启动时使用。
 pub fn apply(cfg: &Config, version_id: &str) -> Config {
     let mut meta = get(cfg, version_id);
-    // 旧版 Prism 导入把重复的 --add-opens 标志去重掉了，这里在叠配置前修复并写回；
+    // 旧版 Prism 导入把重复的 --add-opens 标志去重掉了，这里在叠配置前补回；
     // 否则后面的 -cp 会被当成游戏参数，RfbSystemClassLoader 加载失败。
+    // 只在内存里修：apply() 会被「只读」的启动自检和崩溃分析调用，
+    // 而且 split_args 会折叠空白 / 吞掉未配对的引号，写回等于静默改用户设置。
     if let Some(args) = meta.java_args.as_deref() {
         let normalized = crate::launch::normalized_java_args(args);
         if normalized != args {
             meta.java_args = Some(normalized);
-            let _ = save(cfg, version_id, &meta);
         }
     }
     let mut merged = cfg.clone();

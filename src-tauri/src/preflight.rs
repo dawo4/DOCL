@@ -199,7 +199,20 @@ pub fn check(cfg: &Config, version_id: &str) -> PreflightReport {
         crate::launch::split_args(&crate::launch::normalized_java_args(&cfg.java_args));
     loader_args.extend(crate::launch::profile_jvm_args(&merged.detail));
     if let Some(class) = install::system_class_loader_from_args(loader_args) {
-        let classpath = install::merged_classpath_entries(cfg, &merged.detail, merged.jar_id.as_deref());
+        let mut classpath =
+            install::merged_classpath_entries(cfg, &merged.detail, merged.jar_id.as_deref());
+        // 与 launch 对齐：额外 classpath 前置项（GTNH 的 forgePatches 等）也要参与判定，
+        // 否则「靠 extra_classpath 才找到 RfbSystemClassLoader」的实例会被自检误判成
+        // 阻断项，而 launch 实际是能起来的
+        for extra in crate::launch::extra_classpath_entries(cfg, version_id, &merged.detail) {
+            let key = extra.to_string_lossy().to_lowercase();
+            if !classpath
+                .iter()
+                .any(|item| item.to_string_lossy().to_lowercase() == key)
+            {
+                classpath.push(extra);
+            }
+        }
         if !install::classpath_contains_class(&classpath, &class) {
             push(
                 &mut issues,

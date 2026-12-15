@@ -220,6 +220,7 @@ onBeforeUnmount(() => {
     </button>
 
     <Teleport to="body">
+      <!-- 菜单挂在 body 上：标成弹窗的嵌套层，否则点选项会被当成「点弹窗外」而把整个弹窗关掉 -->
       <div
         v-if="open"
         ref="menu"
@@ -227,6 +228,7 @@ onBeforeUnmount(() => {
         role="listbox"
         tabindex="-1"
         :style="menuStyle"
+        data-dismissable-layer=""
         @keydown="onMenuKeydown"
       >
         <button
@@ -320,6 +322,9 @@ onBeforeUnmount(() => {
 .select__menu {
   position: fixed;
   z-index: 95;
+  /* 弹窗（reka Dialog）打开时会把 body 设成 pointer-events: none，
+     菜单是 Teleport 到 body 的，不显式恢复就会整块点不动（选项无 hover、无 click） */
+  pointer-events: auto;
   width: max-content;
   max-width: min(320px, calc(100vw - 16px));
   background: var(--surface-pop);

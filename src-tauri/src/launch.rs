@@ -455,7 +455,7 @@ fn library_classpath_path(cfg: &Config, lib: &Library) -> Option<PathBuf> {
 /// 解析要前置到 `-cp` 的额外项：先放配置里的显式项，再为 GTNH / RFB 实例
 /// 自动查找 `lwjgl3ify-*-forgePatches.jar`（`mods/lwjgl3ify-*.jar` 仅作为识别依据，
 /// 不带 RfbSystemClassLoader 的模组 jar 不会塞进系统 classpath）。
-fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &VersionDetail) -> Vec<PathBuf> {
+pub(crate) fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &VersionDetail) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for raw in &cfg.extra_classpath {
         if let Some(path) = resolve_extra_path(cfg, version_id, raw) {
@@ -545,26 +545,31 @@ fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &VersionDetai
 /// 把 classpath 接到 JVM 参数里：已有 -cp / -classpath 时只把额外项前置合并到
 /// 原来的值，绝不再追加第二个 -cp；否则使用启动器生成（已含额外前置项）的 classpath。
 fn attach_classpath(combined_jvm: &mut Vec<String>, classpath: &str, extra: &[PathBuf]) {
-    if let Some(index) = combined_jvm
+    let Some(index) = combined_jvm
         .iter()
         .position(|arg| arg == "-cp" || arg == "-classpath")
-    {
-        if !extra.is_empty() {
-            if let Some(value) = combined_jvm.get(index + 1).cloned() {
-                let mut parts = extra.to_vec();
-                for path in std::env::split_paths(&value) {
-                    let key = path_key(&path);
-                    if !parts.iter().any(|item| path_key(item) == key) {
-                        parts.push(path);
-                    }
-                }
-                combined_jvm[index + 1] = join_classpath(&parts);
-            }
-        }
-    } else {
+    else {
         combined_jvm.push("-cp".into());
         combined_jvm.push(classpath.to_string());
+        return;
+    };
+    // 用户写了 -cp 却没给值：补上启动器生成的那份，否则整条 classpath 会消失，
+    // 启动时只会得到「找不到主类」，界面上还看不出原因
+    let Some(value) = combined_jvm.get(index + 1).cloned() else {
+        combined_jvm.push(classpath.to_string());
+        return;
+    };
+    if extra.is_empty() {
+        return;
     }
+    let mut parts = extra.to_vec();
+    for path in std::env::split_paths(&value) {
+        let key = path_key(&path);
+        if !parts.iter().any(|item| path_key(item) == key) {
+            parts.push(path);
+        }
+    }
+    combined_jvm[index + 1] = join_classpath(&parts);
 }
 
 fn quote_arg(arg: &str) -> String {
