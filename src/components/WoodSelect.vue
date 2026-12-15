@@ -96,6 +96,26 @@ function moveActive(step: number) {
   if (!total) return;
   const start = active.value < 0 ? (step > 0 ? -1 : 0) : active.value;
   active.value = (start + step + total) % total;
+  revealActive();
+}
+
+/// 高亮项滚进可视区：方向键移动到看不见的选项上等于没动
+function revealActive() {
+  const item = menu.value?.children[active.value];
+  if (item instanceof HTMLElement) item.scrollIntoView({ block: "nearest" });
+}
+
+/// 首字母跳转：复用给触发键（弹窗里菜单拿不到焦点时也能用）
+function jumpByChar(char: string) {
+  const total = props.options.length;
+  for (let offset = 1; offset <= total; offset += 1) {
+    const index = (active.value + offset + total) % total;
+    if (props.options[index].label.toLowerCase().startsWith(char)) {
+      active.value = index;
+      revealActive();
+      return;
+    }
+  }
 }
 
 function onTriggerKeydown(event: KeyboardEvent) {
@@ -113,6 +133,34 @@ function onTriggerKeydown(event: KeyboardEvent) {
     event.preventDefault();
     if (!open.value) openMenu();
     else pickAt(active.value);
+    return;
+  }
+  if (!open.value) return;
+  // 弹窗里焦点会被 Dialog 的 focus trap 拉回，菜单本身拿不到键盘焦点，
+  // 所以 Home / End / Escape / Tab 与首字母跳转都在触发键上处理
+  switch (event.key) {
+    case "Home":
+      event.preventDefault();
+      active.value = 0;
+      revealActive();
+      return;
+    case "End":
+      event.preventDefault();
+      active.value = props.options.length - 1;
+      revealActive();
+      return;
+    case "Escape":
+      event.preventDefault();
+      closeMenu(true);
+      return;
+    case "Tab":
+      closeMenu();
+      return;
+    default:
+      break;
+  }
+  if (event.key.length === 1 && /\S/.test(event.key)) {
+    jumpByChar(event.key.toLowerCase());
   }
 }
 
@@ -186,7 +234,8 @@ watch(open, (value) => {
   if (value) {
     void nextTick(() => {
       positionMenu();
-      menu.value?.focus();
+      // 不抢 focus：弹窗（modal）里的 FocusScope 会把焦点拉回弹窗容器，
+      // 抢了也拿不到，而且会让键盘操作时有时无。键盘统一在触发键上处理。
     });
     window.addEventListener("scroll", onWindowScroll, true);
     window.addEventListener("resize", onResize);

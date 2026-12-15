@@ -208,6 +208,12 @@ async function start() {
         // 原版通常已经装好并被设为当前版本，刷新后用户能在版本页看到
         await refreshInstalled();
         await refreshConfig();
+        if (createdBase) {
+          notify(
+            `加载器没装成，已保留刚下载的原版 ${mcVersion.value}；不需要的话可以在版本库删掉`,
+            "err"
+          );
+        }
         return;
       }
       target = installed.id;

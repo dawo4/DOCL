@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::AppHandle;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 use winreg::RegKey;
@@ -730,8 +730,20 @@ async fn fetch_oracle_majors(cfg: &Config) -> Result<Vec<u32>> {
     Ok(oracle_majors(&versions))
 }
 
+/// 发行版大版本列表的进程内缓存：设置页来回切换下载源时不该每次都发网络请求，
+/// Zulu 一次要拉上千条包信息，弱网下会明显卡住。
+fn vendor_majors_cache() -> &'static Mutex<HashMap<String, Vec<u32>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u32>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// 从发行版官方目录读取所有可下载的大版本；目录接口失败时退回内置兜底列表。
 pub async fn available_vendor_majors(cfg: &Config, source: &str) -> Vec<u32> {
+    if let Ok(cache) = vendor_majors_cache().lock() {
+        if let Some(hit) = cache.get(source) {
+            return hit.clone();
+        }
+    }
     let fetched = match source {
         "temurin" => fetch_temurin_majors(cfg).await.ok(),
         "zulu" => fetch_zulu_majors(cfg).await.ok(),
@@ -740,7 +752,13 @@ pub async fn available_vendor_majors(cfg: &Config, source: &str) -> Vec<u32> {
         _ => None,
     };
     match fetched {
-        Some(majors) if !majors.is_empty() => majors,
+        Some(majors) if !majors.is_empty() => {
+            // 只缓存成功结果：接口失败时下次还要能重试
+            if let Ok(mut cache) = vendor_majors_cache().lock() {
+                cache.insert(source.to_string(), majors.clone());
+            }
+            majors
+        }
         _ => vendor_majors(source),
     }
 }

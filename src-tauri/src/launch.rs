@@ -403,7 +403,7 @@ fn resolve_extra_path(cfg: &Config, version_id: &str, raw: &str) -> Option<PathB
 }
 
 /// 这个实例是否使用 GTNH / lwjgl3ify 的 RetroFuturaBootstrap 启动链。
-fn is_rfb_instance(cfg: &Config, version_id: &str, detail: &VersionDetail) -> bool {
+fn is_rfb_instance(cfg: &Config, detail: &VersionDetail) -> bool {
     let main = detail.main_class.as_deref().unwrap_or_default().to_ascii_lowercase();
     if main.contains("retrofuturabootstrap") || main.contains("rfbsystemclassloader") {
         return true;
@@ -427,15 +427,10 @@ fn is_rfb_instance(cfg: &Config, version_id: &str, detail: &VersionDetail) -> bo
     {
         return true;
     }
-    let game_dir = crate::instance::game_dir(cfg, version_id);
-    std::fs::read_dir(game_dir.join("mods"))
-        .map(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                name.starts_with("lwjgl3ify-") && name.ends_with(".jar")
-            })
-        })
-        .unwrap_or(false)
+    // 只有「启动链确实是 RFB」才算数：mods 里放了 lwjgl3ify 只是装了模组，
+    // 不代表要用 RfbSystemClassLoader 启动。以前这里把「装了模组」当依据，
+    // 导致普通实例每次启动 / 自检都要把 libraries 整棵树扫一遍。
+    false
 }
 
 fn library_classpath_path(cfg: &Config, lib: &Library) -> Option<PathBuf> {
@@ -462,7 +457,7 @@ pub(crate) fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &V
             push_extra(&mut out, path);
         }
     }
-    if !is_rfb_instance(cfg, version_id, detail) {
+    if !is_rfb_instance(cfg, detail) {
         return out;
     }
 
@@ -503,6 +498,7 @@ pub(crate) fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &V
     // 实例根目录可能直接放着 forgePatches.jar；库目录按 Maven 路径深层查找。
     // 按优先级逐处搜索，找到一份就停。
     if !found {
+        let mut scanned: Vec<PathBuf> = Vec::new();
         for dir in [
             version_dir.clone(),
             game_dir.clone(),
@@ -510,6 +506,12 @@ pub(crate) fn extra_classpath_entries(cfg: &Config, version_id: &str, detail: &V
             game_dir.join("libraries"),
             game_root.join("libraries"),
         ] {
+            // 非版本隔离时 game_dir 就是 game_root，同一棵 libraries 不要走两遍
+            let key = path_key(&dir);
+            if scanned.iter().any(|item| path_key(item) == key) || !dir.is_dir() {
+                continue;
+            }
+            scanned.push(dir.clone());
             let depth = if dir.ends_with("libraries") { 8 } else { 1 };
             let before = out.len();
             collect(&dir, depth, &mut out);
@@ -1114,7 +1116,7 @@ pub fn spawn(
         .clone()
         .unwrap_or_else(|| "net.minecraft.client.main.Main".into());
     let mut summary = launch_summary_lines(&java_path, &args, &main_class, &extra_classpath);
-    if extra_classpath.is_empty() && is_rfb_instance(cfg, version_id, &merged.detail) {
+    if extra_classpath.is_empty() && is_rfb_instance(cfg, &merged.detail) {
         summary.push(
             "警告：GTNH / RFB 实例没有找到 lwjgl3ify-forgePatches.jar（或带 RfbSystemClassLoader 的 jar），RfbSystemClassLoader 可能无法加载；请重新导入整合包或补回该文件。"
                 .into(),
