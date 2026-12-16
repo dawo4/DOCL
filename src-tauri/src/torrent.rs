@@ -10,8 +10,10 @@ use crate::download::{self, ProgressState};
 use crate::linkdl;
 use anyhow::{anyhow, bail, Context, Result};
 use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
 use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions};
 use serde::Serialize;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -55,7 +57,39 @@ fn resolve_dir(cfg: &Config, dir: Option<&str>) -> PathBuf {
     }
 }
 
-async fn session(dir: &Path) -> Result<Arc<Session>> {
+/// 配置里的 KB/s → 引擎需要的字节/秒；0（不限速）对应引擎的 None。
+fn limit_bps(kbps: u32) -> Option<NonZeroU32> {
+    NonZeroU32::new(kbps.saturating_mul(1024))
+}
+
+fn limits_config(cfg: &Config) -> LimitsConfig {
+    LimitsConfig {
+        upload_bps: limit_bps(cfg.bt_up_limit),
+        download_bps: limit_bps(cfg.bt_down_limit),
+    }
+}
+
+/// librqbit 9.x 的会话级限速器用 ArcSwap 存，可在运行时直接替换；
+/// 下载与上传每个请求都会过一道会话级限速器，所以改限速不需要重建会话
+/// （重建会连带丢掉正在跑的任务，代价远大于动态改）。
+fn apply_limits_to(session: &Session, cfg: &Config) {
+    let limits = limits_config(cfg);
+    session.ratelimits.set_download_bps(limits.download_bps);
+    session.ratelimits.set_upload_bps(limits.upload_bps);
+}
+
+/// 设置保存后立即把新限速推给已存在的会话。
+/// 这里是同步命令上下文，拿不到锁（正有任务在建会话）就跳过：
+/// 下一个 BT 任务开始时还会应用一次，不会漏。
+pub fn apply_limits(cfg: &Config) {
+    if let Ok(guard) = SESSION.try_lock() {
+        if let Some(session) = guard.as_ref() {
+            apply_limits_to(session, cfg);
+        }
+    }
+}
+
+async fn session(dir: &Path, cfg: &Config) -> Result<Arc<Session>> {
     let mut guard = SESSION.lock().await;
     if let Some(existing) = guard.as_ref() {
         return Ok(existing.clone());
@@ -63,7 +97,10 @@ async fn session(dir: &Path) -> Result<Arc<Session>> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("无法创建 BT 下载目录：{}", dir.display()))?;
     // 默认选项：开启 DHT（磁力必须）、不做会话持久化（避免重启后后台继续做种）、不主动改路由器
-    let options = SessionOptions::default();
+    let options = SessionOptions {
+        ratelimits: limits_config(cfg),
+        ..Default::default()
+    };
     let created = Session::new_with_opts(dir.to_path_buf(), options)
         .await
         .context("创建 BT 会话失败（端口可能被占用）")?;
@@ -124,7 +161,9 @@ pub async fn download(
     } else {
         linkdl::check_torrent_url(client, cfg, target).await?
     };
-    let session = session(&output).await?;
+    let session = session(&output, cfg).await?;
+    // 会话是复用的，任务开始前把当前设置里的限速同步进会话
+    apply_limits_to(&session, cfg);
 
     download::begin_stage(app, &progress, format!("正在解析 {display_name}…"));
     let response = session
@@ -262,6 +301,23 @@ mod tests {
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(percent(0, 0), "0%");
         assert_eq!(percent(1, 4), "25.0%");
+    }
+
+    /// KB/s 转字节/秒：0 表示不限速（引擎用 None），溢出按上限截断
+    #[test]
+    fn converts_kbps_limits() {
+        assert_eq!(limit_bps(0), None);
+        assert_eq!(limit_bps(1).map(NonZeroU32::get), Some(1024));
+        assert_eq!(limit_bps(2048).map(NonZeroU32::get), Some(2 * 1024 * 1024));
+        assert_eq!(limit_bps(u32::MAX).map(NonZeroU32::get), Some(u32::MAX));
+
+        let mut cfg = Config::default();
+        assert!(limits_config(&cfg).download_bps.is_none());
+        cfg.bt_down_limit = 512;
+        cfg.bt_up_limit = 64;
+        let limits = limits_config(&cfg);
+        assert_eq!(limits.download_bps.map(NonZeroU32::get), Some(512 * 1024));
+        assert_eq!(limits.upload_bps.map(NonZeroU32::get), Some(64 * 1024));
     }
 
     /// 默认目录优先级：BT 目录 → 链接下载目录 → 数据目录下的 downloads

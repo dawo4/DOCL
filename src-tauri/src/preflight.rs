@@ -48,7 +48,7 @@ fn file_ready(path: &Path) -> bool {
 
 /// 游戏所在磁盘的剩余空间。拿不到就跳过，不因为一次系统调用失败就误报。
 #[cfg(windows)]
-fn free_space_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_space_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
@@ -67,7 +67,7 @@ fn free_space_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn free_space_bytes(_path: &Path) -> Option<u64> {
+pub(crate) fn free_space_bytes(_path: &Path) -> Option<u64> {
     None
 }
 

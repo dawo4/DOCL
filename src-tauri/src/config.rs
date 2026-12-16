@@ -125,6 +125,12 @@ pub struct Config {
     /// BT 下载保存目录；空表示跟随链接下载目录，再空则用数据目录下的 downloads
     #[serde(default)]
     pub bt_download_dir: String,
+    /// BT 下载限速（KB/s），0 表示不限速
+    #[serde(default)]
+    pub bt_down_limit: u32,
+    /// BT 上传限速（KB/s），0 表示不限速
+    #[serde(default)]
+    pub bt_up_limit: u32,
     pub animations: bool,
     pub version_isolation: bool,
     pub selected_version: Option<String>,
@@ -232,6 +238,8 @@ impl Default for Config {
             link_domain_blacklist: String::new(),
             bt_enabled: false,
             bt_download_dir: String::new(),
+            bt_down_limit: 0,
+            bt_up_limit: 0,
             animations: true,
             version_isolation: true,
             selected_version: None,

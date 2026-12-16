@@ -28,12 +28,15 @@ const paused = computed(() => jobs.value.filter((job) => job.status === "paused"
 const totalSpeed = computed(() => {
   let bytes = 0;
   let elapsed = 1;
+  let measured = 0;
   for (const job of jobs.value) {
     const p = job.progress;
     if (job.status !== "running" || !p || p.paused) continue;
+    if (p.bytes_per_sec > 0) measured += p.bytes_per_sec;
     bytes += p.bytes_done;
     elapsed = Math.max(elapsed, p.elapsed_ms);
   }
+  if (measured > 0) return `${formatBytes(measured)}/s`;
   return formatSpeed(bytes, elapsed);
 });
 
@@ -69,6 +72,9 @@ function percentOf(job: DownloadJob) {
 
 function speedOf(job: DownloadJob) {
   if (job.status !== "running" || !job.progress) return "";
+  if (job.progress.paused) return "";
+  // 后端窗口采样优先，样本不足时才回退累计平均
+  if (job.progress.bytes_per_sec > 0) return `${formatBytes(job.progress.bytes_per_sec)}/s`;
   return formatSpeed(job.progress.bytes_done, job.progress.elapsed_ms);
 }
 

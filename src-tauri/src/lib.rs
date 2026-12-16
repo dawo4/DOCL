@@ -402,6 +402,7 @@ pub fn run() {
             commands::server_backup_now,
             commands::server_backups,
             commands::server_backup_delete,
+            commands::server_restore_backup,
             commands::server_mod_check,
             commands::server_plugins,
             commands::server_plugin_toggle,

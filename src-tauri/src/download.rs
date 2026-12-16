@@ -2,6 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,10 +41,15 @@ pub struct ProgressState {
     overall_high: AtomicU64,
     /// 当前阶段的计时基准，进入新阶段会重置
     started: Mutex<Instant>,
+    /// 速度采样窗口：(采样时刻, 累计字节)。由 ticker 每 180ms 推一次，
+    /// 用它算瞬时速度，避免前端拿「累计字节 / 累计耗时」把长任务的读数拖住
+    samples: Mutex<VecDeque<(Instant, u64)>>,
 }
 
 /// 面板最多展示的步骤数量，避免加载器日志刷屏
 const MAX_STEPS: usize = 8;
+/// 速度窗口保留的样本数：30 × 180ms ≈ 5.4 秒
+const SPEED_SAMPLES: usize = 30;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProgressStep {
@@ -65,6 +71,8 @@ pub struct ProgressSnapshot {
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub elapsed_ms: u64,
+    /// 由后端窗口采样算出的瞬时速度（字节/秒），比前端的累计平均更跟手
+    pub bytes_per_sec: f64,
     /// 整个任务的总进度（0-100）：跨阶段累加，不会每进入一步就归零
     pub overall: f64,
     pub active: bool,
@@ -92,6 +100,7 @@ impl ProgressState {
             ticking: AtomicBool::new(false),
             overall_high: AtomicU64::new(0),
             started: Mutex::new(Instant::now()),
+            samples: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -105,6 +114,24 @@ impl ProgressState {
         self.bytes_total.store(bytes_total, Ordering::Relaxed);
         if let Ok(mut started) = self.started.lock() {
             *started = Instant::now();
+        }
+        // 换阶段后旧的字节计数不再可比，速度窗口必须一起清空
+        if let Ok(mut samples) = self.samples.lock() {
+            samples.clear();
+        }
+    }
+
+    /// 记录一次速度采样；暂停时不推，恢复后窗口会自然用新样本重建
+    fn push_sample(&self) {
+        if self.is_paused() {
+            return;
+        }
+        let bytes = self.bytes_done.load(Ordering::Relaxed);
+        if let Ok(mut samples) = self.samples.lock() {
+            samples.push_back((Instant::now(), bytes));
+            while samples.len() > SPEED_SAMPLES {
+                samples.pop_front();
+            }
         }
     }
 
@@ -170,6 +197,11 @@ impl ProgressState {
 
     pub fn resume(&self) {
         self.paused.store(false, Ordering::Relaxed);
+        // 暂停期间不采样：不清窗口的话，恢复后第一个区间横跨整段暂停，
+        // 速度会被算成「停了很久只走了几字节」，读数要好几轮才回正
+        if let Ok(mut samples) = self.samples.lock() {
+            samples.clear();
+        }
     }
 
     /// 暂停期间原地等待；取消优先，避免暂停中的任务无法再取消
@@ -253,10 +285,43 @@ impl ProgressState {
                 .lock()
                 .map(|started| started.elapsed().as_millis() as u64)
                 .unwrap_or(0),
+            bytes_per_sec: if self.is_paused() {
+                0.0
+            } else {
+                self.samples
+                    .lock()
+                    .map(|samples| windowed_speed(&samples))
+                    .unwrap_or(0.0)
+            },
             overall,
             active,
             paused: self.is_paused(),
         }
+    }
+}
+
+/// 由采样窗口算瞬时速度（字节/秒）：相邻样本求速度，越新的间隔权重越大。
+/// 用加权而不是「累计字节 / 累计耗时」，长任务的读数不会越跑越迟钝。
+fn windowed_speed(samples: &VecDeque<(Instant, u64)>) -> f64 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let mut weighted = 0.0;
+    let mut weights = 0.0;
+    let mut prev = samples.front().copied().unwrap();
+    for (index, entry) in samples.iter().enumerate().skip(1) {
+        let dt = entry.0.saturating_duration_since(prev.0).as_secs_f64();
+        if dt > 0.0 {
+            let weight = index as f64;
+            weighted += entry.1.saturating_sub(prev.1) as f64 / dt * weight;
+            weights += weight;
+        }
+        prev = *entry;
+    }
+    if weights > 0.0 {
+        weighted / weights
+    } else {
+        0.0
     }
 }
 
@@ -272,6 +337,8 @@ fn start_ticker(app: AppHandle, progress: Arc<ProgressState>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(180)).await;
+            // 采样与派发同频：每 180ms 记一次累计字节，速度窗口才有连续的样本
+            progress.push_sample();
             let _ = app.emit("install-progress", progress.snapshot());
             if !progress.active.load(Ordering::Relaxed) {
                 break;
@@ -440,6 +507,12 @@ pub fn set_speed_limit(bytes_per_sec: u64) {
     SPEED_LIMIT.store(bytes_per_sec, Ordering::Relaxed);
 }
 
+/// 用户是否开了全局限速。限速状态下不能按速度判「慢源」，
+/// 否则每个分块都会被自己的限速判成慢源。
+pub fn speed_limited() -> bool {
+    SPEED_LIMIT.load(Ordering::Relaxed) > 0
+}
+
 /* ---------- 全局并发闸门 ---------- */
 
 /// 参考 PCL 的做法：所有任务共享一个全局并发额度，而不是每个任务各自占满。
@@ -451,6 +524,11 @@ struct GlobalGate {
 }
 
 static GLOBAL_GATE: OnceLock<GlobalGate> = OnceLock::new();
+static SEGMENT_GATE: OnceLock<GlobalGate> = OnceLock::new();
+
+/// 分块额度与单链接的段数上限（`linkdl::MAX_SEGMENTS`）对齐，
+/// 保证一个链接任务在自己的额度内能跑满，不必和文件级并发抢名额。
+const MIN_SEGMENT_SLOTS: u64 = 8;
 
 fn global_gate() -> &'static GlobalGate {
     GLOBAL_GATE.get_or_init(|| GlobalGate {
@@ -460,20 +538,49 @@ fn global_gate() -> &'static GlobalGate {
     })
 }
 
-/// 由设置页的「并发下载数」驱动，立即影响后续派发的文件
+fn segment_gate() -> &'static GlobalGate {
+    SEGMENT_GATE.get_or_init(|| GlobalGate {
+        limit: AtomicU64::new(MIN_SEGMENT_SLOTS),
+        in_flight: AtomicU64::new(0),
+        notify: tokio::sync::Notify::new(),
+    })
+}
+
+/// 由设置页的「并发下载数」驱动，立即影响后续派发的文件。
+/// 分块额度单独维护：分块仍算「一条连接」，但不算「一个文件」，
+/// 否则一个 8 段任务会吃掉 8 个文件名额，把批量下载的小任务饿死。
 pub fn set_concurrency_limit(limit: usize) {
     let limit = limit.clamp(1, MAX_CONCURRENCY) as u64;
     let gate = global_gate();
     gate.limit.store(limit, Ordering::Relaxed);
     gate.notify.notify_waiters();
+    let segments = segment_gate();
+    segments
+        .limit
+        .store(limit.max(MIN_SEGMENT_SLOTS), Ordering::Relaxed);
+    segments.notify.notify_waiters();
 }
 
-/// 占住一个全局并发名额；取消时直接返回，交给上层报错
-pub(crate) struct GatePermit;
+/// 占住一个并发名额；取消时直接返回，交给上层报错
+pub(crate) struct GatePermit {
+    gate: &'static GlobalGate,
+}
 
 impl GatePermit {
+    /// 文件级名额：一次下载尝试占一个
     pub(crate) async fn acquire(progress: &ProgressState) -> Option<Self> {
-        let gate = global_gate();
+        Self::acquire_from(global_gate(), progress).await
+    }
+
+    /// 分块级名额：与文件级额度分开计数
+    pub(crate) async fn acquire_segment(progress: &ProgressState) -> Option<Self> {
+        Self::acquire_from(segment_gate(), progress).await
+    }
+
+    async fn acquire_from(
+        gate: &'static GlobalGate,
+        progress: &ProgressState,
+    ) -> Option<Self> {
         loop {
             if progress.is_cancelled() {
                 return None;
@@ -486,7 +593,7 @@ impl GatePermit {
                     .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                return Some(Self);
+                return Some(Self { gate });
             }
             // 等一个名额空出来；同时保持取消可打断
             tokio::select! {
@@ -499,9 +606,8 @@ impl GatePermit {
 
 impl Drop for GatePermit {
     fn drop(&mut self) {
-        let gate = global_gate();
-        gate.in_flight.fetch_sub(1, Ordering::Relaxed);
-        gate.notify.notify_waiters();
+        self.gate.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.gate.notify.notify_waiters();
     }
 }
 
@@ -1277,7 +1383,58 @@ async fn download_one(
             }
         }
     }
+    // 所有候选都失败后，再用「不带断点 + 不竞速」的单连接干净地试一次：
+    // 有的源在 Range 请求下会返回错误内容或把共享分片写脏，从头下往往能过。
+    // 只给这一次机会，避免把偶发失败变成无限重试。
+    if let Some(clean) = clean_retry(client, task, candidates.last(), progress).await {
+        match clean {
+            Ok(()) => {
+                store_in_cache(task).await;
+                progress.files_done.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
     Err(last_err.unwrap_or_else(|| anyhow!("下载失败：{}", task.label)))
+}
+
+/// 兜底重试：丢弃半成品（并把它已计入的字节数回退），用单连接从头下一次。
+/// 返回 None 表示被取消，调用方直接结束。
+async fn clean_retry(
+    client: &reqwest::Client,
+    task: &FileTask,
+    url: Option<&String>,
+    progress: &Arc<ProgressState>,
+) -> Option<Result<()>> {
+    if progress.is_cancelled() {
+        return None;
+    }
+    let Some(permit) = GatePermit::acquire(progress.as_ref()).await else {
+        return None;
+    };
+    let tmp = PathBuf::from(format!("{}.part", task.dest.display()));
+    let discarded = tokio::fs::metadata(&tmp)
+        .await
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let _ = tokio::fs::remove_file(&task.dest).await;
+    if discarded > 0 {
+        // 这批字节已经从磁盘上删掉了，不扣回去会让百分比提前爆表
+        let _ = progress.bytes_done.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |done| Some(done.saturating_sub(discarded)),
+        );
+    }
+    let target = match url {
+        Some(url) => url.clone(),
+        None => task.url.clone(),
+    };
+    let result = fetch_to_file(client, &target, None, task, progress, false).await;
+    drop(permit);
+    Some(result)
 }
 
 /// 补下单个文件：复用换源与重试逻辑（内部最多 3 次），
@@ -1620,6 +1777,36 @@ mod tests {
                 "运行中不应顶到 100%（收尾交给任务状态）"
             );
         }
+    }
+
+    /// 速度读数取最近窗口的加权值：长任务不会因为历史平均而变迟钝
+    #[test]
+    fn speed_uses_recent_window() {
+        let base = Instant::now();
+        let mut samples = VecDeque::new();
+        // 前 5 个样本每 100ms 涨 1MB（10MB/s）
+        for index in 0..5u32 {
+            samples.push_back((
+                base + Duration::from_millis(index as u64 * 100),
+                index as u64 * 1024 * 1024,
+            ));
+        }
+        // 最后一段突然变慢：100ms 只涨 100KB
+        samples.push_back((
+            base + Duration::from_millis(500),
+            4 * 1024 * 1024 + 100 * 1024,
+        ));
+        let speed = windowed_speed(&samples);
+        assert!(speed > 1024.0 * 1024.0, "最新一段应把读数拉低，实际 {speed}");
+        assert!(
+            speed < 10.0 * 1024.0 * 1024.0,
+            "不能仍停在早期的 10MB/s，实际 {speed}"
+        );
+
+        // 单样本没有可比区间
+        let mut single = VecDeque::new();
+        single.push_back((base, 0));
+        assert_eq!(windowed_speed(&single), 0.0);
     }
 
     /// 失败批次按任务分开存：清空一个任务的失败项不能影响并行中的另一个任务

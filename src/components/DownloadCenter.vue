@@ -94,18 +94,25 @@ const overallPercent = computed(() => {
 
 function speedOf(job: DownloadJob) {
   if (job.status !== "running" || !job.progress) return "";
+  // 暂停时后端给 0，不要回退成累计平均，否则会显示一个不动的旧速度
+  if (job.progress.paused) return "";
+  // 后端窗口采样更跟手；样本不足时回退到累计平均，保证任务刚开始也有读数
+  if (job.progress.bytes_per_sec > 0) return `${formatBytes(job.progress.bytes_per_sec)}/s`;
   return formatSpeed(job.progress.bytes_done, job.progress.elapsed_ms);
 }
 
 const totalSpeed = computed(() => {
   let bytes = 0;
   let elapsed = 1;
+  let measured = 0;
   for (const job of running.value) {
     const p = job.progress;
     if (!p || p.paused) continue;
+    if (p.bytes_per_sec > 0) measured += p.bytes_per_sec;
     bytes += p.bytes_done;
     elapsed = Math.max(elapsed, p.elapsed_ms);
   }
+  if (measured > 0) return `${formatBytes(measured)}/s`;
   return formatSpeed(bytes, elapsed);
 });
 

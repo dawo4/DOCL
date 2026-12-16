@@ -33,6 +33,12 @@ const instanceLabel = computed(() => store.instanceId ?? "当前实例");
 const btEnabled = computed(() => store.config?.bt_enabled ?? false);
 const isTorrent = computed(() => meta.value?.kind === "torrent");
 
+/// 下载目标目录：本次指定的优先，其次默认目录。用它决定「打开」能否点，
+/// 不必等下载完成——用户常常只是想先去目录里看看
+const browseDir = computed(() =>
+  (dir.value.trim() || store.config?.link_download_dir || "").trim()
+);
+
 /// 下载设置直接放在弹窗里，改完就走，不用再跳到设置页
 const settingsOpen = ref(false);
 const settings = reactive({
@@ -43,9 +49,11 @@ const settings = reactive({
   link_domain_blacklist: store.config?.link_domain_blacklist ?? "",
   bt_enabled: store.config?.bt_enabled ?? false,
   bt_download_dir: store.config?.bt_download_dir ?? "",
+  bt_down_limit: store.config?.bt_down_limit ?? 0,
+  bt_up_limit: store.config?.bt_up_limit ?? 0,
 });
 const settingsHint = computed(() => {
-  const parts = [`${settings.link_segments} 连接`];
+  const parts = [`最多 ${settings.link_segments} 连接`];
   if (settings.link_smart_detect) parts.push("智能识别");
   if (settings.bt_enabled) parts.push("BT 已启用");
   return parts.join(" · ");
@@ -131,6 +139,11 @@ async function chooseSettingsDir(key: "link_download_dir" | "bt_download_dir", t
   if (key === "link_download_dir" && !dir.value.trim()) dir.value = picked;
 }
 
+/// 限速输入只收非负整数 KB/s；上限 1 GB/s，挡住手滑多按几位
+function setLimit(key: "bt_down_limit" | "bt_up_limit", value: string) {
+  settings[key] = Math.min(1048576, Math.max(0, Math.floor(Number(value) || 0)));
+}
+
 async function start() {
   if (!meta.value || downloading.value) return;
   // 设置刚改过还没落盘时先等一次，否则后端读到的仍是旧开关
@@ -213,6 +226,26 @@ function reset() {
   error.value = "";
 }
 
+/// 从剪贴板直接读链接：拖入 URL 时 WebView2 只给文件路径，拿不到文本，
+/// 所以多给一个显式入口；读到后顺手解析，省一次点击
+async function pasteFromClipboard() {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text) {
+      notify("剪贴板是空的", "err");
+      return;
+    }
+    if (!/^(https?:\/\/|magnet:\?)/i.test(text)) {
+      notify("剪贴板内容不是 http(s) 链接或磁力链接", "err");
+      return;
+    }
+    url.value = text;
+    await probe();
+  } catch (err) {
+    notify(`读取剪贴板失败：${String(err)}`, "err");
+  }
+}
+
 function typeHint(item: LinkMeta) {
   if (item.kind === "archive") return "压缩包（下载后自动识别类型）";
   if (item.kind === "torrent") {
@@ -232,6 +265,16 @@ function typeHint(item: LinkMeta) {
           placeholder="粘贴任意 http(s) 链接或 magnet 磁力链接"
           @keyup.enter="probe"
         />
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          :disabled="busy"
+          title="从剪贴板读取链接并解析"
+          @click="pasteFromClipboard"
+        >
+          <AppIcon name="paste" :size="14" />
+          粘贴
+        </WoodButton>
         <WoodButton variant="soft" size="sm" :disabled="busy" @click="probe">
           <AppIcon name="link" :size="14" />
           {{ busy ? "解析中…" : "解析" }}
@@ -270,12 +313,15 @@ function typeHint(item: LinkMeta) {
         </div>
 
         <div class="link-dl__set-row">
-          <span class="link-dl__label">分块连接</span>
+          <span class="link-dl__label">最大分块连接</span>
           <div class="link-dl__set-slider">
             <WoodSlider v-model="settings.link_segments" :min="1" :max="8" :step="1" />
             <span class="muted small mono">{{ settings.link_segments }}</span>
           </div>
         </div>
+        <p class="link-dl__set-hint muted small">
+          实际连接数按文件大小取 2 / 4 / 8，这里设的是上限。
+        </p>
 
         <div class="link-dl__set-row">
           <span class="link-dl__label">智能识别</span>
@@ -319,24 +365,52 @@ function typeHint(item: LinkMeta) {
           </div>
         </div>
 
-        <div v-if="settings.bt_enabled" class="link-dl__set-row">
-          <span class="link-dl__label">BT 目录</span>
-          <div class="link-dl__dir">
-            <WoodInput
-              v-model="settings.bt_download_dir"
-              mono
-              placeholder="留空跟随默认目录"
-            />
-            <WoodButton
-              variant="ghost"
-              size="sm"
-              @click="chooseSettingsDir('bt_download_dir', '选择 BT 下载保存目录')"
-            >
-              <AppIcon name="folder" :size="13" />
-              选择
-            </WoodButton>
+        <template v-if="settings.bt_enabled">
+          <div class="link-dl__set-row">
+            <span class="link-dl__label">BT 目录</span>
+            <div class="link-dl__dir">
+              <WoodInput
+                v-model="settings.bt_download_dir"
+                mono
+                placeholder="留空跟随默认目录"
+              />
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                @click="chooseSettingsDir('bt_download_dir', '选择 BT 下载保存目录')"
+              >
+                <AppIcon name="folder" :size="13" />
+                选择
+              </WoodButton>
+            </div>
           </div>
-        </div>
+
+          <div class="link-dl__set-row">
+            <span class="link-dl__label">BT 下载限速</span>
+            <div class="link-dl__set-inline">
+              <WoodInput
+                type="number"
+                :model-value="String(settings.bt_down_limit)"
+                placeholder="0"
+                @update:model-value="setLimit('bt_down_limit', $event)"
+              />
+              <span class="muted small">KB/s，0 不限</span>
+            </div>
+          </div>
+
+          <div class="link-dl__set-row">
+            <span class="link-dl__label">BT 上传限速</span>
+            <div class="link-dl__set-inline">
+              <WoodInput
+                type="number"
+                :model-value="String(settings.bt_up_limit)"
+                placeholder="0"
+                @update:model-value="setLimit('bt_up_limit', $event)"
+              />
+              <span class="muted small">KB/s，0 不限</span>
+            </div>
+          </div>
+        </template>
       </div>
 
       <p v-if="error" class="link-dl__error">{{ error }}</p>
@@ -367,6 +441,16 @@ function typeHint(item: LinkMeta) {
             <WoodButton variant="ghost" size="sm" @click="chooseDir">
               <AppIcon name="folder" :size="13" />
               选择
+            </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="!browseDir"
+              :title="browseDir ? '打开下载目录' : '还没有设置下载目录'"
+              @click="openFolder(browseDir)"
+            >
+              <AppIcon name="external" :size="13" />
+              打开
             </WoodButton>
           </div>
         </div>
@@ -550,6 +634,11 @@ function typeHint(item: LinkMeta) {
   height: 1px;
   background: var(--line);
   margin: 2px 0;
+}
+
+/* 设置项的补充说明：跟着上一行，与输入区左对齐 */
+.link-dl__set-hint {
+  margin: -4px 0 0 calc(74px + var(--space-3));
 }
 
 .link-dl__error {

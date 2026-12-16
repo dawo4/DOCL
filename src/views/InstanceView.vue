@@ -4316,7 +4316,14 @@ function launchOrStop() {
             v-else-if="tab === 'schematics' && schematicView === 'grid'"
             class="schem-grid"
           >
-            <article v-for="file in visibleFiles" :key="file.name" class="schem-card">
+            <article
+              v-for="file in visibleFiles"
+              :key="file.name"
+              class="schem-card"
+              :class="{ 'schem-card--drop': file.is_dir && schematicDragging }"
+              @dragover="onSchematicDragOver($event)"
+              @drop="onSchematicDrop(file, $event)"
+            >
               <button
                 class="schem-card__thumb"
                 :title="file.display_name"
@@ -4332,7 +4339,13 @@ function launchOrStop() {
                   <AppIcon :name="file.is_dir ? 'folder' : 'layers'" :size="26" />
                 </span>
               </button>
-              <div class="schem-card__body" @click="openSchematicEntry(file)">
+              <div
+                class="schem-card__body"
+                :draggable="!file.is_dir"
+                @dragstart="onSchematicDragStart(file, $event)"
+                @dragend="schematicDragging = ''"
+                @click="openSchematicEntry(file)"
+              >
                 <strong class="schem-card__name" :title="file.display_name">
                   {{ file.display_name }}
                 </strong>
@@ -6247,6 +6260,12 @@ function launchOrStop() {
   transform: translateY(-2px);
   border-color: var(--line-strong);
   box-shadow: var(--shadow-1);
+}
+
+/* 拖投影到卡片上时高亮落点，和列表视图的 .file-row--drop 保持一致 */
+.schem-card--drop {
+  border-color: var(--moss);
+  background: color-mix(in srgb, var(--moss) 12%, var(--panel-2));
 }
 
 .schem-card__thumb {

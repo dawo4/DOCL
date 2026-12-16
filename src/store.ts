@@ -679,6 +679,7 @@ function primeSnapshot(stage: string, message: string, job: string): ProgressSna
     bytes_done: 0,
     bytes_total: 0,
     elapsed_ms: 0,
+    bytes_per_sec: 0,
     overall: 0,
     active: true,
     paused: false,

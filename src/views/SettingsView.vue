@@ -94,6 +94,8 @@ const form = reactive<Config>({
   link_domain_blacklist: "",
   bt_enabled: false,
   bt_download_dir: "",
+  bt_down_limit: 0,
+  bt_up_limit: 0,
   animations: true,
   version_isolation: true,
   selected_version: null,

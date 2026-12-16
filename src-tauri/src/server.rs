@@ -2953,6 +2953,116 @@ pub fn delete_backup(cfg: &Config, version_id: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerRestore {
+    /// 从备份里解压出的文件数
+    pub files: u32,
+    /// 覆盖前自动留下的安全备份；还没有世界目录时为 None
+    pub safety: Option<ServerBackup>,
+}
+
+/// 备份包内容规划：先把条目全部校验一遍再动手，避免删了世界才发现包是坏的。
+struct WorldArchive {
+    /// 备份里出现过的顶层世界目录名（主世界 / 地狱 / 末地）
+    tops: Vec<String>,
+    entries: Vec<(usize, PathBuf, bool)>,
+}
+
+/// 只接受「顶层目录 = 当前世界名」的条目，`..` 与绝对路径由 enclosed_name 挡掉。
+/// 服务端目录里除世界以外还有 mods / 配置，解压越界会直接改坏服务端。
+fn plan_world_archive(source: &Path, level: &str) -> Result<WorldArchive> {
+    let file = std::fs::File::open(source)
+        .with_context(|| format!("无法读取备份：{}", source.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("备份文件已损坏或不完整")?;
+    let allowed = [
+        level.to_string(),
+        format!("{level}_nether"),
+        format!("{level}_the_end"),
+    ];
+    let mut tops: Vec<String> = Vec::new();
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let item = archive.by_index(index)?;
+        let raw = item.name().replace('\\', "/");
+        let Some(relative) = item.enclosed_name() else {
+            bail!("备份里存在非法路径：{raw}");
+        };
+        let top = relative
+            .components()
+            .next()
+            .map(|part| part.as_os_str().to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !allowed.contains(&top) {
+            bail!("备份内容不属于当前世界（{top}），已取消还原");
+        }
+        if !tops.contains(&top) {
+            tops.push(top);
+        }
+        entries.push((index, relative, item.is_dir()));
+    }
+    if entries.is_empty() {
+        bail!("备份包里没有世界文件");
+    }
+    Ok(WorldArchive { tops, entries })
+}
+
+fn extract_world_archive(
+    source: &Path,
+    dir: &Path,
+    plan: &WorldArchive,
+) -> Result<u32> {
+    let file = std::fs::File::open(source)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut files = 0u32;
+    for (index, relative, is_dir) in &plan.entries {
+        let target = dir.join(relative);
+        if *is_dir {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut item = archive.by_index(*index)?;
+        let mut out = std::fs::File::create(&target)
+            .with_context(|| format!("无法写入 {}", target.display()))?;
+        std::io::copy(&mut item, &mut out)?;
+        files += 1;
+    }
+    Ok(files)
+}
+
+/// 从备份还原世界：先把当前世界另存一份（选错备份还能退回来），再覆盖解压。
+pub fn restore_backup(cfg: &Config, version_id: &str, path: &str) -> Result<ServerRestore> {
+    let dir = resolved_server_dir(cfg, version_id);
+    if !dir.is_dir() {
+        bail!("服务端目录不存在，没有可还原的世界");
+    }
+    if status()
+        .map(|snapshot| snapshot.version_id == version_id)
+        .unwrap_or(false)
+    {
+        bail!("服务端正在运行，请先停止再还原备份");
+    }
+    let root = std::fs::canonicalize(backup_root(&dir)).context("备份目录不存在")?;
+    let source = std::fs::canonicalize(path).with_context(|| format!("备份文件不存在：{path}"))?;
+    if !source.starts_with(&root) || !source.is_file() {
+        bail!("备份文件不在该服务端的备份目录内");
+    }
+    let plan = plan_world_archive(&source, &level_name(&dir))?;
+    // 先留底再删：还原是破坏性操作，中途失败至少还有上一步的世界
+    let safety = create_backup(&dir, None, false, true)?;
+    for name in &plan.tops {
+        let target = dir.join(name);
+        if target.is_dir() {
+            std::fs::remove_dir_all(&target)
+                .with_context(|| format!("无法清理旧世界目录：{}", target.display()))?;
+        }
+    }
+    let files = extract_world_archive(&source, &dir, &plan)?;
+    Ok(ServerRestore { files, safety })
+}
+
 /* ---------- 服务端包导出 ---------- */
 
 #[derive(Debug, Clone, Serialize)]
@@ -3918,5 +4028,58 @@ mod tests {
         assert_eq!(extra, vec!["extra.jar"]);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].file, "sodium.jar");
+    }
+
+    #[test]
+    fn restore_plan_rejects_paths_outside_world_dirs() {
+        let dir = std::env::temp_dir().join(format!("docl-restore-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_zip = |name: &str, entries: &[(&str, &[u8])]| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            for (entry, body) in entries {
+                writer.start_file(*entry, options).unwrap();
+                writer.write_all(body).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+
+        let good = write_zip(
+            "good.zip",
+            &[
+                ("world/level.dat", b"a"),
+                ("world_nether/region/r.0.0.mca", b"b"),
+            ],
+        );
+        let plan = plan_world_archive(&good, "world").unwrap();
+        assert_eq!(plan.tops, vec!["world".to_string(), "world_nether".to_string()]);
+        assert_eq!(plan.entries.len(), 2);
+
+        // 解压落点必须是服务端目录下的世界目录，内容原样写出
+        let server = dir.join("server");
+        std::fs::create_dir_all(&server).unwrap();
+        assert_eq!(extract_world_archive(&good, &server, &plan).unwrap(), 2);
+        assert_eq!(
+            std::fs::read(server.join("world").join("level.dat")).unwrap(),
+            b"a"
+        );
+        assert_eq!(
+            std::fs::read(server.join("world_nether").join("region").join("r.0.0.mca")).unwrap(),
+            b"b"
+        );
+
+        // 服务端目录里还有 mods / 配置：备份包混进别的顶层目录必须整体拒绝
+        let foreign = write_zip("foreign.zip", &[("mods/evil.jar", b"x")]);
+        assert!(plan_world_archive(&foreign, "world").is_err());
+
+        let escape = write_zip("escape.zip", &[("../escape.txt", b"x")]);
+        assert!(plan_world_archive(&escape, "world").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

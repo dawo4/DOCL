@@ -173,6 +173,8 @@ pub fn save_config(
     download::set_speed_limit(config.speed_limit as u64 * 1024 * 1024);
     crate::sources::apply(&config);
     download::set_concurrency_limit(config.concurrency as usize);
+    // BT 会话已创建时，新的上下行限速立刻推给引擎；未创建则留到首个任务
+    crate::torrent::apply_limits(&config);
     // 毛玻璃开关变化时实时应用；系统不支持则回滚为关闭并照常保存，
     // 返回回滚后的配置让前端把开关弹回去
     if config.window_vibrancy != state.config.lock().unwrap().window_vibrancy {
@@ -3698,6 +3700,21 @@ pub fn server_backup_delete(
 ) -> CmdResult<()> {
     let cfg = state.config.lock().unwrap().clone();
     server::delete_backup(&cfg, &version_id, &path).map_err(err)
+}
+
+/// 用备份还原世界；服务端必须已停止，覆盖前会自动留一份当前世界。
+#[tauri::command]
+pub async fn server_restore_backup(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+) -> CmdResult<server::ServerRestore> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 解压几个 GB 的世界同样放阻塞线程池，别卡住 UI
+    tokio::task::spawn_blocking(move || server::restore_backup(&cfg, &version_id, &path))
+        .await
+        .map_err(|e| format!("还原服务端备份失败：{e}"))?
+        .map_err(err)
 }
 
 /// 对比客户端实例与服务端 mods；只列差异，不阻止进入游戏。

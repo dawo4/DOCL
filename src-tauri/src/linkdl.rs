@@ -3,7 +3,7 @@ use crate::download::{self, ProgressState};
 use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, USER_AGENT,
 };
 use reqwest::StatusCode;
 use serde::Serialize;
@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -24,6 +24,9 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_BUFFER: usize = 256 * 1024;
+/// 单分块的速度探测窗口与下限：低于 256 KB/s 视为慢源，交给上层重试换源
+const SLOW_PROBE_WINDOW: Duration = Duration::from_secs(6);
+const SLOW_SEGMENT_BPS: f64 = 256.0 * 1024.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkMeta {
@@ -439,10 +442,31 @@ fn raw_from_response(resp: &reqwest::Response) -> RawMeta {
     }
 }
 
+/// 百度系站点对非浏览器 UA 的直链会直接返回 403，命中时换成它们认的固定值。
+/// 这是经验补丁，只对这几个域名生效，不动全局 client 的 UA。
+fn ua_for(url: &str) -> Option<&'static str> {
+    let host = reqwest::Url::parse(url)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let baidu = host == "baidu.com"
+        || host.ends_with(".baidu.com")
+        || host.ends_with(".baidupcs.com")
+        || host.ends_with(".baidupcs.net");
+    baidu.then_some("LogStatistic")
+}
+
+/// 按域名给请求补 UA；不命中的站点沿用 client 的默认 UA。
+fn with_ua(builder: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    match ua_for(url) {
+        Some(ua) => builder.header(USER_AGENT, ua),
+        None => builder,
+    }
+}
+
 async fn probe_headers(client: &reqwest::Client, url: &str) -> Result<RawMeta> {
     let mut head_meta: Option<RawMeta> = None;
-    if let Ok(resp) = client
-        .head(url)
+    if let Ok(resp) = with_ua(client.head(url), url)
         .header(ACCEPT_ENCODING, "identity")
         .timeout(HEAD_TIMEOUT)
         .send()
@@ -458,8 +482,7 @@ async fn probe_headers(client: &reqwest::Client, url: &str) -> Result<RawMeta> {
         }
     }
 
-    let resp = match client
-        .get(url)
+    let resp = match with_ua(client.get(url), url)
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, "bytes=0-0")
         .timeout(HEAD_TIMEOUT)
@@ -875,8 +898,7 @@ async fn remote_sample(
     start: u64,
     end: u64,
 ) -> Option<Vec<u8>> {
-    let resp = client
-        .get(url)
+    let resp = with_ua(client.get(url), url)
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, format!("bytes={start}-{end}"))
         .timeout(CONNECT_TIMEOUT)
@@ -973,7 +995,7 @@ async fn download_single(
             Some(permit) => permit,
             None => bail!("下载已取消"),
         };
-        let mut request = client.get(url).header(ACCEPT_ENCODING, "identity");
+        let mut request = with_ua(client.get(url), url).header(ACCEPT_ENCODING, "identity");
         if existing > 0 {
             request = request.header(RANGE, format!("bytes={existing}-"));
             // 文件变了就让服务器返回完整内容，避免旧分片和新内容拼在一起
@@ -1105,13 +1127,13 @@ async fn download_segment(
         return Ok(());
     }
 
-    let _permit = match download::GatePermit::acquire(progress.as_ref()).await {
+    // 分块走独立的额度：一个链接的 8 段不该占掉 8 个「文件」名额
+    let _permit = match download::GatePermit::acquire_segment(progress.as_ref()).await {
         Some(permit) => permit,
         None => bail!("下载已取消"),
     };
     let from = start + have;
-    let mut request = client
-        .get(url)
+    let mut request = with_ua(client.get(url), url)
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, format!("bytes={from}-{end}"));
     if have > 0 && !validator.is_empty() {
@@ -1147,6 +1169,9 @@ async fn download_segment(
     let mut done = have;
     let mut stream = resp.bytes_stream();
     let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
+    let probe_start = Instant::now();
+    let mut probe_bytes = 0u64;
+    let mut probed = false;
     loop {
         if progress.is_cancelled() {
             let _ = file.flush().await;
@@ -1176,6 +1201,21 @@ async fn download_segment(
             .bytes_done
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         download::throttle_bytes(chunk.len() as u64).await;
+
+        // 单个分块长期低速会把整条任务拖住：探测窗口后主动放弃，交给上层重试。
+        // 用户开了全局限速时不判定，否则每个分块都会被自己的限速判成慢源。
+        if !probed {
+            probe_bytes += chunk.len() as u64;
+            let elapsed = probe_start.elapsed();
+            if elapsed >= SLOW_PROBE_WINDOW {
+                probed = true;
+                let speed = probe_bytes as f64 / elapsed.as_secs_f64();
+                if !download::speed_limited() && speed < SLOW_SEGMENT_BPS {
+                    let _ = file.flush().await;
+                    bail!("分块速度过慢（{} KB/s），重试换源", (speed / 1024.0) as u64);
+                }
+            }
+        }
     }
     if !buffer.is_empty() {
         file.write_all(&buffer).await?;
@@ -1243,19 +1283,66 @@ async fn download_segmented(
     }
 
     let tmp = part_path(dest, url);
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3u64 {
+        match merge_segments(dest, &parts, &tmp, &plan, total, progress).await {
+            Ok(()) => return Ok(()),
+            Err(err) if progress.is_cancelled() => return Err(err),
+            Err(err) => {
+                // 每次重试前删掉写了一半的 .part，但保留 .parts：
+                // 合并失败不该连已下好的分片一起丢，下次还能直接续上
+                let _ = tokio::fs::remove_file(&tmp).await;
+                last = Some(err);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+                }
+            }
+        }
+    }
+    bail!(
+        "分块合并失败：{}",
+        last.map(|err| err.to_string()).unwrap_or_default()
+    )
+}
+
+/// 分片合并。单分片直接改名（省一次全量拷贝），多分片按顺序拼接后校验总长。
+async fn merge_segments(
+    dest: &Path,
+    parts: &Path,
+    tmp: &Path,
+    plan: &[(PathBuf, u64, u64)],
+    total: u64,
+    progress: &Arc<ProgressState>,
+) -> Result<()> {
+    // 只有一段且已经下满：直接改名，避免几个 GB 的文件再多拷一遍
+    if let [(source, _, _)] = plan {
+        let done = tokio::fs::metadata(source)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if done == total {
+            if dest.exists() {
+                let _ = tokio::fs::remove_file(dest).await;
+            }
+            tokio::fs::rename(source, dest).await?;
+            let _ = tokio::fs::remove_dir_all(parts).await;
+            return Ok(());
+        }
+    }
+
     {
-        let mut output = tokio::fs::File::create(&tmp).await?;
+        let mut output = tokio::fs::File::create(tmp).await?;
         let mut buffer = vec![0u8; WRITE_BUFFER];
-        for (path, _, _) in &plan {
+        for (path, _, _) in plan {
             let mut input = tokio::fs::File::open(path).await?;
             loop {
                 if progress.is_cancelled() {
-                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let _ = tokio::fs::remove_file(tmp).await;
                     bail!("下载已取消");
                 }
                 progress.wait_if_paused().await;
                 if progress.is_cancelled() {
-                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let _ = tokio::fs::remove_file(tmp).await;
                     bail!("下载已取消");
                 }
                 let read = input.read(&mut buffer).await?;
@@ -1267,17 +1354,60 @@ async fn download_segmented(
         }
         output.flush().await?;
     }
-    let actual = tokio::fs::metadata(&tmp).await?.len();
+    let actual = tokio::fs::metadata(tmp).await?.len();
     if actual != total {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        let _ = tokio::fs::remove_file(tmp).await;
         bail!("分块合并后大小不符（预期 {total}，实际 {actual}）");
     }
     if dest.exists() {
         let _ = tokio::fs::remove_file(dest).await;
     }
-    tokio::fs::rename(&tmp, dest).await?;
-    let _ = tokio::fs::remove_dir_all(&parts).await;
+    tokio::fs::rename(tmp, dest).await?;
+    let _ = tokio::fs::remove_dir_all(parts).await;
     Ok(())
+}
+
+/// 段数按体积分档：小文件多开连接只会增加合并与重试的开销，大文件才值得拉满。
+/// 设置里的「分块连接」是上限，不是固定值。
+fn segment_limit(setting: u32, concurrency: u32, size: u64) -> u32 {
+    let by_size = if size >= 64 * 1024 * 1024 {
+        MAX_SEGMENTS
+    } else if size >= 16 * 1024 * 1024 {
+        4
+    } else {
+        2
+    };
+    setting
+        .clamp(1, MAX_SEGMENTS)
+        .min(concurrency.max(1))
+        .min(by_size)
+}
+
+/// 下载前的目标盘空间预检。分块下载在合并阶段 `.parts` 与 `.part` 会同时存在，
+/// 峰值接近 2 倍体积；单连接只需比文件略大一点。拿不到剩余空间就跳过，
+/// 不因为一次系统调用失败挡住正常下载。
+fn check_free_space(dir: &Path, size: u64, chunked: bool) -> Result<()> {
+    // 小文件不查：省一次系统调用，也不至于误报
+    const MIN_CHECK: u64 = 50 * 1024 * 1024;
+    if size < MIN_CHECK {
+        return Ok(());
+    }
+    let Some(free) = crate::preflight::free_space_bytes(dir) else {
+        return Ok(());
+    };
+    let need = if chunked {
+        size.saturating_mul(2)
+    } else {
+        size.saturating_mul(11) / 10
+    };
+    if free >= need {
+        return Ok(());
+    }
+    bail!(
+        "目标磁盘剩余空间不足：这次下载约需 {:.1} GB，当前只剩 {:.1} GB，请清理后再试",
+        need as f64 / 1024.0 / 1024.0 / 1024.0,
+        free as f64 / 1024.0 / 1024.0 / 1024.0
+    )
 }
 
 pub async fn download(
@@ -1301,13 +1431,17 @@ pub async fn download(
     tokio::fs::create_dir_all(&target_dir).await?;
     let (dest, _dest_guard) = reserve_dest(&target_dir, &name);
 
+    let limit = segment_limit(cfg.link_segments, cfg.concurrency, meta.size);
+    let chunked = meta.supports_range && meta.size >= SEGMENT_THRESHOLD && limit > 1;
+    // 空间不够就别开始：下到一半才发现写不进去，前面几百 MB 全白费
+    check_free_space(&target_dir, meta.size, chunked)?;
+
     progress.begin_phase(1, meta.size);
     download::begin_stage(app, &progress, format!("下载 {name}…"));
 
-    let limit = cfg.link_segments.clamp(1, MAX_SEGMENTS).min(cfg.concurrency.max(1));
     let mut segments = 1u32;
     let mut finished = false;
-    if meta.supports_range && meta.size >= SEGMENT_THRESHOLD && limit > 1 {
+    if chunked {
         // 个别连接抖动不该让整份从头再来：原样重试一次，已下好的分片会接着用
         for attempt in 0..2 {
             match download_segmented(
@@ -1477,13 +1611,51 @@ mod tests {
     }
 
     #[test]
+    fn decodes_percent_escaped_url_file_name() {
+        // URL 末段里的中文常是 %E4.. 形式，不解码就会把乱码名落盘
+        assert_eq!(
+            file_name_from_url("https://example.com/files/%E4%B8%AD%E6%96%87.zip").as_deref(),
+            Some("中文.zip")
+        );
+        assert_eq!(
+            file_name_from_url("https://example.com/a/b/pack.jar?x=1#f").as_deref(),
+            Some("pack.jar")
+        );
+        assert_eq!(file_name_from_url("https://example.com/").as_deref(), None);
+    }
+
+    #[test]
+    fn caps_segments_by_size() {
+        // 小文件不必拉满，大文件才用设置里的上限
+        assert_eq!(segment_limit(8, 16, 4 * 1024 * 1024), 2);
+        assert_eq!(segment_limit(8, 16, 20 * 1024 * 1024), 4);
+        assert_eq!(segment_limit(8, 16, 128 * 1024 * 1024), 8);
+        // 并发数与设置值仍然是硬上限
+        assert_eq!(segment_limit(4, 16, 128 * 1024 * 1024), 4);
+        assert_eq!(segment_limit(8, 2, 128 * 1024 * 1024), 2);
+    }
+
+    #[test]
+    fn overrides_user_agent_for_baidu_hosts() {
+        // 百度直链对非浏览器 UA 返回 403，只在这几个域名上换 UA
+        assert_eq!(ua_for("https://pan.baidu.com/s/1abc"), Some("LogStatistic"));
+        assert_eq!(
+            ua_for("https://d.pcs.baidupcs.com/file/x.zip"),
+            Some("LogStatistic")
+        );
+        assert_eq!(ua_for("https://example.com/a.zip"), None);
+        assert_eq!(ua_for("https://notbaidu.com/a.zip"), None);
+    }
+
+    #[test]
     fn parses_content_range_total() {
         assert_eq!(parse_content_range_total("bytes 0-99/12345"), Some(12345));
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
     }
 
     #[test]
-    fn parts_marker_tracks_segment_layout() {        let base = parts_marker(1000, "\"etag\"", 4, 250);
+    fn parts_marker_tracks_segment_layout() {
+        let base = parts_marker(1000, "\"etag\"", 4, 250);
         assert_eq!(base, parts_marker(1000, "\"etag\"", 4, 250));
         // 改连接数：旧分片装的是别的区间，标记必须变化才会整目录丢弃
         assert_ne!(base, parts_marker(1000, "\"etag\"", 8, 125));
@@ -1630,6 +1802,40 @@ mod tests {
             body.len() as u64
         );
         std::fs::remove_file(dest).ok();
+    }
+
+    #[tokio::test]
+    async fn merges_single_part_by_rename() {
+        let dir = std::env::temp_dir().join(format!("docl-linkdl-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let source = parts.join("0");
+        let body = vec![3u8; 4096];
+        std::fs::write(&source, &body).unwrap();
+        let dest = dir.join("out.bin");
+        let tmp = dir.join("out.bin.part");
+        let progress = ProgressState::new("link");
+        progress.begin_phase(1, body.len() as u64);
+
+        merge_segments(
+            &dest,
+            &parts,
+            &tmp,
+            &[(source.clone(), 0, body.len() as u64 - 1)],
+            body.len() as u64,
+            &progress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // 单分片走改名快路径：分片目录与临时文件都不该留下
+        assert!(!source.exists());
+        assert!(!parts.exists());
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

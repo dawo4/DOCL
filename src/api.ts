@@ -124,6 +124,13 @@ export interface ServerBackup {
   consistent: boolean;
 }
 
+export interface ServerRestore {
+  /// 从备份里解压出的文件数
+  files: number;
+  /// 覆盖前自动留下的安全备份；还没有世界目录时为 null
+  safety: ServerBackup | null;
+}
+
 export interface ServerModChanged {
   file: string;
   server_sha1: string;
@@ -295,6 +302,10 @@ export interface Config {
   bt_enabled: boolean;
   /// BT 下载保存目录；空表示跟随链接下载目录
   bt_download_dir: string;
+  /// BT 下载限速（KB/s），0 表示不限速
+  bt_down_limit: number;
+  /// BT 上传限速（KB/s），0 表示不限速
+  bt_up_limit: number;
   animations: boolean;
   version_isolation: boolean;
   selected_version: string | null;
@@ -1537,6 +1548,8 @@ export interface ProgressSnapshot {
   bytes_done: number;
   bytes_total: number;
   elapsed_ms: number;
+  /// 后端窗口采样算出的瞬时速度（字节/秒）；暂停时为 0
+  bytes_per_sec: number;
   /// 整个任务的总进度（0-100），跨阶段累加，不会每步归零
   overall: number;
   active: boolean;
@@ -2122,6 +2135,8 @@ export const api = {
     invoke<ServerBackup[]>("server_backups", { versionId }),
   serverBackupDelete: (versionId: string, path: string) =>
     invoke<void>("server_backup_delete", { versionId, path }),
+  serverRestoreBackup: (versionId: string, path: string) =>
+    invoke<ServerRestore>("server_restore_backup", { versionId, path }),
   serverModCheck: (versionId: string) =>
     invoke<ServerModCheck>("server_mod_check", { versionId }),
   serverPlugins: (versionId: string) =>

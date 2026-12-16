@@ -90,6 +90,7 @@ const serverForm = reactive({
 });
 const serverBackups = ref<ServerBackup[]>([]);
 const backupBusy = ref(false);
+const restoreBusy = ref(false);
 const modCheck = ref<ServerModCheck | null>(null);
 const modCheckBusy = ref(false);
 const modCheckOpen = ref(false);
@@ -797,6 +798,7 @@ async function startServer() {
     if (!ok) return;
   }
   serverBusy.value = true;
+  let started = false;
   try {
     serverStatus.value = await api.serverStart(serverVersionId.value, {
       port: Number(serverForm.port) || 25565,
@@ -815,11 +817,36 @@ async function startServer() {
       auto_restart: serverForm.autoRestart,
     });
     notify("服务端已启动，正在等待就绪");
+    started = true;
   } catch (err) {
     notify(`启动服务端失败：${String(err)}`, "err");
   } finally {
     serverBusy.value = false;
     await refreshServer();
+  }
+  // 开服成功才比对：省得用户进游戏才发现少装，只提示不拦进服
+  if (started) void promptModDifference();
+}
+
+/// 开服后的静默比对：有差异才提示一句，明细仍交给「校验客户端 Mod」按钮
+async function promptModDifference() {
+  const id = backupTargetId.value;
+  if (!id) return;
+  // 服务端包没有对应的客户端实例可比，和「校验客户端 Mod」按钮的隐藏条件保持一致
+  if (id.startsWith("pack:")) return;
+  try {
+    const report = await api.serverModCheck(id);
+    const parts: string[] = [];
+    if (report.missing.length) parts.push(`缺少 ${report.missing.length} 个`);
+    if (report.extra.length) parts.push(`多出 ${report.extra.length} 个`);
+    if (report.changed.length) parts.push(`同名不同版本 ${report.changed.length} 个`);
+    if (!parts.length) return;
+    notify(
+      `客户端 Mod 与服务端不一致：${parts.join("，")}。可点「校验客户端 Mod」查看明细`,
+      "err"
+    );
+  } catch {
+    // 自动比对失败不打扰用户，手动校验入口仍然保留
   }
 }
 
@@ -1054,6 +1081,29 @@ async function removeBackup(item: ServerBackup) {
   }
 }
 
+/// 还原备份：要求服务端已停止，后端覆盖前会把当前世界另存一份
+async function restoreBackup(item: ServerBackup) {
+  if (restoreBusy.value) return;
+  const id = backupTargetId.value;
+  if (!id) return;
+  const ok = await confirm(
+    `将用「${formatBackupTime(item.created)}」的备份覆盖当前世界，` +
+      "覆盖前会自动把现在的世界再备份一份。还原后需要重新开服。是否继续？",
+    { title: "还原世界", kind: "warning" }
+  );
+  if (!ok) return;
+  restoreBusy.value = true;
+  try {
+    const result = await api.serverRestoreBackup(id, item.path);
+    notify(`已还原 ${result.files} 个世界文件，重新开服后生效`);
+    await loadServerBackups();
+  } catch (err) {
+    notify(`还原失败：${String(err)}`, "err");
+  } finally {
+    restoreBusy.value = false;
+  }
+}
+
 /// 对比客户端实例与服务端 mods；只提示差异，不阻止进入游戏
 async function checkServerMods() {
   if (modCheckBusy.value) return;
@@ -1204,7 +1254,9 @@ async function exportServerPack() {
 }
 
 watch(
-  () => serverStatus.value?.version_id,
+  // 停服后要按当前选中的版本展示备份，切换版本时也要重新读。
+  // 拼成字符串：服务端状态每 1.5 秒刷新一次，直接返回数组会每次都判为变化而反复重读
+  () => `${serverStatus.value?.version_id ?? ""}|${serverVersionId.value}`,
   () => void loadServerBackups()
 );
 
@@ -2344,6 +2396,30 @@ onBeforeUnmount(() => {
           <p v-else-if="selectedServerLoader !== 'vanilla'" class="muted small mp-hint">
             当前选择的是 {{ loaderLabels[selectedServerLoader] ?? selectedServerLoader }} 版本，首次开服会运行加载器安装器，耗时取决于网络。
           </p>
+
+          <!-- 还原要求服务端已停止，所以入口放在开服页：停服后也能看到并还原 -->
+          <div v-if="serverBackups.length" class="mp-ops">
+            <div class="mp-ops__head">
+              <span class="muted small">世界备份（还原前会先把当前世界备份一份）</span>
+            </div>
+            <div class="mp-ops__list">
+              <div v-for="item in serverBackups" :key="item.path" class="mp-ops__item">
+                <span class="mono small">{{ formatBackupTime(item.created) }}</span>
+                <span class="muted small">{{ formatSize(item.size) }}</span>
+                <span v-if="!item.consistent" class="mp-badge mp-badge--warn">
+                  运行中，可能不一致
+                </span>
+                <button
+                  class="mp-console__act"
+                  :disabled="restoreBusy"
+                  @click="restoreBackup(item)"
+                >
+                  {{ restoreBusy ? "还原中…" : "还原" }}
+                </button>
+                <button class="mp-console__act" @click="removeBackup(item)">删除</button>
+              </div>
+            </div>
+          </div>
 
           <div class="mp-bar__right">
             <WoodButton
