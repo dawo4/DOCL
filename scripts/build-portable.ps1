@@ -1,10 +1,23 @@
 # DOCL portable build.
 # Usage: powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1
 # Output: dist-portable/DOCL_<version>_portable.zip (DOCL.exe + portable.txt + empty data/)
+# NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads BOM-less files
+# as the ANSI code page, and non-ASCII comments can swallow the following line.
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$userProfilePath = $env:USERPROFILE
+if (-not $userProfilePath) {
+    throw "USERPROFILE is not set, cannot build path remapping flags"
+}
+
+# Same remapping as build-release.ps1: this script recompiles the exe, and
+# without these flags the portable build would ship local paths again.
+$env:RUSTFLAGS = "--remap-path-prefix=$userProfilePath=C:\build"
+$cTrim = "/d1trimfile:$userProfilePath\"
+$env:CFLAGS = (@($env:CFLAGS, $cTrim) | Where-Object { $_ }) -join ' '
+$env:CXXFLAGS = (@($env:CXXFLAGS, $cTrim) | Where-Object { $_ }) -join ' '
 
 Push-Location $repoRoot
 try {
@@ -20,6 +33,18 @@ $exe = Join-Path $repoRoot "src-tauri\target\release\mc-launcher.exe"
 if (-not (Test-Path $exe)) {
     throw "Release exe not found: $exe"
 }
+
+# Same self check as build-release.ps1: fail the portable build if the exe
+# still carries the local user profile path.
+$bytes = [System.IO.File]::ReadAllBytes($exe)
+$ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+$unicode = [System.Text.Encoding]::Unicode.GetString($bytes)
+$hits = ([regex]::Matches($ascii, [regex]::Escape($userProfilePath))).Count +
+    ([regex]::Matches($unicode, [regex]::Escape($userProfilePath))).Count
+if ($hits -gt 0) {
+    throw "Exe still contains $hits occurrence(s) of $userProfilePath"
+}
+Write-Host "Self check passed: user profile path not found in exe" -ForegroundColor Green
 
 $conf = Get-Content (Join-Path $repoRoot "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
 $version = $conf.version

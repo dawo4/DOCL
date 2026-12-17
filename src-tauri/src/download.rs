@@ -1422,7 +1422,7 @@ async fn clean_retry(
     let _ = tokio::fs::remove_file(&task.dest).await;
     if discarded > 0 {
         // 这批字节已经从磁盘上删掉了，不扣回去会让百分比提前爆表
-        let _ = progress.bytes_done.fetch_update(
+        let _ = progress.bytes_done.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |done| Some(done.saturating_sub(discarded)),
