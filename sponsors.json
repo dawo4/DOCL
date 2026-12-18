@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-07",
+  "updated": "2026-12-19",
   "sponsors": [
     {
       "name": "dawo4",
@@ -10,6 +10,14 @@
       "name": "kszyh_c",
       "message": "像素方块的硬核才是王道",
       "tier": "diamond"
+    },
+    {
+      "name": "4x36",
+      "message": "这位兄弟忘记留言了，来爱发电找我更新",
+      "date": "2026-12-17",
+      "tier": "gold",
+      "pinned": false,
+      "anonymous": false
     }
   ]
 }
