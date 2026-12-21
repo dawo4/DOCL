@@ -452,6 +452,7 @@ pub async fn install_version(
     let mut tasks: Vec<FileTask> = Vec::new();
     if let Some(client_dl) = detail.downloads.as_ref().and_then(|d| d.client.as_ref()) {
         tasks.push(FileTask {
+            alternates: Vec::new(),
             url: client_dl.url.clone(),
             dest: version_dir.join(format!("{version_id}.jar")),
             sha1: Some(client_dl.sha1.clone()),
@@ -477,6 +478,7 @@ pub async fn install_version(
             }
             let dest = game_root.join("libraries").join(path.replace('/', "\\"));
             tasks.push(FileTask {
+                alternates: Vec::new(),
                 url: dl.url,
                 dest: dest.clone(),
                 sha1: Some(dl.sha1),
@@ -547,6 +549,7 @@ pub async fn install_version(
                 .join(&obj.hash[..2])
                 .join(&obj.hash);
             asset_tasks.push(FileTask {
+                alternates: Vec::new(),
                 url: format!(
                     "https://resources.download.minecraft.net/{}/{}",
                     &obj.hash[..2],
@@ -585,6 +588,7 @@ pub async fn install_version(
             .join("log_configs")
             .join(&logging.file.url.rsplit('/').next().unwrap_or("log4j.xml"));
         let tasks = vec![FileTask {
+            alternates: Vec::new(),
             url: logging.file.url.clone(),
             dest,
             sha1: Some(logging.file.sha1.clone()),
@@ -4499,6 +4503,7 @@ pub async fn install_loader(
             let dest = cfg.game_root().join("libraries").join(path.replace('/', "\\"));
             if !dest.exists() {
                 tasks.push(FileTask {
+                    alternates: Vec::new(),
                     url: dl.url,
                     dest,
                     sha1: Some(dl.sha1),

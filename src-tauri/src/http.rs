@@ -134,7 +134,7 @@ fn proxy_reachable_cached(address: &str) -> bool {
     }
 }
 
-pub fn client() -> reqwest::Client {
+fn base_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("DOCL/", env!("CARGO_PKG_VERSION"), " (Minecraft Launcher)"))
         .connect_timeout(Duration::from_secs(15))
@@ -152,8 +152,18 @@ pub fn client() -> reqwest::Client {
             }
             reqwest::Url::parse(&address).ok()
         }))
-        .build()
-        .expect("无法创建 HTTP 客户端")
+}
+
+pub fn client() -> reqwest::Client {
+    base_builder().build().expect("无法创建 HTTP 客户端")
+}
+
+/// 图片代理专用客户端构建器：禁用自动重定向，由调用方逐跳校验目标地址后再跟随，
+/// 并由图片缓存模块挂上“连接前校验公网地址”的自定义 DNS 解析器。
+pub(crate) fn image_client_builder() -> reqwest::ClientBuilder {
+    base_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 #[cfg(test)]

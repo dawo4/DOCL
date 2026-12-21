@@ -13,6 +13,9 @@ use tokio::io::AsyncWriteExt;
 #[derive(Clone, Debug)]
 pub struct FileTask {
     pub url: String,
+    /// 清单里附带的备用下载地址（例如 Modrinth `.mrpack` 的 `downloads` 数组）：
+    /// 主地址失效时按顺序接着试，不再只依赖主地址和镜像
+    pub alternates: Vec<String>,
     pub dest: PathBuf,
     pub sha1: Option<String>,
     pub size: u64,
@@ -323,6 +326,51 @@ fn windowed_speed(samples: &VecDeque<(Instant, u64)>) -> f64 {
     } else {
         0.0
     }
+}
+
+/// 汇总一个文件的所有候选地址：先放清单自带的多个下载地址（主地址 + 备用），
+/// 再补每个地址对应的镜像，去重并保持顺序。这样某个 CDN 失效（如 forgecdn 403）
+/// 时还能自动落到同一清单里的其他源，而不是只认主地址和镜像。
+fn task_candidates(task: &FileTask, use_mirror: bool) -> Vec<String> {
+    let raw: Vec<&str> = std::iter::once(task.url.as_str())
+        .chain(task.alternates.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let push = |url: &str, out: &mut Vec<String>| {
+        if !out.iter().any(|item| item == url) {
+            out.push(url.to_string());
+        }
+    };
+    // 主地址若是镜像优先（如 Modrinth CDN），保留它自己的候选顺序
+    let primary = crate::sources::candidates(task.url.as_str(), use_mirror);
+    let mirror_first = primary
+        .first()
+        .map(|first| first != &task.url)
+        .unwrap_or(false);
+    if mirror_first {
+        for url in &raw {
+            for candidate in crate::sources::candidates(url, use_mirror) {
+                push(&candidate, &mut out);
+            }
+        }
+        return out;
+    }
+    for url in &raw {
+        push(url, &mut out);
+    }
+    for url in &raw {
+        for candidate in crate::sources::candidates(url, use_mirror) {
+            push(&candidate, &mut out);
+        }
+    }
+    out
+}
+
+/// 是否命中镜像地址（不在清单原始地址里）。只用于统计镜像失败次数。
+fn is_mirror_candidate(task: &FileTask, url: &str) -> bool {
+    url != task.url && !task.alternates.iter().any(|alt| alt == url)
 }
 
 pub fn emit_now(app: &AppHandle, progress: &Arc<ProgressState>) {
@@ -1322,9 +1370,8 @@ async fn download_one(
         return Ok(());
     }
 
-    // 候选顺序由分来源偏好决定；官方地址永远是最后兜底
-    let candidates = crate::sources::candidates(&task.url, use_mirror);
-    let official_url = task.url.clone();
+    // 候选顺序由分来源偏好决定；清单自带的备用地址与镜像都会依次尝试
+    let candidates = task_candidates(task, use_mirror);
     let hedge = candidates.len() > 1;
 
     let mut last_err: Option<anyhow::Error> = None;
@@ -1337,7 +1384,7 @@ async fn download_one(
         }
         let index = attempt % candidates.len();
         let url = &candidates[index];
-        let uses_mirror = url != &official_url;
+        let uses_mirror = is_mirror_candidate(task, url);
         // 交替用下一个候选做竞速，镜像慢时能及时切走
         let alternate = if hedge {
             Some(candidates[(index + 1) % candidates.len()].as_str())
@@ -1731,6 +1778,7 @@ mod tests {
 
     fn failed_task(name: &str) -> FileTask {
         FileTask {
+            alternates: Vec::new(),
             url: format!("https://example.invalid/{name}"),
             dest: PathBuf::from(name),
             sha1: None,
@@ -1777,6 +1825,40 @@ mod tests {
                 "运行中不应顶到 100%（收尾交给任务状态）"
             );
         }
+    }
+
+    /// 清单自带多个备用地址时，候选列表要全部保留并去重，
+    /// 主地址失效（例如 forgecdn 403）时还能落到清单里的其他源
+    #[test]
+    fn task_candidates_keeps_manifest_alternates() {
+        let task = FileTask {
+            url: "https://mediafilez.forgecdn.net/files/1/2/a.jar".into(),
+            alternates: vec![
+                "https://edge.forgecdn.net/files/1/2/a.jar".into(),
+                "https://cdn.modrinth.com/data/x/versions/y/a.jar".into(),
+            ],
+            dest: PathBuf::from("a.jar"),
+            sha1: None,
+            size: 0,
+            label: "a.jar".into(),
+        };
+        let list = task_candidates(&task, true);
+        assert_eq!(list[0], task.url);
+        assert!(list.iter().any(|u| u == "https://edge.forgecdn.net/files/1/2/a.jar"));
+        assert!(list
+            .iter()
+            .any(|u| u == "https://cdn.modrinth.com/data/x/versions/y/a.jar"));
+        assert!(list.iter().any(|u| u.contains("mod.mcimirror.top")));
+        // mediafilez 与 edge 的镜像路径相同，去重后只应出现一次
+        assert_eq!(
+            list.iter()
+                .filter(|u| u.contains("mod.mcimirror.top/files/1/2/"))
+                .count(),
+            1
+        );
+        assert!(is_mirror_candidate(&task, list.last().unwrap()));
+        assert!(!is_mirror_candidate(&task, &task.url));
+        assert!(!is_mirror_candidate(&task, &task.alternates[0]));
     }
 
     /// 速度读数取最近窗口的加权值：长任务不会因为历史平均而变迟钝
@@ -2066,6 +2148,7 @@ mod tests {
         std::fs::write(&part, &body).unwrap();
 
         let task = FileTask {
+            alternates: Vec::new(),
             // 故意给一个连不上的地址，验证走的是本地完成分支
             url: "http://127.0.0.1:1/nope".into(),
             dest: dest.clone(),

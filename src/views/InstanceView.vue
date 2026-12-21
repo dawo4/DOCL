@@ -250,6 +250,20 @@ const modUpdates = ref<ModUpdateReport | null>(null);
 const updatesLoading = ref(false);
 const updateError = ref("");
 const updatingKey = ref("");
+/// 更新列表里被勾选的 Mod（按文件名）；每次检查结果出来默认全选
+const selectedModUpdates = ref<string[]>([]);
+const allModUpdatesSelected = computed(() => {
+  const list = modUpdates.value?.updates ?? [];
+  return list.length > 0 && list.every((item) => selectedModUpdates.value.includes(item.file_name));
+});
+
+watch(
+  modUpdates,
+  (report) => {
+    selectedModUpdates.value = report ? report.updates.map((item) => item.file_name) : [];
+  },
+  { immediate: true }
+);
 
 /// Mod 依赖 / 重复 / 冲突检查
 const modCheck = ref<ModCheckReport | null>(null);
@@ -1768,6 +1782,9 @@ async function applyModUpdate(item: ModUpdate, batchId?: string, silent = false)
       );
       modUpdates.value.up_to_date += 1;
     }
+    selectedModUpdates.value = selectedModUpdates.value.filter(
+      (name) => name !== item.file_name
+    );
     await refreshFiles();
     return true;
   } catch (err) {
@@ -1778,15 +1795,34 @@ async function applyModUpdate(item: ModUpdate, batchId?: string, silent = false)
   }
 }
 
+function toggleModUpdate(fileName: string) {
+  selectedModUpdates.value = selectedModUpdates.value.includes(fileName)
+    ? selectedModUpdates.value.filter((name) => name !== fileName)
+    : [...selectedModUpdates.value, fileName];
+}
+
+function toggleAllModUpdates() {
+  if (allModUpdatesSelected.value) {
+    selectedModUpdates.value = [];
+  } else {
+    selectedModUpdates.value = (modUpdates.value?.updates ?? []).map((item) => item.file_name);
+  }
+}
+
 async function updateOneMod(item: ModUpdate) {
   const batch = `modupd-${Date.now()}`;
   const ok = await applyModUpdate(item, batch);
   if (ok) lastModBatch.value = batch;
 }
 
-async function applyAllModUpdates() {
-  const list = modUpdates.value ? [...modUpdates.value.updates] : [];
-  if (!list.length) return;
+async function applySelectedModUpdates() {
+  const list = (modUpdates.value?.updates ?? []).filter((item) =>
+    selectedModUpdates.value.includes(item.file_name)
+  );
+  if (!list.length) {
+    notify("请先勾选要更新的 Mod", "err");
+    return;
+  }
   const batch = `modupd-${Date.now()}`;
   let done = 0;
   for (const item of list) {
@@ -4180,13 +4216,28 @@ function launchOrStop() {
                 </WoodButton>
                 <WoodButton
                   v-if="modUpdates.updates.length"
-                  variant="primary"
+                  variant="ghost"
                   size="sm"
                   :disabled="!!updatingKey"
-                  @click="applyAllModUpdates"
+                  @click="toggleAllModUpdates"
+                >
+                  {{ allModUpdatesSelected ? "取消全选" : "全选" }}
+                </WoodButton>
+                <WoodButton
+                  v-if="modUpdates.updates.length"
+                  variant="primary"
+                  size="sm"
+                  :disabled="!!updatingKey || !selectedModUpdates.length"
+                  @click="applySelectedModUpdates"
                 >
                   <AppIcon name="download" :size="13" />
-                  {{ updatingKey ? "更新中…" : "全部更新" }}
+                  {{
+                    updatingKey
+                      ? "更新中…"
+                      : allModUpdatesSelected
+                        ? "全部更新"
+                        : `更新所选（${selectedModUpdates.length}）`
+                  }}
                 </WoodButton>
                 <IconButton
                   icon="close"
@@ -4203,6 +4254,14 @@ function launchOrStop() {
                 :key="item.file_name"
                 class="update-row"
               >
+                <input
+                  class="update-row__check"
+                  type="checkbox"
+                  :checked="selectedModUpdates.includes(item.file_name)"
+                  :disabled="!!updatingKey"
+                  :aria-label="`选择更新 ${item.mod_name}`"
+                  @change="toggleModUpdate(item.file_name)"
+                />
                 <span class="update-row__icon">
                   <AppIcon name="package" :size="16" />
                 </span>
@@ -7203,6 +7262,14 @@ function launchOrStop() {
   border-radius: 4px;
   border: 1px solid var(--line);
   background: var(--panel);
+}
+
+.update-row__check {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  accent-color: var(--moss);
+  cursor: pointer;
 }
 
 .update-row__icon {

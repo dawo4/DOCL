@@ -710,6 +710,7 @@ async fn compose_instance(
             if !jar_readable(&dest) {
                 let _ = std::fs::remove_file(&dest);
                 tasks.push(crate::download::FileTask {
+                    alternates: Vec::new(),
                     url: artifact.url,
                     dest,
                     sha1: Some(artifact.sha1),

@@ -797,6 +797,7 @@ pub async fn install_runtime(
             "file" => {
                 if let Some(downloads) = &file.downloads {
                     tasks.push(FileTask {
+                        alternates: Vec::new(),
                         url: downloads.raw.url.clone(),
                         dest: install_dir.join(path.replace('/', "\\")),
                         sha1: Some(downloads.raw.sha1.clone()),
@@ -1059,6 +1060,7 @@ async fn install_zip_runtime(
 
     progress.set_message(format!("正在下载 {}…", zip.label));
     let task = FileTask {
+        alternates: Vec::new(),
         url: zip.url,
         dest: zip_path.clone(),
         sha1: None,

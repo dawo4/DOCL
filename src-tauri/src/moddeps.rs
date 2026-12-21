@@ -800,6 +800,7 @@ async fn install_official(
         }
         let temp = temp_dir.join(format!("dep-{}-{}-{}", std::process::id(), nonce, count));
         let task = FileTask {
+            alternates: Vec::new(),
             url: item.url.clone(),
             dest: temp.clone(),
             sha1: None,
@@ -910,6 +911,7 @@ pub async fn install_missing(
         progress.set_message(format!("补齐前置 {}…", item.name));
         download::emit_now(app, &progress);
         let task = FileTask {
+            alternates: Vec::new(),
             url: item.url,
             dest: mods_dir.join(&item.file_name),
             sha1: None,
@@ -1015,6 +1017,7 @@ pub async fn install_requirements(
         progress.set_message(format!("补齐前置 {}…", item.name));
         download::emit_now(app, &progress);
         let task = FileTask {
+            alternates: Vec::new(),
             url: item.url,
             dest: mods_dir.join(&item.file_name),
             sha1: None,
@@ -1104,6 +1107,7 @@ pub async fn install_shader_loader(
     progress.set_message(format!("正在安装 {}…", item.name));
     download::emit_now(app, &progress);
     let task = FileTask {
+        alternates: Vec::new(),
         url: item.url,
         dest: mods_dir.join(&item.file_name),
         sha1: None,
@@ -1139,6 +1143,7 @@ pub async fn install_project(
     progress.set_message(format!("正在安装 {label}…"));
     download::emit_now(app, &progress);
     let task = FileTask {
+        alternates: Vec::new(),
         url: item.url,
         dest,
         sha1: None,

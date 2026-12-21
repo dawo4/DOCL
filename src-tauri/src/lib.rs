@@ -7,6 +7,8 @@ mod config;
 mod crash;
 mod curseforge;
 mod download;
+mod diskusage;
+mod ftb;
 
 mod dropzone;
 mod favorites;
@@ -16,6 +18,7 @@ mod gameopts;
 mod hall;
 mod hmclimport;
 mod http;
+mod imagecache;
 mod install;
 mod instance;
 mod java;
@@ -40,6 +43,7 @@ mod ping;
 mod preflight;
 mod probes;
 mod profile;
+mod projectdetail;
 mod repair;
 mod saves;
 mod schematics;
@@ -197,6 +201,7 @@ pub fn run() {
             commands::export_settings,
             commands::import_settings,
             commands::clean_junk,
+            commands::disk_usage,
             commands::app_version,
             commands::app_portable,
             commands::pcl_import_preview,
@@ -330,8 +335,18 @@ pub fn run() {
             commands::cf_files,
             commands::modrinth_search,
             commands::modrinth_files,
+            commands::ftb_search,
+            commands::ftb_files,
+            commands::ftb_inspect,
+            commands::ftb_import,
             commands::content_projects,
+            commands::project_detail,
+            commands::project_description,
+            commands::image_proxy,
             commands::project_translations,
+            commands::translate_content,
+            commands::ai_fetch_models,
+            commands::ai_test_provider,
             commands::mcmod_names,
             commands::cf_file_link,
             commands::cf_install_file,
@@ -409,6 +424,7 @@ pub fn run() {
             commands::server_plugin_remove,
             commands::server_plugin_import,
             commands::server_plugins_updates,
+            commands::server_plugin_update,
             commands::server_pack_export,
             commands::terracotta_prepare,
             commands::terracotta_status,

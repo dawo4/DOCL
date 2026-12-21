@@ -12,6 +12,7 @@ import {
   type ServerBackup,
   type ServerModCheck,
   type ServerPlugin,
+  type ServerPluginUpdate,
   type ServerPluginUpdateReport,
   type ServerSnapshot,
   type ServerVersionOption,
@@ -104,9 +105,79 @@ const exportBusy = ref(false);
 /// 控制台输入的本地预检结果：jvm / cjk / unknown，只在输入有问题时显示提示
 const consoleHint = ref<"" | "jvm" | "cjk" | "unknown">("");
 
-// 改动输入后收起上一次提示，避免旧提示一直挂着
+/// 控制台常用快捷指令：只放安全、可重复执行的指令，stop 不放进快捷按钮
+const quickConsoleCommands = [
+  { label: "玩家列表", command: "list" },
+  { label: "保存世界", command: "save-all" },
+  { label: "白名单", command: "whitelist list" },
+  { label: "重载", command: "reload" },
+];
+
+const CONSOLE_HISTORY_KEY = "docl.serverConsoleHistory";
+const CONSOLE_HISTORY_LIMIT = 30;
+
+function loadConsoleHistory(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CONSOLE_HISTORY_KEY) || "[]");
+    return Array.isArray(raw)
+      ? raw.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+const consoleHistory = ref<string[]>(loadConsoleHistory());
+let consoleHistoryIndex = -1;
+let consoleDraft = "";
+let historyBrowsing = false;
+
+function rememberConsoleCommand(line: string) {
+  const next = [...consoleHistory.value.filter((item) => item !== line), line].slice(
+    -CONSOLE_HISTORY_LIMIT
+  );
+  consoleHistory.value = next;
+  try {
+    localStorage.setItem(CONSOLE_HISTORY_KEY, JSON.stringify(next));
+  } catch {
+    // 本地存储不可用时只保留本次会话的历史
+  }
+}
+
+/// 上下方向键翻阅历史指令；翻过最新一条回到发命令前输入的内容
+function browseConsoleHistory(direction: -1 | 1) {
+  const list = consoleHistory.value;
+  if (!list.length) return;
+  if (direction < 0) {
+    if (consoleHistoryIndex === -1) {
+      consoleDraft = consoleInput.value;
+      consoleHistoryIndex = list.length - 1;
+    } else if (consoleHistoryIndex > 0) {
+      consoleHistoryIndex -= 1;
+    }
+  } else {
+    if (consoleHistoryIndex === -1) return;
+    if (consoleHistoryIndex < list.length - 1) {
+      consoleHistoryIndex += 1;
+    } else {
+      consoleHistoryIndex = -1;
+      historyBrowsing = true;
+      consoleInput.value = consoleDraft;
+      return;
+    }
+  }
+  historyBrowsing = true;
+  consoleInput.value = list[consoleHistoryIndex] ?? "";
+}
+
+// 改动输入后收起上一次提示，避免旧提示一直挂着；手动输入时退出历史浏览
 watch(consoleInput, () => {
   if (consoleHint.value) consoleHint.value = "";
+  if (historyBrowsing) {
+    historyBrowsing = false;
+    return;
+  }
+  consoleHistoryIndex = -1;
 });
 const reportOpen = ref(false);
 const reportText = ref("");
@@ -859,10 +930,10 @@ async function stopServer() {
   }
 }
 
-async function sendConsole() {
-  const line = consoleInput.value.trim();
-  if (!line) return;
-  const issue = consoleIssue(line);
+async function runConsoleCommand(line: string) {
+  const text = line.trim();
+  if (!text) return;
+  const issue = consoleIssue(text);
   consoleHint.value = issue;
   // JVM 参数和中文指令 100% 是误操作，直接拦截；其它只提示，用户装了插件仍可发送
   if (issue === "jvm") {
@@ -874,11 +945,18 @@ async function sendConsole() {
     return;
   }
   try {
-    await api.serverCommand(line);
-    consoleInput.value = "";
+    await api.serverCommand(text);
+    if (consoleInput.value.trim() === text) consoleInput.value = "";
+    consoleHistoryIndex = -1;
+    consoleDraft = "";
+    rememberConsoleCommand(text);
   } catch (err) {
     notify(`发送失败：${String(err)}`, "err");
   }
+}
+
+function sendConsole() {
+  void runConsoleCommand(consoleInput.value);
 }
 
 function openPerformanceSettings() {
@@ -971,8 +1049,19 @@ function cachedNote(line: string): ConsoleNote | null {
   return note;
 }
 
+/// 按常见服务端日志级别给原始行着色；没有专门注解的行也能一眼看出警告与错误
+function lineSeverity(line: string): "" | "warn" | "error" {
+  if (/\b(?:ERROR|FATAL|SEVERE)\b|Exception|Error:/i.test(line)) return "error";
+  if (/\bWARN(?:ING)?\b/i.test(line)) return "warn";
+  return "";
+}
+
 const consoleLines = computed(() =>
-  (serverStatus.value?.log ?? []).map((line) => ({ line, note: cachedNote(line) }))
+  (serverStatus.value?.log ?? []).map((line) => ({
+    line,
+    note: cachedNote(line),
+    severity: lineSeverity(line),
+  }))
 );
 
 function runNoteAction(action: NonNullable<ConsoleNote["action"]>) {
@@ -1126,10 +1215,11 @@ const pluginPlatform = computed(() =>
 );
 
 const pluginUpdateMap = computed(() => {
-  const map: Record<string, string> = {};
-  for (const item of pluginUpdates.value?.updates ?? []) map[item.file] = item.latest;
+  const map: Record<string, ServerPluginUpdate> = {};
+  for (const item of pluginUpdates.value?.updates ?? []) map[item.file] = item;
   return map;
 });
+const pluginUpdatingFile = ref("");
 
 /// 运行中的服务端可能独占 jar，重命名 / 删除容易失败，先要求停止
 const pluginLocked = computed(() => Boolean(serverStatus.value));
@@ -1228,6 +1318,37 @@ async function checkPluginUpdates() {
     notify(`检查插件更新失败：${String(err)}`, "err");
   } finally {
     pluginsBusy.value = false;
+  }
+}
+
+/// 下载并替换单个插件：旧文件会先备份到服务端 backups/plugins，更新后需重启服务端生效
+async function updatePlugin(plugin: ServerPlugin, update: ServerPluginUpdate) {
+  const id = pluginTargetId.value;
+  if (!id || pluginUpdatingFile.value) return;
+  if (pluginLocked.value) {
+    notify("服务端运行中，请先停止服务端再更新插件", "err");
+    return;
+  }
+  pluginUpdatingFile.value = plugin.file;
+  try {
+    await api.serverPluginUpdate(
+      id,
+      plugin.file,
+      update.download_url,
+      update.file_name,
+      update.sha1
+    );
+    if (pluginUpdates.value) {
+      pluginUpdates.value.updates = pluginUpdates.value.updates.filter(
+        (item) => item.file !== plugin.file
+      );
+    }
+    notify(`已更新 ${plugin.name} 到 ${update.latest}，旧版本已备份，重启服务端后生效`);
+    await loadPlugins();
+  } catch (err) {
+    notify(`更新插件失败：${String(err)}`, "err");
+  } finally {
+    pluginUpdatingFile.value = "";
   }
 }
 
@@ -2205,11 +2326,29 @@ onBeforeUnmount(() => {
               {{ reportBusy ? "生成中…" : "生成诊断报告" }}
             </WoodButton>
           </div>
+          <div class="mp-console__quick">
+            <span class="muted small">常用指令</span>
+            <button
+              v-for="item in quickConsoleCommands"
+              :key="item.command"
+              class="mp-console__quick-btn"
+              :title="item.command"
+              @click="runConsoleCommand(item.command)"
+            >
+              {{ item.label }}
+            </button>
+          </div>
           <div ref="consoleEl" class="mp-console">
             <template v-for="(item, index) in consoleLines" :key="index">
               <div
                 class="mp-console__line"
-                :class="item.note ? `mp-console__line--${item.note.level}` : ''"
+                :class="
+                  item.note
+                    ? `mp-console__line--${item.note.level}`
+                    : item.severity
+                      ? `mp-console__line--${item.severity}`
+                      : ''
+                "
               >
                 {{ item.line }}
               </div>
@@ -2234,8 +2373,10 @@ onBeforeUnmount(() => {
             <WoodInput
               v-model="consoleInput"
               mono
-              placeholder="输入命令，例如 list / say hi / stop"
+              placeholder="输入命令，例如 list / say hi / stop（↑↓ 翻历史）"
               @keyup.enter="sendConsole"
+              @keydown.up.prevent="browseConsoleHistory(-1)"
+              @keydown.down.prevent="browseConsoleHistory(1)"
             />
             <WoodButton variant="soft" size="md" @click="sendConsole">发送</WoodButton>
           </div>
@@ -2541,14 +2682,23 @@ onBeforeUnmount(() => {
           </span>
           <span class="muted small mono">{{ plugin.file }} · {{ formatSize(plugin.size) }}</span>
           <span v-if="pluginUpdateMap[plugin.file]" class="mp-badge mp-badge--warn">
-            可更新到 {{ pluginUpdateMap[plugin.file] }}
+            可更新到 {{ pluginUpdateMap[plugin.file].latest }}
           </span>
           <span v-else-if="!plugin.enabled" class="mp-badge">已禁用</span>
         </div>
+        <WoodButton
+          v-if="pluginUpdateMap[plugin.file]"
+          variant="primary"
+          size="sm"
+          :disabled="pluginLocked || !!pluginUpdatingFile"
+          @click="updatePlugin(plugin, pluginUpdateMap[plugin.file])"
+        >
+          {{ pluginUpdatingFile === plugin.file ? "更新中…" : "更新" }}
+        </WoodButton>
         <WoodToggle
           :model-value="plugin.enabled"
-          :disabled="pluginLocked"
-          :title="pluginLocked ? '停止服务端后可启用 / 禁用' : plugin.enabled ? '禁用' : '启用'"
+          :disabled="pluginLocked || !!pluginUpdatingFile"
+          :title="pluginLocked ? '停止服务端后可启用 / 禁用' : pluginUpdatingFile ? '插件更新中，请稍候' : plugin.enabled ? '禁用' : '启用'"
           @update:model-value="togglePlugin(plugin, $event)"
         />
         <IconButton
@@ -2556,15 +2706,17 @@ onBeforeUnmount(() => {
           label="删除插件"
           variant="danger-quiet"
           :size="30"
-          :disabled="pluginLocked"
+          :disabled="pluginLocked || !!pluginUpdatingFile"
           @click="removePlugin(plugin)"
         />
       </div>
     </div>
 
     <p class="muted small mp-plugin__hint">
-      <template v-if="pluginLocked">服务端运行中，启用 / 禁用 / 删除请先停止服务端。</template>
-      更新检查通过 Modrinth 文件哈希匹配；未收录的插件会单独列出，不会自动下载或替换。
+      <template v-if="pluginLocked">
+        服务端运行中，启用 / 禁用 / 删除 / 更新请先停止服务端。
+      </template>
+      更新检查通过 Modrinth 文件哈希匹配，并按当前服务端加载器与游戏版本筛选；未收录或不匹配的插件会单独列出。已收录的插件可一键更新，旧版本会先备份到服务端的 backups/plugins。
     </p>
     <template #footer>
       <WoodButton variant="primary" size="sm" @click="pluginsOpen = false">关闭</WoodButton>
@@ -3417,6 +3569,29 @@ onBeforeUnmount(() => {
 }
 
 .mp-console__act:hover {
+  background: var(--moss-soft);
+}
+
+.mp-console__quick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+.mp-console__quick-btn {
+  padding: 2px 9px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--moss);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background var(--dur-1) ease;
+}
+
+.mp-console__quick-btn:hover {
   background: var(--moss-soft);
 }
 

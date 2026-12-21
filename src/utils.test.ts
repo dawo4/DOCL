@@ -1,14 +1,37 @@
 import { describe, expect, it } from "vitest";
 import {
+  compareGameVersions,
   formatBytes,
   formatDuration,
   formatSpeed,
   filterJavaRuntimeMajors,
+  isHttpUrl,
   isLtsJavaMajor,
   isSupportedLoader,
   loaderLabel,
   matchVersionFilter,
+  pageItems,
+  sortGameVersionsNewestFirst,
 } from "./utils";
+
+describe("pageItems", () => {
+  it("总页数较少时全部展示", () => {
+    expect(pageItems(1, 1)).toEqual([1]);
+    expect(pageItems(3, 5)).toEqual([1, 2, 3, 4, 5]);
+    expect(pageItems(7, 7)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it("靠前页保留当前页附近与末尾", () => {
+    expect(pageItems(1, 20)).toEqual([1, 2, 3, 4, 5, "…", 20]);
+    expect(pageItems(3, 20)).toEqual([1, 2, 3, 4, 5, "…", 20]);
+  });
+
+  it("中间页两端固定并展开当前页附近", () => {
+    expect(pageItems(10, 20)).toEqual([1, "…", 8, 9, 10, 11, 12, "…", 20]);
+    expect(pageItems(18, 20)).toEqual([1, "…", 16, 17, 18, 19, 20]);
+    expect(pageItems(20, 20)).toEqual([1, "…", 16, 17, 18, 19, 20]);
+  });
+});
 
 describe("formatBytes", () => {
   it("处理空值与负数", () => {
@@ -43,6 +66,27 @@ describe("formatDuration", () => {
   });
 });
 
+describe("sortGameVersionsNewestFirst", () => {
+  it("数字版本按新到旧排序", () => {
+    expect(sortGameVersionsNewestFirst(["1.20.1", "1.21.1", "1.8.9", "1.20.10", "1.21"])).toEqual([
+      "1.21.1",
+      "1.21",
+      "1.20.10",
+      "1.20.1",
+      "1.8.9",
+    ]);
+  });
+
+  it("预览版与正式版前缀相同时正式版更新", () => {
+    expect(compareGameVersions("1.21", "1.21-pre1")).toBeGreaterThan(0);
+    expect(sortGameVersionsNewestFirst(["1.21-pre1", "1.21"])).toEqual(["1.21", "1.21-pre1"]);
+  });
+
+  it("快照排在正式版本之后", () => {
+    expect(compareGameVersions("1.21.1", "24w14a")).toBeGreaterThan(0);
+  });
+});
+
 describe("matchVersionFilter", () => {
   it("愚人节版本不混进快照", () => {
     expect(matchVersionFilter("snapshot", "25w14craftmine", "snapshot")).toBe(false);
@@ -54,6 +98,18 @@ describe("matchVersionFilter", () => {
   it("远古版本按 alpha/beta 归类", () => {
     expect(matchVersionFilter("old_beta", "b1.7.3", "legacy")).toBe(true);
     expect(matchVersionFilter("release", "1.21.1", "legacy")).toBe(false);
+  });
+});
+
+describe("isHttpUrl", () => {
+  it("只允许 http(s) 链接", () => {
+    expect(isHttpUrl("https://modrinth.com/mod/sodium")).toBe(true);
+    expect(isHttpUrl("  http://example.com/a.png ")).toBe(true);
+    expect(isHttpUrl("javascript:alert(1)")).toBe(false);
+    expect(isHttpUrl("file:///C:/Windows/win.ini")).toBe(false);
+    expect(isHttpUrl("data:image/png;base64,AAAA")).toBe(false);
+    expect(isHttpUrl("")).toBe(false);
+    expect(isHttpUrl(null)).toBe(false);
   });
 });
 

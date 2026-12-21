@@ -19,6 +19,7 @@ const KIND_LABELS: Record<string, string> = {
 const SOURCE_LABELS: Record<string, string> = {
   curseforge: "CurseForge",
   modrinth: "Modrinth",
+  ftb: "FTB",
 };
 
 const filter = ref("all");

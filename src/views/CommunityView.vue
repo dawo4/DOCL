@@ -1,22 +1,38 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   api,
+  onTranslateProgress,
   openExternal,
   type CfFileView,
   type CfProject,
+  type DetailVersion,
   type InstanceContext,
   type PackPreview,
+  type ProjectDetail,
+  type TranslateProgressEvent,
 } from "../api";
 import AppIcon from "../components/AppIcon.vue";
 import IconButton from "../components/IconButton.vue";
+import LoaderIcon from "../components/LoaderIcon.vue";
+import PaginationBar from "../components/PaginationBar.vue";
+import ProxyImage from "../components/ProxyImage.vue";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
 import WoodSelect from "../components/WoodSelect.vue";
 import WoodToggle from "../components/WoodToggle.vue";
 import {
   downloadModpack,
+  importFtbModpack,
   importModpack,
   installCfFile,
   installShaderLoader,
@@ -29,13 +45,25 @@ import {
   store,
   toggleFavorite,
 } from "../store";
-import { formatBytes, formatDate, isSupportedLoader, loaderLabel } from "../utils";
+import {
+  formatBytes,
+  formatDate,
+  isHttpUrl,
+  isSupportedLoader,
+  loaderLabel,
+  sortGameVersionsNewestFirst,
+} from "../utils";
 
 const props = defineProps<{ kind: string }>();
 
+/// 富文本渲染库（markdown-it / DOMPurify）只在打开项目详情时按需加载，不拖慢首屏
+const RichContent = defineAsyncComponent(
+  () => import("../components/RichContent.vue")
+);
+
 const preset = store.communityContext;
 
-type SourceKey = "curseforge" | "modrinth";
+type SourceKey = "curseforge" | "modrinth" | "ftb";
 
 interface Bucket {
   items: CfProject[];
@@ -43,6 +71,17 @@ interface Bucket {
   next: number;
   done: boolean;
 }
+
+/// 每页条数：单来源一次取 20 条；「全部来源」每页同时取两个来源各 20 条后合并排序
+const PAGE_SIZE = 20;
+
+const LOADER_CHOICES = [
+  { value: "", label: "全部" },
+  { value: "fabric", label: "Fabric" },
+  { value: "forge", label: "Forge" },
+  { value: "neoforge", label: "NeoForge" },
+  { value: "quilt", label: "Quilt" },
+];
 
 const CLASS_LABELS: Record<string, string> = {
   mods: "Mod",
@@ -235,21 +274,23 @@ function zhCategory(name: string) {
   return CATEGORY_ZH[name.toLowerCase()] ?? name;
 }
 
-/// 地图只有 CurseForge 收录，Modrinth 没有对应类型
-const sourceOptions = computed(() =>
-  props.kind === "worlds"
-    ? [{ value: "curseforge", label: "CurseForge" }]
-    : [
-        { value: "all", label: "全部来源" },
-        { value: "curseforge", label: "CurseForge" },
-        { value: "modrinth", label: "Modrinth" },
-      ]
-);
+/// 地图只有 CurseForge 收录，Modrinth 没有对应类型；FTB 只有整合包
+const sourceOptions = computed(() => {
+  if (props.kind === "worlds") return [{ value: "curseforge", label: "CurseForge" }];
+  const options = [
+    { value: "all", label: "全部来源" },
+    { value: "curseforge", label: "CurseForge" },
+    { value: "modrinth", label: "Modrinth" },
+  ];
+  if (props.kind === "modpacks") options.push({ value: "ftb", label: "FTB" });
+  return options;
+});
 
 function emptyBuckets(): Record<SourceKey, Bucket> {
   return {
     curseforge: { items: [], total: 0, next: 0, done: false },
     modrinth: { items: [], total: 0, next: 0, done: false },
+    ftb: { items: [], total: 0, next: 0, done: false },
   };
 }
 
@@ -260,12 +301,22 @@ const source = ref<"all" | SourceKey>("all");
 const versionMode = ref("all");
 const sortField = ref("2");
 const category = ref("");
+/// 模组加载器筛选：空字符串为全部；实例切换时自动跟随实例加载器
+const loaderFilter = ref("");
+const currentPage = ref(1);
+const scrolledDown = ref(false);
+const resultsAnchor = ref<HTMLElement | null>(null);
+let scrollContainer: HTMLElement | null = null;
 const versions = ref<string[]>([]);
 const cfCategories = ref<{ id: number; name: string }[]>([]);
 const mrCategories = ref<string[]>([]);
 const buckets = ref<Record<SourceKey, Bucket>>(emptyBuckets());
 const loading = ref(false);
 const error = ref("");
+/// 搜索请求令牌：新请求发起后旧响应直接丢弃，避免加载中切换来源 / 筛选被忽略或旧结果覆盖新结果
+let searchToken = 0;
+/// 点击刷新时强制重新拉取 FTB 列表（绕过 6 小时本地缓存）
+let forceFtbRefresh = false;
 const active = ref<CfProject | null>(null);
 const projectStack = ref<CfProject[]>([]);
 const files = ref<CfFileView[]>([]);
@@ -277,6 +328,39 @@ const filesLoading = ref(false);
 const filesError = ref("");
 /// 文件列表按 MC 版本筛选的 tab
 const versionTab = ref("all");
+type DetailTab = "intro" | "versions" | "changelog" | "gallery";
+/// 详情页附加信息：简介正文、更新日志、图库与侧栏
+const detail = ref<ProjectDetail | null>(null);
+const detailLoading = ref(false);
+const detailError = ref("");
+/// CurseForge 的简介正文单独请求，不阻塞详情其它部分
+const detailBody = ref<{ body: string; format: string } | null>(null);
+const detailBodyLoading = ref(false);
+const detailTab = ref<DetailTab>("intro");
+const expandedChangelog = ref("");
+const galleryLightbox = ref(-1);
+let detailToken = 0;
+/// 详情正文语言：默认显示中文译文，可一键切回原文
+const detailLang = ref<"zh" | "original">("zh");
+const bodyTranslation = ref<{ key: string; text: string } | null>(null);
+const bodyTranslating = ref(false);
+const bodyTranslateError = ref("");
+let bodyTranslatingKey = "";
+let bodyTranslateSeq = 0;
+const changelogTranslations = ref<Record<string, { key: string; text: string }>>({});
+const changelogTranslating = ref<Record<string, boolean>>({});
+const changelogErrors = ref<Record<string, string>>({});
+const translationEnabled = computed(() => store.config?.translate_detail !== false);
+/// 翻译进度（后端逐批上报）：按请求 id 关联到简介或某个版本的更新日志
+const bodyProgress = ref<{ done: number; total: number } | null>(null);
+const changelogProgress = ref<Record<string, { done: number; total: number }>>({});
+const translateRequests = new Map<
+  string,
+  { kind: "body" | "changelog"; versionId?: string }
+>();
+let translateRequestSeq = 0;
+let unlistenTranslateProgress: (() => void) | null = null;
+let viewUnmounted = false;
 /// 光影类目下自动检测出的加载器推荐（缺加载器时展示）
 const shaderLoaderHint = ref<{
   name: string;
@@ -290,6 +374,13 @@ const shaderLoaderHint = ref<{
 const showImport = ref(false);
 const packPath = ref("");
 const packPreview = ref<PackPreview | null>(null);
+const pendingFtb = ref<{
+  packId: string;
+  versionId: string;
+  name: string;
+  version: string;
+  logoUrl: string;
+} | null>(null);
 const inspecting = ref(false);
 const importForm = reactive({
   name: "",
@@ -299,6 +390,8 @@ const importForm = reactive({
   optional: false,
   /// 安装为服务端：按清单跳过仅客户端文件
   server: false,
+  /// 版本文件夹（实例目录）是否保留中文名；默认只保留 ASCII
+  chineseId: false,
 });
 
 const label = computed(() => CLASS_LABELS[props.kind] ?? "资源");
@@ -310,7 +403,12 @@ const projectLinks = computed(() => {
   const links: { label: string; url: string }[] = [];
   if (project.website_url) {
     links.push({
-      label: project.source === "modrinth" ? "转到 Modrinth" : "转到 CurseForge",
+      label:
+        project.source === "modrinth"
+          ? "转到 Modrinth"
+          : project.source === "ftb"
+            ? "转到 FTB 官网"
+            : "转到 CurseForge",
       url: project.website_url,
     });
   }
@@ -322,6 +420,372 @@ const projectLinks = computed(() => {
   });
   return links;
 });
+
+const detailTabs = computed<{ value: DetailTab; label: string; count: number }[]>(() => [
+  { value: "intro", label: "简介", count: 0 },
+  {
+    value: "versions",
+    label: "版本",
+    count: files.value.length || detail.value?.versions.length || 0,
+  },
+  {
+    value: "changelog",
+    label: "更新日志",
+    count: detail.value?.versions.filter((item) => item.changelog.trim()).length ?? 0,
+  },
+  { value: "gallery", label: "图库", count: detail.value?.gallery.length ?? 0 },
+]);
+
+const detailBodyInfo = computed(() => {
+  if (detail.value?.body?.trim()) {
+    return { body: detail.value.body, format: detail.value.body_format || "markdown" };
+  }
+  if (detailBody.value?.body?.trim()) return detailBody.value;
+  return null;
+});
+const bodyTranslationKey = computed(() => {
+  const info = detailBodyInfo.value;
+  return info ? `${info.format}\n${info.body}` : "";
+});
+const displayBodyInfo = computed(() => {
+  const info = detailBodyInfo.value;
+  if (!info) return null;
+  if (translationEnabled.value && detailLang.value === "zh") {
+    const translated = bodyTranslation.value;
+    if (translated && translated.key === bodyTranslationKey.value) {
+      return { body: translated.text, format: info.format };
+    }
+  }
+  return info;
+});
+const bodyTranslationPending = computed(
+  () =>
+    translationEnabled.value &&
+    detailLang.value === "zh" &&
+    !!detailBodyInfo.value &&
+    bodyTranslation.value?.key !== bodyTranslationKey.value
+);
+const changelogVersions = computed(() =>
+  (detail.value?.versions ?? []).filter((item) => item.changelog.trim())
+);
+const galleryImages = computed(() => detail.value?.gallery ?? []);
+const lightboxImage = computed(() => galleryImages.value[galleryLightbox.value] ?? null);
+const detailCategories = computed(() => {
+  const list = detail.value?.categories ?? [];
+  return list.length ? list : active.value?.categories ?? [];
+});
+const detailLinks = computed(() => {
+  const list: { label: string; url: string }[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, url: string) => {
+    const value = url.trim();
+    if (!isHttpUrl(value) || seen.has(value)) return;
+    seen.add(value);
+    list.push({ label: label.trim() || "相关链接", url: value });
+  };
+  for (const link of detail.value?.links ?? []) add(link.label, link.url);
+  for (const link of projectLinks.value) add(link.label, link.url);
+  return list;
+});
+const detailGameVersions = computed(() =>
+  sortGameVersionsNewestFirst(detail.value?.game_versions ?? []).slice(0, 8)
+);
+const extraGameVersionCount = computed(() =>
+  Math.max(0, (detail.value?.game_versions?.length ?? 0) - 8)
+);
+
+function resetTranslations() {
+  bodyTranslatingKey = "";
+  bodyTranslateSeq += 1;
+  bodyTranslation.value = null;
+  bodyTranslating.value = false;
+  bodyTranslateError.value = "";
+  bodyProgress.value = null;
+  changelogTranslations.value = {};
+  changelogTranslating.value = {};
+  changelogErrors.value = {};
+  changelogProgress.value = {};
+  translateRequests.clear();
+}
+
+function resetDetail() {
+  detailToken += 1;
+  detail.value = null;
+  detailError.value = "";
+  detailBody.value = null;
+  detailLoading.value = false;
+  detailBodyLoading.value = false;
+  detailTab.value = "intro";
+  expandedChangelog.value = "";
+  galleryLightbox.value = -1;
+  resetTranslations();
+}
+
+async function loadCurseBody(project: CfProject, token: number) {
+  detailBodyLoading.value = true;
+  try {
+    const result = await api.projectDescription(project.source, project.id);
+    if (token !== detailToken) return;
+    if (result.body.trim()) detailBody.value = result;
+  } catch {
+    if (token !== detailToken) return;
+    detailBody.value = null;
+  } finally {
+    if (token === detailToken) detailBodyLoading.value = false;
+  }
+}
+
+async function loadDetail(project: CfProject) {
+  const token = ++detailToken;
+  detail.value = null;
+  detailError.value = "";
+  detailBody.value = null;
+  detailBodyLoading.value = false;
+  detailLoading.value = true;
+  resetTranslations();
+  if (project.source === "curseforge") void loadCurseBody(project, token);
+  try {
+    const result = await api.projectDetail(project.source, project.id);
+    if (token !== detailToken) return;
+    detail.value = result;
+    expandedChangelog.value =
+      result.versions.find((item) => item.changelog.trim())?.id ?? "";
+  } catch (err) {
+    if (token !== detailToken) return;
+    detailError.value = String(err);
+  } finally {
+    if (token === detailToken) detailLoading.value = false;
+  }
+}
+
+function retryDetail() {
+  if (active.value) void loadDetail(active.value);
+}
+
+function toggleChangelog(id: string) {
+  expandedChangelog.value = expandedChangelog.value === id ? "" : id;
+}
+
+function nextTranslateRequest(kind: "body" | "changelog", versionId?: string) {
+  const id = `tr-${++translateRequestSeq}`;
+  translateRequests.set(id, { kind, versionId });
+  return id;
+}
+
+function handleTranslateProgress(event: TranslateProgressEvent) {
+  const context = translateRequests.get(event.request_id);
+  if (!context) return;
+  if (context.kind === "body") {
+    if (event.stage === "progress" || event.stage === "finishing") {
+      bodyProgress.value = { done: event.done, total: event.total };
+    } else if (event.stage === "start") {
+      bodyProgress.value = { done: 0, total: 0 };
+    } else {
+      bodyProgress.value = null;
+    }
+    return;
+  }
+  if (!context.versionId) return;
+  const id = context.versionId;
+  if (event.stage === "progress" || event.stage === "finishing") {
+    changelogProgress.value = { ...changelogProgress.value, [id]: { done: event.done, total: event.total } };
+  } else if (event.stage === "start") {
+    changelogProgress.value = { ...changelogProgress.value, [id]: { done: 0, total: 0 } };
+  } else {
+    const next = { ...changelogProgress.value };
+    delete next[id];
+    changelogProgress.value = next;
+  }
+}
+
+async function ensureBodyTranslation(force = false) {
+  const info = detailBodyInfo.value;
+  if (!info || !translationEnabled.value || detailLang.value !== "zh") return;
+  const key = bodyTranslationKey.value;
+  if (!key) return;
+  if (!force && bodyTranslation.value?.key === key) return;
+  if (bodyTranslating.value && bodyTranslatingKey === key) return;
+  const token = detailToken;
+  const seq = ++bodyTranslateSeq;
+  const requestId = nextTranslateRequest("body");
+  bodyTranslatingKey = key;
+  bodyTranslating.value = true;
+  bodyTranslateError.value = "";
+  bodyProgress.value = { done: 0, total: 0 };
+  try {
+    const translated = await api.translateContent(info.body, info.format, requestId);
+    if (token !== detailToken || seq !== bodyTranslateSeq || bodyTranslationKey.value !== key) return;
+    bodyTranslation.value = { key, text: translated };
+  } catch (err) {
+    if (token !== detailToken || seq !== bodyTranslateSeq || bodyTranslationKey.value !== key) return;
+    bodyTranslateError.value = String(err);
+  } finally {
+    translateRequests.delete(requestId);
+    if (seq === bodyTranslateSeq) {
+      bodyTranslating.value = false;
+      bodyTranslatingKey = "";
+      bodyProgress.value = null;
+    }
+  }
+}
+
+function changelogKey(version: DetailVersion) {
+  return `${version.changelog_format || "markdown"}\n${version.changelog}`;
+}
+
+function changelogNeedsTranslation(version: DetailVersion) {
+  if (!translationEnabled.value || detailLang.value !== "zh") return false;
+  if (!version.changelog.trim()) return false;
+  const cached = changelogTranslations.value[version.id];
+  return !cached || cached.key !== changelogKey(version);
+}
+
+function changelogBody(version: DetailVersion) {
+  if (translationEnabled.value && detailLang.value === "zh") {
+    const cached = changelogTranslations.value[version.id];
+    if (cached && cached.key === changelogKey(version)) return cached.text;
+  }
+  return version.changelog;
+}
+
+async function ensureChangelogTranslation(version: DetailVersion, force = false) {
+  if (!changelogNeedsTranslation(version)) return;
+  if (changelogTranslating.value[version.id]) return;
+  const token = detailToken;
+  const id = version.id;
+  const key = changelogKey(version);
+  const requestId = nextTranslateRequest("changelog", id);
+  changelogTranslating.value = { ...changelogTranslating.value, [id]: true };
+  changelogProgress.value = { ...changelogProgress.value, [id]: { done: 0, total: 0 } };
+  if (force || changelogErrors.value[id]) {
+    const nextErrors = { ...changelogErrors.value };
+    delete nextErrors[id];
+    changelogErrors.value = nextErrors;
+  }
+  try {
+    const translated = await api.translateContent(
+      version.changelog,
+      version.changelog_format || "markdown",
+      requestId
+    );
+    if (token !== detailToken) return;
+    changelogTranslations.value = {
+      ...changelogTranslations.value,
+      [id]: { key, text: translated },
+    };
+  } catch (err) {
+    if (token !== detailToken) return;
+    changelogErrors.value = { ...changelogErrors.value, [id]: String(err) };
+  } finally {
+    translateRequests.delete(requestId);
+    // 切换项目后旧请求收尾不能清掉新项目同名版本的翻译状态
+    if (token === detailToken) {
+      const next = { ...changelogTranslating.value };
+      delete next[id];
+      changelogTranslating.value = next;
+      const nextProgress = { ...changelogProgress.value };
+      delete nextProgress[id];
+      changelogProgress.value = nextProgress;
+    }
+  }
+}
+
+interface TranslateIndicator {
+  key: string;
+  label: string;
+  done: number;
+  total: number;
+  error: string;
+  retry: (() => void) | null;
+}
+
+/// 右下角半透明翻译状态：正在翻译的进度、失败原因与重试入口
+const translateIndicators = computed<TranslateIndicator[]>(() => {
+  const list: TranslateIndicator[] = [];
+  if (bodyTranslationPending.value) {
+    if (bodyTranslating.value) {
+      const progress = bodyProgress.value;
+      list.push({
+        key: "body",
+        label: "正在翻译简介",
+        done: progress?.done ?? 0,
+        total: progress?.total ?? 0,
+        error: "",
+        retry: null,
+      });
+    } else if (bodyTranslateError.value) {
+      list.push({
+        key: "body",
+        label: "简介翻译失败，已显示原文",
+        done: 0,
+        total: 0,
+        error: bodyTranslateError.value,
+        retry: () => void ensureBodyTranslation(true),
+      });
+    }
+  }
+  if (detailTab.value === "changelog" && expandedChangelog.value) {
+    const version = changelogVersions.value.find(
+      (item) => item.id === expandedChangelog.value
+    );
+    if (version && changelogNeedsTranslation(version)) {
+      if (changelogTranslating.value[version.id]) {
+        const progress = changelogProgress.value[version.id];
+        list.push({
+          key: `cl-${version.id}`,
+          label: "正在翻译更新日志",
+          done: progress?.done ?? 0,
+          total: progress?.total ?? 0,
+          error: "",
+          retry: null,
+        });
+      } else if (changelogErrors.value[version.id]) {
+        list.push({
+          key: `cl-${version.id}`,
+          label: "更新日志翻译失败，已显示原文",
+          done: 0,
+          total: 0,
+          error: changelogErrors.value[version.id],
+          retry: () => void ensureChangelogTranslation(version, true),
+        });
+      }
+    }
+  }
+  return list;
+});
+
+watch([bodyTranslationKey, detailLang, translationEnabled], () => {
+  void ensureBodyTranslation();
+});
+
+watch([expandedChangelog, detailLang, translationEnabled, detailTab], () => {
+  if (detailTab.value !== "changelog" || !expandedChangelog.value) return;
+  const version = changelogVersions.value.find(
+    (item) => item.id === expandedChangelog.value
+  );
+  if (version) void ensureChangelogTranslation(version);
+});
+
+function openGallery(index: number) {
+  if (galleryImages.value[index]) galleryLightbox.value = index;
+}
+
+function closeGallery() {
+  galleryLightbox.value = -1;
+}
+
+function stepGallery(delta: number) {
+  const total = galleryImages.value.length;
+  if (!total) return;
+  galleryLightbox.value = (galleryLightbox.value + delta + total) % total;
+}
+
+function handleLightboxKey(event: KeyboardEvent) {
+  if (galleryLightbox.value < 0) return;
+  if (event.key === "Escape") closeGallery();
+  else if (event.key === "ArrowLeft") stepGallery(-1);
+  else if (event.key === "ArrowRight") stepGallery(1);
+}
 
 async function copyProjectName() {
   if (!active.value) return;
@@ -404,12 +868,22 @@ const typeOptions = computed(() => {
   }
   return [];
 });
-/// 两个来源的分类体系不同，聚合浏览时不提供类型筛选
+/// 两个来源的分类体系不同，聚合浏览时不提供类型筛选；FTB 也没有分类接口
 const typeDisabled = computed(
-  () => source.value === "all" || typeOptions.value.length === 0
+  () =>
+    source.value === "all" ||
+    source.value === "ftb" ||
+    typeOptions.value.length === 0
 );
 const typeSelectOptions = computed(() => [
-  { value: "", label: typeDisabled.value ? "选择来源后可筛选" : "全部类型" },
+  {
+    value: "",
+    label: typeDisabled.value
+      ? source.value === "ftb"
+        ? "FTB 暂不支持类型筛选"
+        : "选择来源后可筛选"
+      : "全部类型",
+  },
   ...typeOptions.value,
 ]);
 const queryGameVersion = computed(() => {
@@ -428,9 +902,34 @@ const loader = computed(() => {
   return value && isSupportedLoader(value) ? value : null;
 });
 /// 加载器筛选只对 Mod 和整合包有意义；光影/资源包/数据包带上它会被筛成 0 条
-const searchLoader = computed(() =>
-  props.kind === "mods" || props.kind === "modpacks" ? loader.value : null
+const showLoaderFilter = computed(
+  () => props.kind === "mods" || props.kind === "modpacks"
 );
+/// 只保留源站可筛选的加载器；Cleanroom / LiteLoader 等实例退回「全部」
+const filterableLoader = computed(() => {
+  const value = loader.value;
+  return LOADER_CHOICES.some((option) => option.value && option.value === value)
+    ? value ?? ""
+    : "";
+});
+const searchLoader = computed(() =>
+  showLoaderFilter.value ? loaderFilter.value || null : null
+);
+// 绑定实例或切换资源类型时，默认跟随实例加载器；用户手动选的加载器不会被覆盖
+watch(
+  [filterableLoader, () => props.kind],
+  () => {
+    loaderFilter.value = filterableLoader.value;
+  },
+  { immediate: true }
+);
+
+function pickLoader(value: string) {
+  if (loaderFilter.value === value) return;
+  loaderFilter.value = value;
+  void search(true);
+}
+
 const activeSources = computed<SourceKey[]>(() =>
   source.value === "all" ? ["curseforge", "modrinth"] : [source.value]
 );
@@ -446,9 +945,45 @@ const items = computed(() => {
 const total = computed(() =>
   activeSources.value.reduce((sum, key) => sum + buckets.value[key].total, 0)
 );
-const hasMore = computed(() =>
-  activeSources.value.some((key) => !buckets.value[key].done)
+const totalPages = computed(() => {
+  const max = Math.max(
+    0,
+    ...activeSources.value.map((key) => buckets.value[key].total)
+  );
+  return Math.max(1, Math.ceil(max / PAGE_SIZE));
+});
+/// 下滑到结果列表区域后，浮出几乎透明的页码条，悬停变清晰
+const showFloatingPager = computed(
+  () =>
+    !active.value &&
+    items.value.length > 0 &&
+    totalPages.value > 1 &&
+    scrolledDown.value
 );
+
+function handleMainScroll() {
+  scrolledDown.value = (scrollContainer?.scrollTop ?? 0) > 240;
+}
+
+onMounted(() => {
+  viewUnmounted = false;
+  scrollContainer = document.querySelector<HTMLElement>(".main");
+  scrollContainer?.addEventListener("scroll", handleMainScroll, { passive: true });
+  window.addEventListener("keydown", handleLightboxKey);
+  void onTranslateProgress(handleTranslateProgress).then((unlisten) => {
+    if (viewUnmounted) unlisten();
+    else unlistenTranslateProgress = unlisten;
+  });
+});
+
+onBeforeUnmount(() => {
+  viewUnmounted = true;
+  scrollContainer?.removeEventListener("scroll", handleMainScroll);
+  scrollContainer = null;
+  window.removeEventListener("keydown", handleLightboxKey);
+  unlistenTranslateProgress?.();
+  unlistenTranslateProgress = null;
+});
 
 onMounted(async () => {
   void refreshFavorites();
@@ -489,6 +1024,7 @@ onMounted(async () => {
 watch(instanceId, async () => {
   versionMode.value = instanceId.value ? "instance" : "all";
   active.value = null;
+  resetDetail();
   await loadContext();
   await search(true);
 });
@@ -497,8 +1033,11 @@ watch(
   () => props.kind,
   async () => {
     active.value = null;
+    resetDetail();
     category.value = "";
+    currentPage.value = 1;
     if (props.kind === "worlds") source.value = "curseforge";
+    if (props.kind !== "modpacks" && source.value === "ftb") source.value = "all";
     void loadCategories();
     await search(true);
   }
@@ -519,6 +1058,11 @@ async function loadVersions() {
 
 /// 类型下拉数据：CurseForge 按 classId 拉分类，Modrinth 拉官方标签
 async function loadCategories() {
+  if (source.value === "ftb") {
+    cfCategories.value = [];
+    mrCategories.value = [];
+    return;
+  }
   const tasks: Promise<void>[] = [];
   if (source.value !== "modrinth") {
     const classId = CLASS_IDS[props.kind] ?? 6;
@@ -550,31 +1094,57 @@ async function loadCategories() {
 
 async function loadContext() {
   context.value = null;
-  if (!instanceId.value) return;
+  if (!instanceId.value) {
+    if (showLoaderFilter.value) loaderFilter.value = filterableLoader.value;
+    return;
+  }
   try {
     context.value = await api.instanceContext(instanceId.value);
   } catch {
     context.value = null;
   }
+  // 绑定实例变化后，在发起搜索前先把加载器筛选对齐到实例加载器
+  if (showLoaderFilter.value) loaderFilter.value = filterableLoader.value;
 }
 
 async function search(reset = true) {
-  if (loading.value) return;
-  if (reset) buckets.value = emptyBuckets();
-  const targets = activeSources.value.filter(
-    (key) => reset || !buckets.value[key].done
-  );
-  if (!targets.length) return;
-  loading.value = true;
+  const token = ++searchToken;
+  const page = reset ? 1 : currentPage.value;
+  const offset = (page - 1) * PAGE_SIZE;
+  const targets = activeSources.value;
+  const forceFtb = forceFtbRefresh;
+  forceFtbRefresh = false;
+  if (reset) {
+    currentPage.value = 1;
+    buckets.value = emptyBuckets();
+  } else if (targets.length) {
+    // 翻页时先清空目标桶：请求失败不会继续展示上一页的旧结果
+    const next = { ...buckets.value };
+    for (const key of targets) {
+      next[key] = { ...next[key], items: [], next: offset };
+    }
+    buckets.value = next;
+  }
   error.value = "";
+  if (!targets.length) {
+    loading.value = false;
+    return;
+  }
+  loading.value = true;
   const results = await Promise.allSettled(
-    targets.map((key) => fetchBucket(key, reset ? 0 : buckets.value[key].next))
+    targets.map((key) => fetchBucket(key, offset, token, forceFtb && key === "ftb"))
   );
+  if (token !== searchToken) return;
   const failed = results.find((result) => result.status === "rejected");
   if (failed && failed.status === "rejected") {
     error.value = String(failed.reason);
   }
   loading.value = false;
+}
+
+function retrySearch() {
+  if (currentPage.value > 1) void search(false);
+  else void search(true);
 }
 
 /// 项目中文简介（在线接口只提供简介翻译）
@@ -615,7 +1185,7 @@ async function loadChineseNames(list: CfProject[]) {
   }
 }
 
-async function fetchBucket(key: SourceKey, offset: number) {
+async function fetchBucket(key: SourceKey, offset: number, token: number, force = false) {
   const version = queryGameVersion.value;
   const selected = category.value;
   const cfCategory =
@@ -633,24 +1203,32 @@ async function fetchBucket(key: SourceKey, offset: number) {
           Number(sortField.value),
           cfCategory
         )
-      : await api.modrinthSearch(
-          props.kind,
-          query.value,
-          version,
-          searchLoader.value,
-          offset,
-          Number(sortField.value),
-          mrCategory
-        );
-  const bucket = buckets.value[key];
-  const items = [...bucket.items, ...result.items];
+      : key === "modrinth"
+        ? await api.modrinthSearch(
+            props.kind,
+            query.value,
+            version,
+            searchLoader.value,
+            offset,
+            Number(sortField.value),
+            mrCategory
+          )
+        : await api.ftbSearch(
+            query.value,
+            version,
+            searchLoader.value,
+            offset,
+            Number(sortField.value),
+            force
+          );
+  if (token !== searchToken) return;
   buckets.value = {
     ...buckets.value,
     [key]: {
-      items,
+      items: result.items,
       total: result.total,
-      next: offset + 20,
-      done: result.items.length === 0 || items.length >= result.total,
+      next: offset + PAGE_SIZE,
+      done: offset + result.items.length >= result.total,
     },
   };
   void loadTranslations(result.items);
@@ -682,7 +1260,8 @@ function resetSearch() {
   versionMode.value = instanceId.value ? "instance" : "all";
   sortField.value = "2";
   category.value = "";
-  search(true);
+  loaderFilter.value = filterableLoader.value;
+  void search(true);
 }
 
 function switchSource(value: string) {
@@ -692,20 +1271,17 @@ function switchSource(value: string) {
   // 分类 id 在两个来源之间互不通用，切来源时重置
   category.value = "";
   void loadCategories();
-  search(true);
+  void search(true);
 }
 
-async function loadMore() {
+/// 翻页：取新一页替换旧结果，并滚回结果列表顶部，避免停在半截内容上
+async function goToPage(page: number) {
   if (loading.value) return;
-  const targets = activeSources.value.filter(
-    (key) => !buckets.value[key].done
-  );
-  if (!targets.length) return;
-  loading.value = true;
-  await Promise.allSettled(
-    targets.map((key) => fetchBucket(key, buckets.value[key].next))
-  );
-  loading.value = false;
+  const next = Math.min(Math.max(1, Math.floor(page)), totalPages.value);
+  if (next === currentPage.value) return;
+  currentPage.value = next;
+  await search(false);
+  resultsAnchor.value?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function openProject(project: CfProject) {
@@ -716,8 +1292,10 @@ function openProject(project: CfProject) {
   files.value = [];
   filesError.value = "";
   depFile.value = null;
+  resetDetail();
   void loadTranslations([project]);
   void loadChineseNames([project]);
+  void loadDetail(project);
   loadFiles(project);
 }
 
@@ -731,12 +1309,15 @@ function goBack() {
   const previous = projectStack.value.pop();
   if (!previous) {
     active.value = null;
+    resetDetail();
     return;
   }
   active.value = previous;
   files.value = [];
   filesError.value = "";
   depFile.value = null;
+  resetDetail();
+  void loadDetail(previous);
   void loadFiles(previous);
 }
 
@@ -767,18 +1348,13 @@ async function loadFiles(project: CfProject) {
   filesLoading.value = true;
   depFile.value = null;
   try {
+    const loaderParam = props.kind === "mods" ? searchLoader.value : null;
     files.value =
       project.source === "modrinth"
-        ? await api.modrinthFiles(
-            project.id,
-            queryGameVersion.value,
-            props.kind === "mods" ? loader.value : null
-          )
-        : await api.cfFiles(
-            project.id,
-            queryGameVersion.value,
-            props.kind === "mods" ? loader.value : null
-          );
+        ? await api.modrinthFiles(project.id, queryGameVersion.value, loaderParam)
+        : project.source === "ftb"
+          ? await api.ftbFiles(project.id, queryGameVersion.value, searchLoader.value)
+          : await api.cfFiles(project.id, queryGameVersion.value, loaderParam);
   } catch (err) {
     filesError.value = String(err);
   } finally {
@@ -868,7 +1444,9 @@ function releaseTag(type: number) {
 }
 
 function sourceLabel(value: string) {
-  return value === "modrinth" ? "Modrinth" : "CurseForge";
+  if (value === "modrinth") return "Modrinth";
+  if (value === "ftb") return "FTB";
+  return "CurseForge";
 }
 
 function compactNumber(value: number) {
@@ -896,14 +1474,16 @@ function shortVersions(list: string[]) {
 
 function refresh() {
   notify("正在刷新社区资源");
+  forceFtbRefresh = true;
   loadVersions();
-  search(true);
+  void search(true);
 }
 
 async function openPreview(path: string, fromTemp: boolean) {
   inspecting.value = true;
   try {
     const preview = await api.modpackInspect(path);
+    pendingFtb.value = null;
     packPath.value = path;
     packPreview.value = preview;
     importForm.name = preview.name;
@@ -916,6 +1496,7 @@ async function openPreview(path: string, fromTemp: boolean) {
         : installedIds[0] ?? "";
     importForm.optional = false;
     importForm.server = false;
+    importForm.chineseId = false;
     showImport.value = true;
   } catch (err) {
     notify(`读取整合包失败：${String(err)}`, "err");
@@ -955,6 +1536,7 @@ const pendingPack = ref<PendingPack | null>(null);
 watch(showImport, (open) => {
   if (!open) {
     pendingPack.value = null;
+    pendingFtb.value = null;
     packPreview.value = null;
   }
 });
@@ -971,6 +1553,7 @@ interface PackImportJob {
     parent_version: string | null;
     install_optional: boolean;
     server: boolean;
+    chinese_id: boolean;
     icon_url: string | null;
   };
 }
@@ -1043,7 +1626,39 @@ async function installPack(project: CfProject, file: CfFileView) {
   importForm.parentVersion = "";
   importForm.optional = false;
   importForm.server = false;
+  importForm.chineseId = false;
   showImport.value = true;
+}
+
+/// FTB 整合包：打开导入表单前先向接口确认版本信息，确认后走专用导入任务
+async function installFtbPack(project: CfProject, file: CfFileView) {
+  if (inspecting.value) return;
+  inspecting.value = true;
+  try {
+    const preview = await api.ftbInspect(project.id, file.id);
+    pendingPack.value = null;
+    pendingFtb.value = {
+      packId: project.id,
+      versionId: file.id,
+      name: project.name,
+      version: file.name,
+      logoUrl: project.logo_url || "",
+    };
+    packPath.value = "";
+    packPreview.value = preview;
+    importForm.name = preview.name;
+    importForm.id = preview.suggested_id;
+    importForm.loaderVersion = preview.loader_version ?? "";
+    importForm.parentVersion = "";
+    importForm.optional = false;
+    importForm.server = false;
+    importForm.chineseId = false;
+    showImport.value = true;
+  } catch (err) {
+    notify(`读取 FTB 整合包失败：${String(err)}`, "err");
+  } finally {
+    inspecting.value = false;
+  }
 }
 
 /// 从源站文件元数据提取游戏版本与加载器，作为服务端包导入的提示
@@ -1171,6 +1786,26 @@ async function confirmImport() {
   const pending = pendingPack.value;
   const preview = packPreview.value;
   if (!pending && !preview) return;
+  const ftb = pendingFtb.value;
+  if (ftb) {
+    const options = {
+      instance_name: importForm.name.trim() || null,
+      instance_id: importForm.id.trim() || null,
+      // FTB 导入固定使用版本元数据里的加载器版本，忽略表单值
+      loader_version: null,
+      parent_version: null,
+      install_optional: importForm.optional,
+      server: false,
+      chinese_id: importForm.chineseId,
+      icon_url: ftb.logoUrl || null,
+      source_label: "FTB",
+    };
+    showImport.value = false;
+    // FTB 的加载器版本由整合包对应版本决定，表单里不提供修改；
+    // 完成 / 部分失败提示统一由 store 的导入任务给出，这里不再重复 notify
+    void importFtbModpack(ftb.packId, ftb.versionId, options, `${ftb.name} ${ftb.version}`);
+    return;
+  }
   // 本地文件路径：已有清单，保持原校验
   if (!pending && preview?.format === "generic" && !importForm.parentVersion) {
     notify("请选择一个已安装的父版本", "err");
@@ -1187,6 +1822,7 @@ async function confirmImport() {
       parent_version: importForm.parentVersion || null,
       install_optional: importForm.optional,
       server: importForm.server,
+      chinese_id: importForm.chineseId,
       icon_url: pending?.iconUrl || null,
     },
   };
@@ -1263,6 +1899,24 @@ async function confirmImport() {
         </label>
       </div>
 
+      <div v-if="showLoaderFilter" class="cf-loader-filter">
+        <span class="cf-field__label">模组加载器</span>
+        <div class="cf-loader-chips" role="group" aria-label="模组加载器筛选">
+          <button
+            v-for="option in LOADER_CHOICES"
+            :key="option.value || 'all'"
+            type="button"
+            class="cf-loader-chip"
+            :class="{ 'cf-loader-chip--on': loaderFilter === option.value }"
+            :aria-pressed="loaderFilter === option.value"
+            @click="pickLoader(option.value)"
+          >
+            <LoaderIcon v-if="option.value" :loader="option.value" :size="15" />
+            {{ option.label }}
+          </button>
+        </div>
+      </div>
+
       <div class="cf-actions">
         <WoodButton variant="primary" sheen :disabled="loading" @click="search(true)">
           <AppIcon name="grid" :size="15" />
@@ -1299,7 +1953,7 @@ async function confirmImport() {
           :size="34"
           @click="goBack"
         />
-        <img v-if="active.logo_url" class="cf-detail__logo" :src="active.logo_url" alt="" />
+        <ProxyImage v-if="active.logo_url" class="cf-detail__logo" :src="active.logo_url" alt="" />
         <div class="cf-detail__text">
           <div class="cf-detail__title-row">
             <h2 class="cf-detail__title">{{ displayName(active) }}</h2>
@@ -1342,6 +1996,29 @@ async function confirmImport() {
               <AppIcon name="copy" :size="13" />
               复制名称
             </button>
+            <div
+              v-if="translationEnabled"
+              class="cf-lang-switch"
+              role="group"
+              aria-label="正文语言"
+            >
+              <button
+                type="button"
+                class="cf-lang-btn"
+                :class="{ 'cf-lang-btn--on': detailLang === 'zh' }"
+                @click="detailLang = 'zh'"
+              >
+                中文
+              </button>
+              <button
+                type="button"
+                class="cf-lang-btn"
+                :class="{ 'cf-lang-btn--on': detailLang === 'original' }"
+                @click="detailLang = 'original'"
+              >
+                原文
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1356,7 +2033,7 @@ async function confirmImport() {
             :type="shaderLoaderHint.vanilla ? undefined : 'button'"
             @click="installHintLoader"
           >
-            <img
+            <ProxyImage
               v-if="shaderLoaderHint.project?.logo_url"
               class="cf-dep__logo"
               :src="shaderLoaderHint.project.logo_url"
@@ -1390,151 +2067,461 @@ async function confirmImport() {
         </div>
       </div>
 
-      <section class="card card-pad cf-files">
-        <div class="row-between">
-          <div>
-            <div class="section-title">可用文件</div>
-            <p class="muted small">
-              {{ queryGameVersion ? `按 ${queryGameVersion} 筛选` : "全部版本" }}
-              <template v-if="kind === 'mods' && loader">
-                · {{ loaderLabel(loader) }}
-              </template>
-              <template v-if="kind === 'modpacks'"> · 点下载直接安装成新实例</template>
-            </p>
-          </div>
-        </div>
+      <div class="cf-detail-tabs" role="tablist" aria-label="项目详情">
+        <button
+          v-for="tab in detailTabs"
+          :key="tab.value"
+          type="button"
+          class="cf-detail-tab"
+          :class="{ 'cf-detail-tab--on': detailTab === tab.value }"
+          role="tab"
+          :aria-selected="detailTab === tab.value"
+          @click="detailTab = tab.value"
+        >
+          {{ tab.label }}
+          <span v-if="tab.count" class="cf-detail-tab__count">{{ tab.count }}</span>
+        </button>
+      </div>
 
-        <div v-if="filesLoading" class="cf-files__state">
-          <span class="skeleton" />
-          <span class="muted small">正在获取文件列表…</span>
-        </div>
-        <div v-else-if="filesError" class="cf-files__state cf-files__state--error">
-          {{ filesError }}
-        </div>
-        <div v-else-if="!files.length" class="cf-files__state muted small">
-          没有找到适配当前筛选的文件。
-        </div>
-        <template v-else>
-          <div v-if="versionTabs.length > 2" class="cf-version-tabs">
-            <button
-              v-for="version in versionTabs"
-              :key="version"
-              class="cf-version-tab"
-              :class="{ 'cf-version-tab--active': versionTab === version }"
-              @click="versionTab = version"
-            >
-              {{ version === "all" ? "全部" : version }}
-            </button>
-          </div>
-          <div v-else class="cf-version-tabs cf-version-tabs--empty" />
-          <div class="cf-file-list">
-            <div v-for="file in visibleFiles" :key="file.id" class="cf-file">
-            <div class="cf-file__main">
-              <span class="cf-file__name">{{ file.name }}</span>
-              <span class="cf-file__meta mono">
-                {{ shortVersions(file.game_versions) }}
-                <template v-if="file.game_versions.length > 2">…</template>
-              </span>
+      <div class="cf-detail-layout">
+        <div class="cf-detail-main">
+          <section v-if="detailTab === 'intro'" class="card card-pad cf-detail-pane">
+            <div v-if="detailBodyInfo">
+              <RichContent
+                v-if="displayBodyInfo"
+                :body="displayBodyInfo.body"
+                :format="displayBodyInfo.format"
+              />
             </div>
-            <span v-if="releaseTag(file.release_type)" class="tag">
-              {{ releaseTag(file.release_type) }}
-            </span>
-            <span v-if="file.is_server_pack" class="tag tag--grass">服务端</span>
-            <button
-              v-if="kind === 'modpacks' && file.is_server_pack && file.download_url"
-              class="cf-file__deps"
-              title="解压到服务端目录，可在联机页开服"
-              :disabled="inspecting || !!store.installingId"
-              @click="importServerFile(file)"
-            >
-              导入服务端
-            </button>
-            <button
-              v-else-if="kind === 'modpacks' && file.server_pack_file_id"
-              class="cf-file__deps"
-              title="下载该整合包配套的服务端包"
-              :disabled="inspecting || !!store.installingId"
-              @click="installServerPack(file)"
-            >
-              下载服务端
-            </button>
-            <button
-              v-if="file.dependencies.length"
-              class="cf-file__deps"
-              :class="{ 'cf-file__deps--open': depFile?.id === file.id }"
-              :title="`查看 ${file.dependencies.length} 项前置`"
-              @click="toggleDeps(file)"
-            >
-              前置 {{ file.dependencies.length }}
-            </button>
-            <span class="cf-file__size mono">{{ formatBytes(file.size) }}</span>
-            <span class="cf-file__date mono">{{ formatDate(file.file_date) }}</span>
-            <IconButton
-              v-if="file.download_url && kind === 'modpacks' && !file.is_server_pack"
-              icon="download"
-              :label="`安装 ${file.name}`"
-              variant="soft"
-              :size="30"
-              :disabled="inspecting"
-              @click="installPack(active, file)"
-            />
-            <IconButton
-              v-else-if="file.download_url && instanceId"
-              icon="download"
-              :label="`下载 ${file.name}`"
-              variant="soft"
-              :size="30"
-              @click="install(active, file)"
-            />
-            <span v-else-if="!file.download_url" class="muted small cf-file__hint">
-              无下载地址
-            </span>
-            <span v-else class="muted small cf-file__hint">先安装一个实例</span>
+            <div v-else-if="detailLoading" class="cf-files__state">
+              <span class="skeleton" />
+              <span class="muted small">正在获取项目详情…</span>
+            </div>
+            <template v-else>
+              <p class="cf-detail-fallback">
+                {{ displaySummary(active) || "该来源暂未提供简介正文。" }}
+              </p>
+              <div v-if="detailBodyLoading" class="cf-files__state cf-files__state--inline">
+                <span class="skeleton" />
+                <span class="muted small">正在获取完整简介…</span>
+              </div>
+              <div v-else-if="detailError" class="cf-detail-notice">
+                <span>获取附加详情失败：{{ detailError }}</span>
+                <button class="cf-link" type="button" @click="retryDetail">重新获取</button>
+              </div>
+              <p
+                v-else-if="active.source === 'curseforge'"
+                class="muted small cf-detail-note"
+              >
+                CurseForge 未返回完整简介时显示上面的摘要；加载完整简介不会影响下载与安装。
+              </p>
+              <p
+                v-else-if="detail && !detail.body"
+                class="muted small cf-detail-note"
+              >
+                该项目的详情页没有填写正文简介，以上为项目摘要。
+              </p>
+            </template>
+          </section>
 
-            <div v-if="depFile?.id === file.id" class="cf-deps">
-              <span v-if="depLoading" class="cf-deps__state muted small">正在读取前置资源…</span>
-              <span v-else-if="depError" class="cf-deps__state muted small">{{ depError }}</span>
-              <span v-else-if="!depProjects.length" class="cf-deps__state muted small">
-                没有取到前置详情，安装时会自动尝试补齐。
-              </span>
-              <template v-else>
-                <span class="cf-deps__title">前置资源</span>
-                <div class="cf-deps__list">
-                  <button
-                    v-for="dep in depProjects"
-                    :key="dep.id"
-                    type="button"
-                    class="cf-dep"
-                    :title="`查看 ${displayName(dep)}`"
-                    @click="openProject(dep)"
-                  >
-                    <img v-if="dep.logo_url" :src="dep.logo_url" alt="" class="cf-dep__logo" />
-                    <span v-else class="cf-dep__logo cf-dep__logo--empty" />
-                    <div class="cf-dep__text">
-                      <strong>{{ displayName(dep) }}</strong>
-                      <span>{{ displaySummary(dep) }}</span>
-                    </div>
-                    <span class="tag">
-                      {{ dep.source === "modrinth" ? "Modrinth" : "CurseForge" }}
-                    </span>
-                    <AppIcon class="cf-dep__go" name="chevron-left" :size="12" />
-                  </button>
+          <section
+            v-if="detailTab === 'versions'"
+            class="card card-pad cf-files"
+          >
+            <div class="row-between">
+              <div>
+                <div class="section-title">可用文件</div>
+                <p class="muted small">
+                  {{ queryGameVersion ? `按 ${queryGameVersion} 筛选` : "全部版本" }}
+                  <template v-if="showLoaderFilter && searchLoader">
+                    · {{ loaderLabel(searchLoader) }}
+                  </template>
+                  <template v-if="kind === 'modpacks'"> · 点下载直接安装成新实例</template>
+                </p>
+              </div>
+            </div>
+
+            <div v-if="filesLoading" class="cf-files__state">
+              <span class="skeleton" />
+              <span class="muted small">正在获取文件列表…</span>
+            </div>
+            <div v-else-if="filesError" class="cf-files__state cf-files__state--error">
+              {{ filesError }}
+            </div>
+            <div v-else-if="!files.length" class="cf-files__state muted small">
+              没有找到适配当前筛选的文件。
+            </div>
+            <template v-else>
+              <div v-if="versionTabs.length > 2" class="cf-version-tabs">
+                <button
+                  v-for="version in versionTabs"
+                  :key="version"
+                  class="cf-version-tab"
+                  :class="{ 'cf-version-tab--active': versionTab === version }"
+                  @click="versionTab = version"
+                >
+                  {{ version === "all" ? "全部" : version }}
+                </button>
+              </div>
+              <div v-else class="cf-version-tabs cf-version-tabs--empty" />
+              <div class="cf-file-list">
+                <div v-for="file in visibleFiles" :key="file.id" class="cf-file">
+                <div class="cf-file__main">
+                  <span class="cf-file__name">{{ file.name }}</span>
+                  <span class="cf-file__meta mono">
+                    {{ shortVersions(file.game_versions) }}
+                    <template v-if="file.game_versions.length > 2">…</template>
+                  </span>
                 </div>
-              </template>
+                <span v-if="releaseTag(file.release_type)" class="tag">
+                  {{ releaseTag(file.release_type) }}
+                </span>
+                <span v-if="file.is_server_pack" class="tag tag--grass">服务端</span>
+                <button
+                  v-if="kind === 'modpacks' && file.is_server_pack && file.download_url"
+                  class="cf-file__deps"
+                  title="解压到服务端目录，可在联机页开服"
+                  :disabled="inspecting || !!store.installingId"
+                  @click="importServerFile(file)"
+                >
+                  导入服务端
+                </button>
+                <button
+                  v-else-if="kind === 'modpacks' && file.server_pack_file_id"
+                  class="cf-file__deps"
+                  title="下载该整合包配套的服务端包"
+                  :disabled="inspecting || !!store.installingId"
+                  @click="installServerPack(file)"
+                >
+                  下载服务端
+                </button>
+                <button
+                  v-if="file.dependencies.length"
+                  class="cf-file__deps"
+                  :class="{ 'cf-file__deps--open': depFile?.id === file.id }"
+                  :title="`查看 ${file.dependencies.length} 项前置`"
+                  @click="toggleDeps(file)"
+                >
+                  前置 {{ file.dependencies.length }}
+                </button>
+                <span v-if="file.size" class="cf-file__size mono">{{ formatBytes(file.size) }}</span>
+                <span v-else class="cf-file__size mono">—</span>
+                <span class="cf-file__date mono">{{ formatDate(file.file_date) }}</span>
+                <IconButton
+                  v-if="file.download_url && kind === 'modpacks' && !file.is_server_pack"
+                  icon="download"
+                  :label="`安装 ${file.name}`"
+                  variant="soft"
+                  :size="30"
+                  :disabled="inspecting"
+                  @click="
+                    active.source === 'ftb' ? installFtbPack(active, file) : installPack(active, file)
+                  "
+                />
+                <IconButton
+                  v-else-if="file.download_url && instanceId"
+                  icon="download"
+                  :label="`下载 ${file.name}`"
+                  variant="soft"
+                  :size="30"
+                  @click="install(active, file)"
+                />
+                <span v-else-if="!file.download_url" class="muted small cf-file__hint">
+                  无下载地址
+                </span>
+                <span v-else class="muted small cf-file__hint">先安装一个实例</span>
+
+                <div v-if="depFile?.id === file.id" class="cf-deps">
+                  <span v-if="depLoading" class="cf-deps__state muted small">正在读取前置资源…</span>
+                  <span v-else-if="depError" class="cf-deps__state muted small">{{ depError }}</span>
+                  <span v-else-if="!depProjects.length" class="cf-deps__state muted small">
+                    没有取到前置详情，安装时会自动尝试补齐。
+                  </span>
+                  <template v-else>
+                    <span class="cf-deps__title">前置资源</span>
+                    <div class="cf-deps__list">
+                      <button
+                        v-for="dep in depProjects"
+                        :key="dep.id"
+                        type="button"
+                        class="cf-dep"
+                        :title="`查看 ${displayName(dep)}`"
+                        @click="openProject(dep)"
+                      >
+                        <img v-if="dep.logo_url" :src="dep.logo_url" alt="" class="cf-dep__logo" />
+                        <span v-else class="cf-dep__logo cf-dep__logo--empty" />
+                        <div class="cf-dep__text">
+                          <strong>{{ displayName(dep) }}</strong>
+                          <span>{{ displaySummary(dep) }}</span>
+                        </div>
+                        <span class="tag">
+                          {{ dep.source === "modrinth" ? "Modrinth" : "CurseForge" }}
+                        </span>
+                        <AppIcon class="cf-dep__go" name="chevron-left" :size="12" />
+                      </button>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+            </template>
+          </section>
+
+          <section v-if="detailTab === 'changelog'" class="card card-pad cf-changelog">
+            <div class="row-between">
+              <div>
+                <div class="section-title">更新日志</div>
+                <p class="muted small">
+                  {{
+                    detail?.versions.length
+                      ? `按发布时间展示最近 ${detail.versions.length} 个版本`
+                      : "版本更新记录"
+                  }}
+                </p>
+              </div>
+            </div>
+            <div v-if="detailLoading" class="cf-files__state">
+              <span class="skeleton" />
+              <span class="muted small">正在获取更新日志…</span>
+            </div>
+            <div v-else-if="detailError" class="cf-files__state cf-files__state--error">
+              <span>{{ detailError }}</span>
+              <button class="cf-link" type="button" @click="retryDetail">重新获取</button>
+            </div>
+            <div v-else-if="!changelogVersions.length" class="cf-files__state muted small">
+              {{
+                active.source === "curseforge"
+                  ? "CurseForge 接口暂未提供更新日志，可点击上方链接前往项目页面查看。"
+                  : "该项目暂未提供更新日志。"
+              }}
+            </div>
+            <div v-else class="cf-changelog__list">
+              <article
+                v-for="version in changelogVersions"
+                :key="version.id"
+                class="cf-changelog__item"
+              >
+                <button
+                  type="button"
+                  class="cf-changelog__head"
+                  :aria-expanded="expandedChangelog === version.id"
+                  @click="toggleChangelog(version.id)"
+                >
+                  <span class="cf-changelog__toggle">
+                    <AppIcon
+                      :name="expandedChangelog === version.id ? 'chevron-up' : 'chevron-down'"
+                      :size="14"
+                    />
+                  </span>
+                  <span class="cf-changelog__title">
+                    {{ version.name || version.version_number }}
+                  </span>
+                  <span v-if="releaseTag(version.release_type)" class="tag">
+                    {{ releaseTag(version.release_type) }}
+                  </span>
+                  <span class="cf-changelog__meta mono">
+                    <template v-if="version.downloads != null">
+                      {{ compactNumber(version.downloads) }} 次下载 ·
+                    </template>
+                    {{ formatDate(version.date) }}
+                  </span>
+                </button>
+                <div
+                  v-if="expandedChangelog === version.id"
+                  class="cf-changelog__body"
+                >
+                  <div
+                    v-if="version.game_versions.length || version.loaders.length"
+                    class="cf-changelog__compat muted small"
+                  >
+                    <span v-if="version.game_versions.length">
+                      {{ version.game_versions.slice(0, 4).join(" / ") }}
+                    </span>
+                    <span v-if="version.loaders.length">
+                      {{ version.loaders.map(loaderLabel).join(" / ") }}
+                    </span>
+                  </div>
+                  <RichContent
+                    :body="changelogBody(version)"
+                    :format="version.changelog_format || 'markdown'"
+                  />
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <section v-if="detailTab === 'gallery'" class="card card-pad cf-gallery">
+            <div class="row-between">
+              <div>
+                <div class="section-title">图库</div>
+                <p class="muted small">
+                  {{ galleryImages.length ? `共 ${galleryImages.length} 张图片` : "项目图片" }}
+                </p>
+              </div>
+            </div>
+            <div v-if="detailLoading" class="cf-files__state">
+              <span class="skeleton" />
+              <span class="muted small">正在获取图库…</span>
+            </div>
+            <div v-else-if="detailError" class="cf-files__state cf-files__state--error">
+              <span>{{ detailError }}</span>
+              <button class="cf-link" type="button" @click="retryDetail">重新获取</button>
+            </div>
+            <div v-else-if="!galleryImages.length" class="cf-files__state muted small">
+              该项目暂未上传图片。
+            </div>
+            <div v-else class="cf-gallery__grid">
+              <button
+                v-for="(image, index) in galleryImages"
+                :key="`${image.thumbnail || image.url}-${index}`"
+                type="button"
+                class="cf-gallery__item"
+                :title="image.title || '查看大图'"
+                @click="openGallery(index)"
+              >
+                <ProxyImage
+                  class="cf-gallery__thumb"
+                  :src="image.thumbnail || image.url"
+                  :alt="image.title || ''"
+                />
+                <span v-if="image.title" class="cf-gallery__caption">{{ image.title }}</span>
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <aside class="card card-pad cf-detail-side">
+          <div class="cf-side__section">
+            <div class="cf-side__label">作者</div>
+            <div v-if="detail?.authors?.length" class="cf-side__authors">
+              <component
+                :is="author.url ? 'button' : 'div'"
+                v-for="author in detail.authors"
+                :key="`${author.name}-${author.role}`"
+                class="cf-side__author"
+                :type="author.url ? 'button' : undefined"
+                :title="author.url ? `打开 ${author.name} 的主页` : author.name"
+                @click="author.url && openExternal(author.url)"
+              >
+                <ProxyImage
+                  v-if="author.avatar_url"
+                  class="cf-side__avatar"
+                  :src="author.avatar_url"
+                  :alt="author.name"
+                />
+                <span v-else class="cf-side__avatar cf-side__avatar--empty">
+                  {{ author.name.slice(0, 1).toUpperCase() }}
+                </span>
+                <span class="cf-side__author-text">
+                  <strong>{{ author.name }}</strong>
+                  <small v-if="author.role" class="muted">{{ author.role }}</small>
+                </span>
+              </component>
+            </div>
+            <div v-else-if="active.author" class="cf-side__author">
+              <span class="cf-side__avatar cf-side__avatar--empty">
+                {{ active.author.slice(0, 1).toUpperCase() }}
+              </span>
+              <span class="cf-side__author-text">
+                <strong>{{ active.author }}</strong>
+              </span>
+            </div>
+            <p v-else class="muted small">未知作者</p>
+          </div>
+
+          <div v-if="detailCategories.length" class="cf-side__section">
+            <div class="cf-side__label">标签</div>
+            <div class="cf-side__tags">
+              <span v-for="category in detailCategories" :key="category" class="chip">
+                {{ zhCategory(category) }}
+              </span>
             </div>
           </div>
-        </div>
-        </template>
-      </section>
+
+          <div
+            v-if="detail && (detail.game_versions.length || detail.loaders.length)"
+            class="cf-side__section"
+          >
+            <div class="cf-side__label">兼容性</div>
+            <div v-if="detail.loaders.length" class="cf-side__loaders">
+              <span v-for="loader in detail.loaders" :key="loader" class="tag">
+                <LoaderIcon :loader="loader" :size="13" />
+                {{ loaderLabel(loader) }}
+              </span>
+            </div>
+            <div v-if="detail.game_versions.length" class="cf-side__versions mono">
+              <span v-for="version in detailGameVersions" :key="version">{{ version }}</span>
+              <span v-if="extraGameVersionCount" class="cf-side__more">+{{ extraGameVersionCount }}</span>
+            </div>
+          </div>
+
+          <div v-if="detailLinks.length" class="cf-side__section">
+            <div class="cf-side__label">相关链接</div>
+            <div class="cf-side__links">
+              <button
+                v-for="link in detailLinks"
+                :key="`${link.label}-${link.url}`"
+                type="button"
+                class="cf-side__link"
+                :title="link.url"
+                @click="openExternal(link.url)"
+              >
+                <AppIcon name="external" :size="12" />
+                <span>{{ link.label }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cf-side__section">
+            <div class="cf-side__label">信息</div>
+            <dl class="cf-side__info">
+              <div>
+                <dt>下载量</dt>
+                <dd>{{ compactNumber(detail?.downloads || active.download_count) }}</dd>
+              </div>
+              <div v-if="detail?.followers">
+                <dt>关注</dt>
+                <dd>{{ compactNumber(detail.followers) }}</dd>
+              </div>
+              <div v-if="detail?.published">
+                <dt>发布</dt>
+                <dd>{{ formatDate(detail.published) }}</dd>
+              </div>
+              <div v-if="detail?.updated || active.updated">
+                <dt>更新</dt>
+                <dd>{{ formatDate(detail?.updated || active.updated) }}</dd>
+              </div>
+              <div v-if="detail?.license">
+                <dt>许可证</dt>
+                <dd>{{ detail.license }}</dd>
+              </div>
+              <div>
+                <dt>来源</dt>
+                <dd>{{ sourceLabel(active.source) }}</dd>
+              </div>
+            </dl>
+          </div>
+        </aside>
+      </div>
     </template>
 
     <template v-else>
-      <div v-if="error && !items.length" class="card card-pad cf-state cf-state--error">
-        <span>{{ error }}</span>
-        <WoodButton variant="ghost" size="sm" @click="search(true)">重试</WoodButton>
+      <div v-if="items.length" ref="resultsAnchor" class="cf-results-head">
+        <span class="muted small">共 {{ total }} 个项目</span>
+        <PaginationBar
+          :page="currentPage"
+          :total-pages="totalPages"
+          :loading="loading"
+          @change="goToPage"
+        />
       </div>
 
-      <div v-else-if="loading && !items.length" class="cf-list">
+      <div v-if="error" class="card card-pad cf-state cf-state--error">
+        <span>{{ error }}</span>
+        <WoodButton variant="ghost" size="sm" @click="retrySearch">重试</WoodButton>
+      </div>
+
+      <div v-if="loading && !items.length" class="cf-list">
         <div v-for="n in 8" :key="n" class="cf-row cf-row--skeleton">
           <span class="skeleton cf-row__logo" />
           <div class="cf-row__body">
@@ -1544,7 +2531,7 @@ async function confirmImport() {
         </div>
       </div>
 
-      <div v-else-if="!items.length" class="card card-pad cf-state">
+      <div v-else-if="!items.length && !error" class="card card-pad cf-state">
         <AppIcon name="package" :size="30" />
         <div>
           <p class="cf-state__title">没有匹配的{{ label }}</p>
@@ -1552,7 +2539,7 @@ async function confirmImport() {
         </div>
       </div>
 
-      <div v-else class="cf-list">
+      <div v-else-if="items.length" class="cf-list">
         <div
           v-for="(project, i) in items"
           :key="`${project.source}-${project.id}`"
@@ -1621,13 +2608,52 @@ async function confirmImport() {
         </div>
       </div>
 
-      <div v-if="items.length && hasMore" class="load-more">
-        <WoodButton variant="ghost" size="sm" :disabled="loading" @click="loadMore">
-          <AppIcon name="chevron-down" :size="14" />
-          加载更多（还有 {{ Math.max(total - items.length, 0) }} 个）
-        </WoodButton>
-      </div>
     </template>
+
+    <Transition name="cf-translate-float">
+      <div
+        v-if="translateIndicators.length"
+        class="cf-translate-float"
+        aria-live="polite"
+      >
+        <div
+          v-for="item in translateIndicators"
+          :key="item.key"
+          class="cf-translate-float__row"
+        >
+          <div class="cf-translate-float__head">
+            <span v-if="!item.error" class="cf-translate-float__spinner" />
+            <AppIcon v-else name="alert" :size="13" />
+            <span class="cf-translate-float__label">{{ item.label }}</span>
+            <span v-if="!item.error && item.total > 0" class="mono cf-translate-float__count">
+              {{ Math.min(item.done, item.total) }}/{{ item.total }}
+            </span>
+          </div>
+          <div
+            v-if="!item.error && item.total > 0"
+            class="cf-translate-float__bar"
+            :title="`${item.done}/${item.total}`"
+          >
+            <span
+              :style="{
+                width: `${Math.max(4, Math.min(100, Math.round((item.done / item.total) * 100)))}%`,
+              }"
+            />
+          </div>
+          <div v-if="item.error" class="cf-translate-float__error" :title="item.error">
+            <span class="cf-translate-float__errtext">{{ item.error }}</span>
+            <button
+              v-if="item.retry"
+              class="cf-translate-float__retry"
+              type="button"
+              @click="item.retry()"
+            >
+              重试
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
 
     <Teleport to="body">
       <Transition name="pack-modal">
@@ -1649,7 +2675,9 @@ async function confirmImport() {
                         ? "CurseForge 整合包"
                         : packPreview.format === "mrpack"
                           ? "Modrinth 整合包"
-                          : "通用压缩包"
+                          : packPreview.format === "ftb"
+                            ? "FTB 整合包"
+                            : "通用压缩包"
                     }}
                     <template v-if="packPreview.version"> · {{ packPreview.version }}</template>
                     <template v-if="packPreview.game_version"> · {{ packPreview.game_version }}</template>
@@ -1695,11 +2723,23 @@ async function confirmImport() {
                 <WoodInput v-model="importForm.id" mono placeholder="用于版本目录名" />
               </label>
 
+              <div class="pack-toggle">
+                <div>
+                  <strong>版本文件夹显示中文</strong>
+                  <span>
+                    开启后在 .minecraft/versions 下用带中文的目录名（更直观）；部分非中文系统区域下
+                    Java 不认中文路径，启动前会给出提示，遇到问题请关闭本开关改用英文目录重新导入
+                  </span>
+                </div>
+                <WoodToggle v-model="importForm.chineseId" />
+              </div>
+
               <!-- 装不了的加载器没有版本可选：实例按原版导入，文件保留 -->
               <label
                 v-if="
-                  pendingPack ||
-                  (packPreview && packPreview.loader_supported && packPreview.loader !== 'vanilla')
+                  !pendingFtb &&
+                  (pendingPack ||
+                    (packPreview && packPreview.loader_supported && packPreview.loader !== 'vanilla'))
                 "
                 class="pack-field"
               >
@@ -1733,7 +2773,10 @@ async function confirmImport() {
                 <WoodToggle v-model="importForm.optional" />
               </div>
 
-              <div v-if="pendingPack || packPreview?.format !== 'generic'" class="pack-toggle">
+              <div
+                v-if="!pendingFtb && (pendingPack || packPreview?.format !== 'generic')"
+                class="pack-toggle"
+              >
                 <div>
                   <strong>安装为服务端</strong>
                   <span>跳过仅客户端可用的 Mod，装好后可在联机页一键开服</span>
@@ -1788,6 +2831,68 @@ async function confirmImport() {
         </div>
       </Transition>
     </Teleport>
+
+    <Teleport to="body">
+      <Transition name="lightbox-fade">
+        <div v-if="lightboxImage" class="cf-lightbox" @click.self="closeGallery">
+          <button
+            type="button"
+            class="cf-lightbox__close"
+            aria-label="关闭图片预览"
+            @click="closeGallery"
+          >
+            <AppIcon name="close" :size="18" />
+          </button>
+          <button
+            v-if="galleryImages.length > 1"
+            type="button"
+            class="cf-lightbox__nav cf-lightbox__nav--prev"
+            aria-label="上一张"
+            @click="stepGallery(-1)"
+          >
+            <AppIcon name="chevron-left" :size="20" />
+          </button>
+          <figure class="cf-lightbox__figure">
+            <ProxyImage
+              :key="lightboxImage.url"
+              class="cf-lightbox__image"
+              :src="lightboxImage.url"
+              :alt="lightboxImage.title || ''"
+            />
+            <figcaption
+              v-if="lightboxImage.title || lightboxImage.description"
+              class="cf-lightbox__caption"
+            >
+              <strong v-if="lightboxImage.title">{{ lightboxImage.title }}</strong>
+              <span v-if="lightboxImage.description">{{ lightboxImage.description }}</span>
+            </figcaption>
+          </figure>
+          <button
+            v-if="galleryImages.length > 1"
+            type="button"
+            class="cf-lightbox__nav cf-lightbox__nav--next"
+            aria-label="下一张"
+            @click="stepGallery(1)"
+          >
+            <AppIcon name="chevron-right" :size="20" />
+          </button>
+          <span class="cf-lightbox__count mono">
+            {{ galleryLightbox + 1 }} / {{ galleryImages.length }}
+          </span>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <Transition name="pager-fade">
+      <div v-if="showFloatingPager" class="cf-pager-float">
+        <PaginationBar
+          :page="currentPage"
+          :total-pages="totalPages"
+          :loading="loading"
+          @change="goToPage"
+        />
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -1862,6 +2967,133 @@ async function confirmImport() {
 
 .cf-actions__hint {
   margin-left: 4px;
+}
+
+/* 模组加载器筛选：沿用来源分段控件的木槽 + 浮雕按键风格，不使用圆角胶囊 */
+.cf-loader-filter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cf-loader-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  width: fit-content;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.cf-loader-chip {
+  --face: var(--panel-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-style: solid;
+  border-width: 1px 1px 2px;
+  border-color: transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--dur-1) ease, color var(--dur-1) ease,
+    border-color var(--dur-1) ease, transform var(--dur-0) ease, box-shadow var(--dur-0) ease;
+}
+
+.cf-loader-chip :deep(.loader-icon) {
+  opacity: 0.72;
+  filter: saturate(0.55);
+}
+
+.cf-loader-chip:not(.cf-loader-chip--on):hover {
+  color: var(--walnut-deep);
+  background: var(--hover);
+  transform: translateY(-1px);
+  border-top-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-left-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-right-color: color-mix(in srgb, var(--face) 42%, #000);
+  border-bottom-color: color-mix(in srgb, var(--face) 42%, #000);
+}
+
+.cf-loader-chip:active {
+  transform: translateY(1px);
+  border-top-color: color-mix(in srgb, var(--face) 42%, #000);
+  border-left-color: color-mix(in srgb, var(--face) 42%, #000);
+  border-right-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-bottom-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-bottom-width: 1px;
+  box-shadow: var(--shadow-inset-soft);
+}
+
+.cf-loader-chip--on,
+.cf-loader-chip--on:hover {
+  background: var(--panel-2);
+  color: var(--walnut-deep);
+  transform: translateY(1px);
+  border-top-color: color-mix(in srgb, var(--face) 42%, #000);
+  border-left-color: color-mix(in srgb, var(--face) 42%, #000);
+  border-right-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-bottom-color: color-mix(in srgb, var(--face) 52%, #fff);
+  border-bottom-width: 1px;
+  box-shadow: var(--shadow-inset-soft);
+}
+
+.cf-loader-chip--on :deep(.loader-icon) {
+  opacity: 1;
+  filter: none;
+}
+
+/* 结果统计与顶部页码 */
+.cf-results-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: 0 2px;
+  scroll-margin-top: 18px;
+}
+
+/* 下滑后浮出的页码条：方角木牌样式，静止时几乎透明，悬停 / 聚焦时变清晰 */
+.cf-pager-float {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  z-index: 45;
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border: 2px solid var(--frame);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  box-shadow: 0 5px 16px color-mix(in srgb, var(--ink) 15%, transparent);
+  backdrop-filter: blur(4px);
+  opacity: 0.18;
+  transition: opacity var(--dur-2) ease;
+}
+
+.cf-pager-float:hover,
+.cf-pager-float:focus-within {
+  opacity: 1;
+}
+
+.pager-fade-enter-active,
+.pager-fade-leave-active {
+  transition: opacity var(--dur-2) ease, transform var(--dur-2) ease;
+}
+
+.pager-fade-enter-from,
+.pager-fade-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 8px);
 }
 
 /* 来源切换 */
@@ -2727,6 +3959,703 @@ async function confirmImport() {
 
   .cf-row__stat--date {
     display: inline-flex;
+  }
+}
+
+/* 详情页页签与增强信息 */
+.cf-detail-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+  box-shadow: inset 0 1px 2px rgba(40, 28, 16, 0.08);
+}
+
+.cf-detail-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 15px;
+  border-radius: 2px;
+  color: var(--muted);
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  transition: background var(--dur-1) ease, color var(--dur-1) ease,
+    box-shadow var(--dur-1) ease;
+}
+
+.cf-detail-tab:hover {
+  color: var(--walnut-deep);
+  background: rgba(var(--accent-rgb), 0.08);
+}
+
+.cf-detail-tab--on,
+.cf-detail-tab--on:hover {
+  color: var(--moss);
+  background: var(--moss-soft);
+  font-weight: 700;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.1),
+    0 0 0 1px color-mix(in srgb, var(--moss) 26%, transparent);
+}
+
+.cf-detail-tab__count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.cf-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 264px;
+  gap: var(--space-5);
+  align-items: start;
+}
+
+.cf-detail-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.cf-detail-pane {
+  min-height: 140px;
+}
+
+.cf-detail-fallback {
+  color: var(--ink-soft);
+  font-size: var(--text-lg);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+
+.cf-detail-notice {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.cf-detail-note {
+  margin-top: 10px;
+}
+
+.cf-files__state--inline {
+  margin-top: 8px;
+  padding: 4px 0;
+}
+
+.cf-changelog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.cf-changelog__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cf-changelog__item {
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.cf-changelog__head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  text-align: left;
+  color: var(--ink);
+  background: transparent;
+  transition: background var(--dur-1) ease;
+}
+
+.cf-changelog__head:hover {
+  background: var(--hover);
+}
+
+.cf-changelog__toggle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+}
+
+.cf-changelog__title {
+  min-width: 0;
+  font-size: var(--text-lg);
+  font-weight: 700;
+  color: var(--walnut-deep);
+  overflow-wrap: anywhere;
+}
+
+.cf-changelog__meta {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cf-changelog__body {
+  padding: 6px 14px 14px 34px;
+  border-top: 1px dashed var(--line);
+}
+
+.cf-changelog__compat {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 4px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.cf-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.cf-gallery__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: var(--space-3);
+}
+
+.cf-gallery__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+  box-shadow: inset 0 1px 2px rgba(40, 28, 16, 0.06);
+  text-align: left;
+  transition: border-color var(--dur-1) ease, transform var(--dur-1) ease,
+    box-shadow var(--dur-1) ease;
+}
+
+.cf-gallery__item:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(40, 28, 16, 0.12);
+}
+
+.cf-gallery__thumb {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.cf-gallery__caption {
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-detail-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cf-side__section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.cf-side__section:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.cf-side__label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+
+.cf-side__authors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cf-side__author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  margin: 0 -4px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  text-align: left;
+  transition: background var(--dur-1) ease, border-color var(--dur-1) ease;
+}
+
+button.cf-side__author:hover {
+  background: var(--hover);
+  border-color: var(--line);
+}
+
+.cf-side__avatar {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 2px;
+  object-fit: cover;
+  background: var(--paper-2);
+}
+
+.cf-side__avatar--empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-display);
+  font-size: 14px;
+  color: var(--moss);
+  background: var(--moss-soft);
+}
+
+.cf-side__author-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+
+.cf-side__author-text strong {
+  font-size: var(--text-base);
+  color: var(--walnut-deep);
+  overflow-wrap: anywhere;
+}
+
+.cf-side__author-text small {
+  font-size: var(--text-xs);
+}
+
+.cf-side__tags,
+.cf-side__loaders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cf-side__loaders .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cf-side__versions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+}
+
+.cf-side__versions > span {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.cf-side__more {
+  color: var(--muted);
+}
+
+.cf-side__links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-side__link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: 2px;
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+  text-align: left;
+  transition: color var(--dur-1) ease, background var(--dur-1) ease;
+}
+
+.cf-side__link:hover {
+  color: var(--moss);
+  background: var(--moss-soft);
+}
+
+.cf-side__link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-side__info {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.cf-side__info > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cf-side__info dt {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.cf-side__info dd {
+  margin: 0;
+  color: var(--ink-soft);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.cf-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 42px 56px 56px;
+  background: rgba(24, 18, 12, 0.86);
+  backdrop-filter: blur(4px);
+}
+
+.cf-lightbox__figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: min(92vw, 1280px);
+  max-height: 90vh;
+}
+
+.cf-lightbox__image {
+  max-width: min(92vw, 1280px);
+  max-height: 78vh;
+  min-width: 180px;
+  min-height: 120px;
+  object-fit: contain;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
+.cf-lightbox__caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 720px;
+  color: #f0e6d8;
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.cf-lightbox__caption strong {
+  font-size: var(--text-lg);
+  color: #fff7ea;
+}
+
+.cf-lightbox__close,
+.cf-lightbox__nav {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 2px;
+  background: rgba(30, 22, 14, 0.72);
+  color: #f4eadc;
+  transition: background var(--dur-1) ease, color var(--dur-1) ease;
+}
+
+.cf-lightbox__close:hover,
+.cf-lightbox__nav:hover {
+  background: rgba(58, 44, 28, 0.9);
+  color: #fff;
+}
+
+.cf-lightbox__close {
+  top: 18px;
+  right: 22px;
+}
+
+.cf-lightbox__nav--prev {
+  left: 18px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.cf-lightbox__nav--next {
+  right: 18px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.cf-lightbox__count {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 2px;
+  background: rgba(30, 22, 14, 0.6);
+  color: #e9dcc8;
+  font-size: var(--text-xs);
+}
+
+.lightbox-fade-enter-active,
+.lightbox-fade-leave-active {
+  transition: opacity var(--dur-2) ease;
+}
+
+.lightbox-fade-enter-from,
+.lightbox-fade-leave-to {
+  opacity: 0;
+}
+
+@container (max-width: 980px) {
+  .cf-detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cf-detail-side {
+    order: 2;
+  }
+}
+
+@container (max-width: 720px) {
+  .cf-detail-tab {
+    height: 30px;
+    padding: 0 10px;
+    font-size: var(--text-base);
+  }
+
+  .cf-gallery__grid {
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  }
+
+  .cf-changelog__body {
+    padding-left: 14px;
+  }
+
+  .cf-changelog__meta {
+    width: 100%;
+    margin-left: 0;
+    padding-left: 22px;
+    white-space: normal;
+  }
+}
+
+.cf-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  margin-left: 4px;
+}
+
+.cf-lang-btn {
+  padding: 3px 9px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.cf-lang-btn + .cf-lang-btn {
+  border-left: 1px solid var(--line);
+}
+
+.cf-lang-btn--on {
+  background: var(--moss-soft);
+  color: var(--moss-deep, var(--moss));
+  font-weight: 600;
+}
+
+/* 半透明悬浮翻译状态：固定在右下角，不挤占正文排版 */
+.cf-translate-float {
+  position: fixed;
+  right: 26px;
+  bottom: 26px;
+  z-index: 60;
+  display: grid;
+  gap: 8px;
+  width: min(320px, calc(100vw - 40px));
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 55%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--panel) 68%, transparent);
+  box-shadow: 0 6px 22px rgba(30, 20, 10, 0.14);
+  backdrop-filter: blur(10px);
+  opacity: 0.86;
+  pointer-events: none;
+}
+
+.cf-translate-float:hover {
+  opacity: 0.96;
+}
+
+.cf-translate-float__row {
+  display: grid;
+  gap: 5px;
+}
+
+.cf-translate-float__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+}
+
+.cf-translate-float__spinner {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border: 1.5px solid color-mix(in srgb, var(--moss) 28%, transparent);
+  border-top-color: var(--moss);
+  border-radius: 50%;
+  animation: cf-translate-spin 0.8s linear infinite;
+}
+
+@keyframes cf-translate-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cf-translate-float__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-translate-float__count {
+  margin-left: auto;
+  color: var(--muted);
+  flex: none;
+}
+
+.cf-translate-float__bar {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+.cf-translate-float__bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--moss);
+  transition: width 0.25s ease;
+}
+
+.cf-translate-float__error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.cf-translate-float__errtext {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-translate-float__retry {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 7px;
+  border: 1px dashed var(--line-strong);
+  background: none;
+  color: var(--moss);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.cf-translate-float-enter-active,
+.cf-translate-float-leave-active {
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.cf-translate-float-enter-from,
+.cf-translate-float-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+@media (max-width: 720px) {
+  .cf-lightbox {
+    padding: 52px 12px 60px;
+  }
+
+  .cf-lightbox__nav--prev {
+    left: 8px;
+  }
+
+  .cf-lightbox__nav--next {
+    right: 8px;
+  }
+
+  .cf-lightbox__image {
+    max-height: 68vh;
   }
 }
 </style>

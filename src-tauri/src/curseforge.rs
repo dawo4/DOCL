@@ -1,6 +1,9 @@
 use crate::config::Config;
 use crate::download::{self, FileTask, ProgressState};
-use anyhow::{anyhow, Context, Result};
+use crate::projectdetail::{
+    DetailVersion, GalleryImage, ProjectAuthor, ProjectBody, ProjectDetail, ProjectLink,
+};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +20,15 @@ async fn get_json_api<T: serde::de::DeserializeOwned>(
     path: &str,
     _prefer_mirror: bool,
 ) -> Result<T> {
+    get_json_api_timeout(client, path, 12).await
+}
+
+/// 单源超时可调的版本：详情页两个请求并行时用更短的超时，尽快回退镜像。
+async fn get_json_api_timeout<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    path: &str,
+    per_source_secs: u64,
+) -> Result<T> {
     // 设置页「CurseForge」下拉框优先于调用方传的老式布尔值
     let bases: [&str; 2] = if crate::sources::api_mirror_first(crate::sources::Category::CurseForge)
     {
@@ -27,9 +39,9 @@ async fn get_json_api<T: serde::de::DeserializeOwned>(
     let mut last_error: Option<anyhow::Error> = None;
     for base in bases {
         let url = format!("{base}{path}");
-        // 单个源最多等 12 秒，避免被墙的源拖满整轮超时
+        // 单个源最多等 per_source_secs 秒，避免被墙的源拖满整轮超时
         let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(12),
+            std::time::Duration::from_secs(per_source_secs),
             download::get_json::<T>(client, &url, false),
         )
         .await;
@@ -59,31 +71,33 @@ fn relative_path(full: &str) -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfLogo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     thumbnail_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     url: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 struct CfAuthor {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct CfHash {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     value: String,
     /// 1 = SHA1，2 = MD5
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     algo: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfModule {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
 }
 
@@ -91,102 +105,145 @@ struct CfModule {
 #[serde(rename_all = "camelCase")]
 struct CfFile {
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     file_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     file_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     file_length: u64,
     /// 压缩包内的顶层条目（META-INF、shaders、pack.mcmeta 等），
     /// 项目大类缺失时用它判断该放进哪个目录
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     modules: Vec<CfModule>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     hashes: Option<Vec<CfHash>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     download_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     game_versions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     release_type: i32,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    download_count: u64,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    changelog: Option<String>,
     /// 该文件本身是服务端整合包
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     is_server_pack: bool,
     /// 对应服务端包的文件 ID（客户端包指向配套服务端）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     server_pack_file_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     dependencies: Vec<CfDependency>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfDependency {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     mod_id: i64,
     /// 3 = 必需前置，2 = 可选，1 = 内置
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     relation_type: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfCategory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CfLinks {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     website_url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    wiki_url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    issues_url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    source_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CfScreenshot {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    title: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    description: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    thumbnail_url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    url: String,
+}
+
+/// 项目详情里的 `latestFilesIndexes`，可以推导支持的游戏版本与加载器
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CfFileIndex {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    game_version: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    mod_loader: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfMod {
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     download_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     class_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    date_created: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     date_modified: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    game_versions: Vec<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     categories: Vec<CfCategory>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    screenshots: Vec<CfScreenshot>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    latest_files_indexes: Vec<CfFileIndex>,
     logo: Option<CfLogo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     authors: Vec<CfAuthor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     links: Option<CfLinks>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfPagination {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     total_count: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CfSearchResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     data: Vec<CfMod>,
     pagination: Option<CfPagination>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CfFilesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     data: Vec<CfFile>,
 }
 
@@ -215,15 +272,15 @@ pub struct CfSearchResult {
 
 #[derive(Debug, Clone, Deserialize)]
 struct CfCategoryListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     data: Vec<CfCategoryRaw>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CfCategoryRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
 }
 
@@ -444,7 +501,7 @@ async fn post_json_api<T: serde::de::DeserializeOwned, B: serde::Serialize>(
 
 #[derive(Debug, Deserialize)]
 struct CfModsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     data: Vec<CfMod>,
 }
 
@@ -488,15 +545,15 @@ pub async fn project_class_id(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CfGameVersion {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     version_string: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     date_modified: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CfGameVersionsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     data: Vec<CfGameVersion>,
 }
 
@@ -812,6 +869,7 @@ pub async fn install_file(
     let dir = crate::instance::content_dir(cfg, instance_id, kind)?;
     let dest = dir.join(&name);
     let task = FileTask {
+        alternates: Vec::new(),
         url: url.to_string(),
         dest: dest.clone(),
         sha1: None,
@@ -867,6 +925,7 @@ pub async fn install_world(
     let stem = world_file_stem(file_name);
     let zip_path = saves.join(format!(".download-{stem}.zip"));
     let task = FileTask {
+        alternates: Vec::new(),
         url: url.to_string(),
         dest: zip_path.clone(),
         sha1: None,
@@ -995,6 +1054,274 @@ fn unique_world_name(saves: &Path, name: &str) -> String {
         }
     }
     format!("{name} ({})", std::process::id())
+}
+
+/* ---------- 详情页 ---------- */
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.iter().any(|item| item == &value) {
+        list.push(value);
+    }
+}
+
+/// CurseForge 的 modLoaderType 编号
+fn cf_loader_name(code: i32) -> Option<&'static str> {
+    match code {
+        1 => Some("forge"),
+        3 => Some("liteloader"),
+        4 => Some("fabric"),
+        5 => Some("quilt"),
+        6 => Some("neoforge"),
+        _ => None,
+    }
+}
+
+/// CurseForge 文件 `gameVersions` 里混有加载器 / 环境标记，从中识别加载器
+fn cf_token_loader(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "forge" => Some("forge"),
+        "fabric" => Some("fabric"),
+        "quilt" => Some("quilt"),
+        "neoforge" => Some("neoforge"),
+        "liteloader" => Some("liteloader"),
+        _ => None,
+    }
+}
+
+fn looks_like_mc_version(value: &str) -> bool {
+    let value = value.trim();
+    value.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '_')
+        && value.contains('.')
+}
+
+fn usable_cf_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.starts_with("https://") || value.starts_with("http://") {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn build_detail(info: &CfMod, files: Vec<CfFile>) -> ProjectDetail {
+    let project = to_project(info.clone());
+    let links_info = info.links.clone().unwrap_or_default();
+    let mut links = Vec::new();
+    for (label, url) in [
+        ("Wiki", links_info.wiki_url.as_str()),
+        ("问题反馈", links_info.issues_url.as_str()),
+        ("源码仓库", links_info.source_url.as_str()),
+    ] {
+        if let Some(url) = usable_cf_url(url) {
+            links.push(ProjectLink {
+                label: label.to_string(),
+                url,
+            });
+        }
+    }
+    let authors = info
+        .authors
+        .iter()
+        .filter_map(|author| {
+            let name = author.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(ProjectAuthor {
+                name: name.to_string(),
+                role: "作者".into(),
+                avatar_url: String::new(),
+                url: usable_cf_url(&author.url).unwrap_or_default(),
+            })
+        })
+        .collect();
+    let gallery = info
+        .screenshots
+        .iter()
+        .filter_map(|shot| {
+            let url = usable_cf_url(&shot.url)?;
+            let thumbnail = usable_cf_url(&shot.thumbnail_url).unwrap_or_else(|| url.clone());
+            Some(GalleryImage {
+                url,
+                thumbnail,
+                title: if shot.title.trim().is_empty() {
+                    "截图".into()
+                } else {
+                    shot.title.trim().to_string()
+                },
+                description: shot.description.trim().to_string(),
+                featured: false,
+            })
+        })
+        .collect();
+    let mut game_versions: Vec<String> = Vec::new();
+    let mut loaders: Vec<String> = Vec::new();
+    for index in &info.latest_files_indexes {
+        if looks_like_mc_version(&index.game_version) {
+            push_unique(&mut game_versions, index.game_version.trim().to_string());
+        }
+        if let Some(loader) = index.mod_loader.and_then(cf_loader_name) {
+            push_unique(&mut loaders, loader.to_string());
+        }
+    }
+    for version in &info.game_versions {
+        if looks_like_mc_version(version) {
+            push_unique(&mut game_versions, version.trim().to_string());
+        }
+    }
+    let mut file_rows = files;
+    // 文件列表的游戏版本 / 加载器 token 用于兜底补全兼容性信息
+    for file in &file_rows {
+        for token in &file.game_versions {
+            if looks_like_mc_version(token) {
+                push_unique(&mut game_versions, token.trim().to_string());
+            } else if let Some(loader) = cf_token_loader(token) {
+                push_unique(&mut loaders, loader.to_string());
+            }
+        }
+    }
+    file_rows.sort_by(|a, b| b.file_date.cmp(&a.file_date));
+    let versions = file_rows
+        .into_iter()
+        .take(30)
+        .map(|file| {
+            let mut version_game_versions = Vec::new();
+            let mut version_loaders = Vec::new();
+            for token in &file.game_versions {
+                if looks_like_mc_version(token) {
+                    push_unique(&mut version_game_versions, token.trim().to_string());
+                } else if let Some(loader) = cf_token_loader(token) {
+                    push_unique(&mut version_loaders, loader.to_string());
+                }
+            }
+            let changelog = file.changelog.unwrap_or_default();
+            DetailVersion {
+                id: file.id.to_string(),
+                name: if file.display_name.trim().is_empty() {
+                    file.file_name.clone()
+                } else {
+                    file.display_name
+                },
+                version_number: file.file_name,
+                date: file.file_date,
+                release_type: file.release_type,
+                downloads: (file.download_count > 0).then_some(file.download_count),
+                game_versions: version_game_versions,
+                loaders: version_loaders,
+                changelog_format: if changelog.trim().is_empty() {
+                    "text".into()
+                } else {
+                    "html".into()
+                },
+                changelog,
+            }
+        })
+        .collect();
+    let body = info
+        .description
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    ProjectDetail {
+        source: "curseforge".into(),
+        id: info.id.to_string(),
+        title: project.name,
+        summary: project.summary,
+        body_format: if body.is_empty() {
+            "text".into()
+        } else {
+            "html".into()
+        },
+        body,
+        icon_url: project.logo_url,
+        website_url: project.website_url,
+        published: info.date_created.clone(),
+        updated: project.updated,
+        downloads: project.download_count,
+        followers: 0,
+        license: String::new(),
+        license_url: String::new(),
+        loaders,
+        game_versions,
+        categories: project.categories,
+        authors,
+        links,
+        gallery,
+        versions,
+    }
+}
+
+/// 获取 CurseForge 项目详情；文件列表失败时仍返回项目基础信息。
+pub async fn project_detail(client: &reqwest::Client, mod_id: i64) -> Result<ProjectDetail> {
+    #[derive(Deserialize)]
+    struct CfModResponse {
+        data: CfMod,
+    }
+    let mod_path = format!("/mods/{mod_id}");
+    let files_path = format!("/mods/{mod_id}/files?pageSize=50");
+    // 基础信息与文件列表互不依赖，并行请求并给单源 8 秒超时，
+    // 避免串行请求把两个源各等满 12 秒
+    let (mod_result, files_result) = tokio::join!(
+        get_json_api_timeout::<CfModResponse>(client, &mod_path, 8),
+        get_json_api_timeout::<CfFilesResponse>(client, &files_path, 8),
+    );
+    let response = mod_result?;
+    let files = files_result.map(|response| response.data).unwrap_or_default();
+    Ok(build_detail(&response.data, files))
+}
+
+/// 用公开的 cfwidget 接口补取 CurseForge 项目简介（原始 CF 镜像接口不返回正文）。
+pub async fn fetch_description(client: &reqwest::Client, mod_id: i64) -> Result<ProjectBody> {
+    #[derive(Deserialize)]
+    struct CfWidget {
+        #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+        description: String,
+    }
+    const MAX_RESPONSE_BYTES: u64 = 12 * 1024 * 1024;
+    let url = format!("https://api.cfwidget.com/{mod_id}");
+    let description = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let response = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| "请求 CurseForge 简介失败")?;
+        if !response.status().is_success() {
+            bail!("CurseForge 简介接口返回 HTTP {}", response.status());
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES)
+        {
+            bail!("CurseForge 简介响应过大");
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| "读取 CurseForge 简介失败")?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            bail!("CurseForge 简介响应过大");
+        }
+        let parsed: CfWidget =
+            serde_json::from_slice(&bytes).context("解析 CurseForge 简介失败")?;
+        Ok::<_, anyhow::Error>(parsed.description)
+    })
+    .await
+    .map_err(|_| anyhow!("获取 CurseForge 简介超时"))??;
+    let body = description.trim().to_string();
+    Ok(ProjectBody {
+        format: if body.is_empty() {
+            "text".into()
+        } else {
+            "html".into()
+        },
+        body,
+    })
 }
 
 /// 存档根目录：优先根上的 level.dat，其次逐层向下找，最多三层
@@ -1208,5 +1535,131 @@ Found: https://edge.forgecdn.net/files/7125/700/indestructible-20.13.0.jar\n\
                 .expect("必须有 MCIM 镜像候选");
             assert!(mirror.ends_with("/files/4728/761/gto-seal-runtime-1.20.1-1.0.0.jar"));
         }
+    }
+
+    #[test]
+    fn maps_curseforge_detail_with_gallery_and_versions() {
+        let info: super::CfMod = serde_json::from_str(
+            r#"{
+              "id": 238222,
+              "name": "Just Enough Items",
+              "slug": "jei",
+              "summary": "View Items and Recipes",
+              "description": "<p>JEI is an item and recipe viewing mod.</p>",
+              "downloadCount": 659483029,
+              "classId": 6,
+              "dateCreated": "2015-11-23T23:00:41Z",
+              "dateModified": "2026-12-20T13:19:53Z",
+              "gameVersions": ["1.20.1", "Forge"],
+              "categories": [{"name": "Map and Information"}, {"name": "API and Library"}],
+              "authors": [{"name": "mezz", "url": "https://www.curseforge.com/members/mezz"}],
+              "logo": {"thumbnailUrl": "https://media.forgecdn.net/logo.png", "url": "https://media.forgecdn.net/logo-full.png"},
+              "links": {
+                "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/jei",
+                "wikiUrl": "https://example.com/wiki",
+                "issuesUrl": "https://github.com/mezz/JustEnoughItems/issues",
+                "sourceUrl": "https://github.com/mezz/JustEnoughItems"
+              },
+              "screenshots": [{
+                "title": "JEI Recipe GUI",
+                "description": "Recipe screen",
+                "thumbnailUrl": "https://media.forgecdn.net/thumb.png",
+                "url": "https://media.forgecdn.net/full.png"
+              }],
+              "latestFilesIndexes": [
+                {"gameVersion": "1.20.1", "modLoader": 6},
+                {"gameVersion": "1.19.2", "modLoader": 1}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let files: Vec<super::CfFile> = serde_json::from_str(
+            r#"[
+              {
+                "id": 1001,
+                "displayName": "jei-1.20.1-neoforge-1.0.jar",
+                "fileName": "jei-1.20.1-neoforge-1.0.jar",
+                "fileDate": "2026-12-20T13:10:45Z",
+                "releaseType": 1,
+                "downloadCount": 12345,
+                "gameVersions": ["1.20.1", "NeoForge", "Client", "Server"]
+              },
+              {
+                "id": 1000,
+                "displayName": "jei-1.19.2-forge-0.9.jar",
+                "fileName": "jei-1.19.2-forge-0.9.jar",
+                "fileDate": "2025-01-01T00:00:00Z",
+                "releaseType": 2,
+                "gameVersions": ["1.19.2", "Forge"]
+              }
+            ]"#,
+        )
+        .unwrap();
+        let detail = super::build_detail(&info, files);
+        assert_eq!(detail.source, "curseforge");
+        assert_eq!(detail.body_format, "html");
+        assert!(detail.body.contains("JEI is an item"));
+        assert_eq!(detail.website_url, "https://www.curseforge.com/minecraft/mc-mods/jei");
+        assert_eq!(detail.published, "2015-11-23T23:00:41Z");
+        assert_eq!(detail.downloads, 659483029);
+        assert_eq!(detail.authors.len(), 1);
+        assert_eq!(detail.authors[0].name, "mezz");
+        assert_eq!(detail.links.len(), 3);
+        assert_eq!(detail.links[0].label, "Wiki");
+        assert_eq!(detail.gallery.len(), 1);
+        assert_eq!(detail.gallery[0].url, "https://media.forgecdn.net/full.png");
+        assert_eq!(detail.gallery[0].thumbnail, "https://media.forgecdn.net/thumb.png");
+        assert!(detail.loaders.contains(&"neoforge".to_string()));
+        assert!(detail.game_versions.contains(&"1.20.1".to_string()));
+        assert_eq!(detail.versions.len(), 2);
+        assert_eq!(detail.versions[0].id, "1001");
+        assert_eq!(detail.versions[0].downloads, Some(12345));
+        assert_eq!(detail.versions[0].game_versions, vec!["1.20.1"]);
+        assert_eq!(detail.versions[0].loaders, vec!["neoforge"]);
+        assert!(detail.versions[0].changelog.is_empty());
+    }
+
+    /// CurseForge 的 links.sourceUrl 实测会返回 null，截图标题/描述也可能为 null。
+    #[test]
+    fn tolerates_null_fields_in_project_detail() {
+        let info: super::CfMod = serde_json::from_str(
+            r#"{
+              "id": 32274,
+              "name": "Null Test",
+              "slug": "null-test",
+              "summary": null,
+              "description": null,
+              "downloadCount": null,
+              "classId": 6,
+              "dateCreated": null,
+              "dateModified": null,
+              "gameVersions": null,
+              "categories": null,
+              "authors": [{"name": "a", "url": null}],
+              "logo": null,
+              "links": {
+                "websiteUrl": null,
+                "wikiUrl": null,
+                "issuesUrl": null,
+                "sourceUrl": null
+              },
+              "screenshots": [{
+                "title": null,
+                "description": null,
+                "thumbnailUrl": null,
+                "url": "https://media.forgecdn.net/full.png"
+              }],
+              "latestFilesIndexes": null
+            }"#,
+        )
+        .unwrap();
+        let detail = super::build_detail(&info, Vec::new());
+        assert_eq!(detail.title, "Null Test");
+        assert!(detail.links.is_empty());
+        assert_eq!(detail.gallery.len(), 1);
+        assert_eq!(detail.gallery[0].title, "截图");
+        assert_eq!(detail.gallery[0].description, "");
+        assert_eq!(detail.authors.len(), 1);
+        assert_eq!(detail.authors[0].url, "");
     }
 }

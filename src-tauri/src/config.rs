@@ -1,4 +1,5 @@
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,27 @@ pub struct ServerEntry {
 }
 
 /// 用户创建的主题：只存关键色，其余颜色在应用时按它们派生
+/// 一个 AI 服务商配置（OpenAI 兼容接口）：端点、密钥与可用模型
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AiProviderConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// 被关闭、不参与翻译模型下拉的模型 id
+    #[serde(default)]
+    pub disabled_models: Vec<String>,
+    #[serde(default)]
+    pub active_model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CustomTheme {
     pub id: String,
@@ -172,6 +194,27 @@ pub struct Config {
     pub low_memory: bool,
     /// 从 MC 百科补全模组中文名（会访问 search.mcmod.cn，已做节流与缓存）
     pub mcmod_names: bool,
+    /// 详情页简介正文与更新日志自动翻译为中文
+    #[serde(default = "default_true")]
+    pub translate_detail: bool,
+    /// 可选：OpenAI 兼容翻译接口地址；留空只使用免费在线翻译
+    #[serde(default)]
+    pub translate_api_base: String,
+    /// 可选：LLM 翻译接口密钥（只保存在本机配置）
+    #[serde(default)]
+    pub translate_api_key: String,
+    /// 可选：LLM 翻译模型名；留空默认为 deepseek-chat
+    #[serde(default)]
+    pub translate_model: String,
+    /// 翻译优先级：model（优先 LLM）/ free（优先免费接口）
+    #[serde(default = "default_translate_priority")]
+    pub translate_priority: String,
+    /// 当前选中的 AI 服务商 id
+    #[serde(default)]
+    pub ai_provider: String,
+    /// AI 服务商配置列表
+    #[serde(default)]
+    pub ai_providers: Vec<AiProviderConfig>,
     /// 记住启动器窗口大小：关闭时保存，下次打开恢复
     #[serde(default = "default_true")]
     pub remember_window: bool,
@@ -188,6 +231,10 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_translate_priority() -> String {
+    "model".into()
 }
 
 fn default_link_segments() -> u32 {
@@ -263,6 +310,13 @@ impl Default for Config {
             window_vibrancy: is_portable(),
             low_memory: false,
             mcmod_names: true,
+            translate_detail: true,
+            translate_api_base: String::new(),
+            translate_api_key: String::new(),
+            translate_model: String::new(),
+            translate_priority: "model".into(),
+            ai_provider: String::new(),
+            ai_providers: Vec::new(),
             remember_window: true,
             launcher_window_w: 0,
             launcher_window_h: 0,
@@ -383,11 +437,67 @@ pub fn accounts_path() -> PathBuf {
     data_dir().join("accounts.json")
 }
 
+/// 配置文件中的 API 密钥使用 DPAPI 加密后写入，内存里始终保存明文。
+const SECRET_PREFIX: &str = "dpapi:";
+
+fn protect_secret(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    #[cfg(windows)]
+    {
+        let encrypted = crate::auth::dpapi::protect(value.as_bytes())?;
+        Ok(format!("{SECRET_PREFIX}{}", STANDARD.encode(encrypted)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(value.to_string())
+    }
+}
+
+fn unprotect_secret(value: &str) -> String {
+    let Some(encoded) = value.strip_prefix(SECRET_PREFIX) else {
+        // 兼容旧版明文配置；下次保存时会自动转成加密格式
+        return value.to_string();
+    };
+    let Ok(bytes) = STANDARD.decode(encoded) else {
+        return String::new();
+    };
+    #[cfg(windows)]
+    {
+        crate::auth::dpapi::unprotect(&bytes)
+            .ok()
+            .and_then(|plain| String::from_utf8(plain).ok())
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        String::new()
+    }
+}
+
+fn encrypt_secrets(cfg: &mut Config) -> Result<()> {
+    cfg.translate_api_key = protect_secret(&cfg.translate_api_key)?;
+    for provider in &mut cfg.ai_providers {
+        provider.api_key = protect_secret(&provider.api_key)?;
+    }
+    Ok(())
+}
+
+fn decrypt_secrets(cfg: &mut Config) {
+    cfg.translate_api_key = unprotect_secret(&cfg.translate_api_key);
+    for provider in &mut cfg.ai_providers {
+        provider.api_key = unprotect_secret(&provider.api_key);
+    }
+}
+
 pub fn load() -> Config {
     let mut config: Config = fs::read(config_path())
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    decrypt_secrets(&mut config);
     // 整包搬走后先把旧根目录下的路径重写到新位置，再校验不可用的路径
     config.rebase_paths();
     config.heal_paths();
@@ -402,8 +512,10 @@ pub fn save(cfg: &Config) -> Result<()> {
     // 锚点永远以当前 exe 位置为准，避免把别处的路径带进配置文件
     let mut snapshot = cfg.clone();
     snapshot.portable_root = portable_anchor();
+    encrypt_secrets(&mut snapshot)?;
     fs::create_dir_all(data_dir())?;
-    fs::write(config_path(), serde_json::to_vec_pretty(&snapshot)?)?;
+    // 先写临时文件再替换，避免异常断电写出半截配置
+    write_atomic(&config_path(), &serde_json::to_vec_pretty(&snapshot)?)?;
     Ok(())
 }
 
@@ -609,7 +721,10 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_game_dir, rebase_path, Config, CustomTheme};
+    use super::{
+        decrypt_secrets, default_game_dir, encrypt_secrets, protect_secret, rebase_path,
+        unprotect_secret, AiProviderConfig, Config, CustomTheme, SECRET_PREFIX,
+    };
 
     fn theme() -> CustomTheme {
         CustomTheme {
@@ -638,6 +753,39 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");
         assert!(!path.with_file_name("version.json.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// API 密钥落盘前用 DPAPI 加密，读回时还原，并且兼容旧版明文配置
+    #[test]
+    fn api_keys_are_encrypted_at_rest_and_restored() {
+        #[cfg(windows)]
+        {
+            let encrypted = protect_secret("sk-secret-123").unwrap();
+            assert!(encrypted.starts_with(SECRET_PREFIX));
+            assert!(!encrypted.contains("sk-secret-123"));
+            assert_eq!(unprotect_secret(&encrypted), "sk-secret-123");
+        }
+        assert_eq!(unprotect_secret("legacy-plain-key"), "legacy-plain-key");
+        assert_eq!(unprotect_secret("dpapi:not-valid-base64"), "");
+
+        let mut cfg = Config::default();
+        cfg.translate_api_key = "legacy-key".into();
+        cfg.ai_providers = vec![AiProviderConfig {
+            id: "deepseek".into(),
+            api_key: "sk-provider".into(),
+            ..Default::default()
+        }];
+        encrypt_secrets(&mut cfg).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(cfg.translate_api_key.starts_with(SECRET_PREFIX));
+            assert!(cfg.ai_providers[0].api_key.starts_with(SECRET_PREFIX));
+            assert!(!cfg.translate_api_key.contains("legacy-key"));
+            assert!(!cfg.ai_providers[0].api_key.contains("sk-provider"));
+        }
+        decrypt_secrets(&mut cfg);
+        assert_eq!(cfg.translate_api_key, "legacy-key");
+        assert_eq!(cfg.ai_providers[0].api_key, "sk-provider");
     }
 
     /// 自定义主题要能完整存取，否则重启后主题会丢

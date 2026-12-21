@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -69,6 +69,13 @@ pub struct ImportOptions {
     /// 资源页项目的图标地址；包内没有自带 icon 时用它
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// 版本目录名是否保留中文（默认只保留 ASCII；开启后中文包名的目录也会显示中文，
+    /// 但非中文系统区域下 Java 可能不认中文路径）
+    #[serde(default)]
+    pub chinese_id: bool,
+    /// 来源展示名（例如 "FTB"）；为空时按 Modrinth 处理
+    #[serde(default)]
+    pub source_label: Option<String>,
 }
 
 /// 整合包清单里没装上的单个文件。
@@ -257,8 +264,10 @@ fn sha1_file(path: &Path) -> Option<String> {
 
 const UPDATE_SAMPLE_LIMIT: usize = 40;
 
-/// 新版清单里的单个文件：(路径, 下载地址, SHA-1, 大小, 是否可选)。
-type UpdateFile = (String, String, Option<String>, u64, bool);
+/// 新版清单里的单个文件：(路径, 全部下载地址, SHA-1, 大小, 是否可选)。
+/// 下载地址保留清单里的完整列表：Modrinth 清单常给多个等价源，只认第一个
+/// 会在主源 403 / 失效时直接卡死。
+type UpdateFile = (String, Vec<String>, Option<String>, u64, bool);
 
 struct UpdatePlan {
     tasks: Vec<FileTask>,
@@ -287,7 +296,7 @@ fn plan_update(
         sample: Vec::new(),
         paths: HashSet::new(),
     };
-    for (path, url, sha1, size, optional) in files {
+    for (path, urls, sha1, size, optional) in files {
         // 可选文件也记入清单，避免下次更新时被当成「已移除」
         plan.paths.insert(path.clone());
         if *optional && !install_optional {
@@ -324,11 +333,12 @@ fn plan_update(
                 kind: if exists { "changed" } else { "added" }.into(),
             });
         }
-        if url.is_empty() {
+        let Some(url) = urls.first() else {
             continue;
-        }
+        };
         plan.tasks.push(FileTask {
             url: url.clone(),
+            alternates: urls[1..].to_vec(),
             dest,
             sha1: sha1.clone(),
             size: *size,
@@ -845,7 +855,7 @@ async fn resolve_update_source(
                     pack_subdir(class_id, &file.name, &file.modules),
                     download_file_name(&file)
                 );
-                resolved.push((path, file.url, file.sha1, file.size, !required));
+                resolved.push((path, vec![file.url], file.sha1, file.size, !required));
             }
             if resolved.is_empty() && !warnings.is_empty() {
                 bail!("{}", warnings.remove(0));
@@ -1200,7 +1210,7 @@ enum SourceData {
         game_version: String,
         loader: String,
         loader_version: Option<String>,
-        files: Vec<(String, String, Option<String>, u64, bool)>,
+        files: Vec<(String, Vec<String>, Option<String>, u64, bool)>,
     },
     Generic {
         prefix: String,
@@ -1217,7 +1227,7 @@ fn open_zip(path: &str) -> Result<ZipArchive<std::fs::File>> {
     crate::ziputil::open(std::path::Path::new(path))
 }
 
-fn zip_names(archive: &mut ZipArchive<std::fs::File>) -> Vec<String> {
+fn zip_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
     let mut names = Vec::new();
     for index in 0..archive.len() {
         if let Ok(entry) = archive.by_index(index) {
@@ -1229,10 +1239,29 @@ fn zip_names(archive: &mut ZipArchive<std::fs::File>) -> Vec<String> {
     names
 }
 
-fn read_entry(archive: &mut ZipArchive<std::fs::File>, name: &str) -> Result<Vec<u8>> {
+fn read_entry<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>> {
     let mut entry = archive.by_name(name)?;
     let mut buffer = Vec::new();
     entry.read_to_end(&mut buffer)?;
+    Ok(buffer)
+}
+
+/// 有上限地读取 zip 条目：先按条目声明的大小拒绝可疑条目（防压缩炸弹），
+/// 再用 `take` 限制实际解压字节数，超限立即中止，不会把整个大条目读进内存。
+fn read_entry_limited<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let entry = archive.by_name(name)?;
+    if entry.size() > max_bytes {
+        bail!("压缩包条目过大：{name}");
+    }
+    let mut buffer = Vec::new();
+    entry.take(max_bytes + 1).read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > max_bytes {
+        bail!("压缩包条目过大：{name}");
+    }
     Ok(buffer)
 }
 
@@ -1245,7 +1274,7 @@ fn find_meta(names: &[String], file: &str) -> Option<String> {
     })
 }
 
-fn slugify(value: &str) -> String {
+pub(crate) fn slugify(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
@@ -1262,8 +1291,9 @@ fn slugify(value: &str) -> String {
     }
 }
 
-/// 实例目录名只保留 ASCII：非中文区域的 Windows 上，Java 按 ACP 解码命令行，
-/// 中文目录会变成 `?` 导致找不到核心；中文名保留在 display_name 里即可
+/// 实例目录名默认只保留 ASCII：非中文区域的 Windows 上，Java 按 ACP 解码命令行，
+/// 中文目录会变成 `?` 导致找不到核心；中文名保留在 display_name 里即可。
+/// 用户在导入表单里显式开启「版本文件夹显示中文」后改用 `slugify`（保留中文）。
 fn ascii_slug(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {
@@ -1331,6 +1361,107 @@ fn unknown_loader_name(head: &str) -> String {
     }
 }
 
+/// 从 CurseForge 包的 overrides 目录里识别隐藏的 Cleanroom MMC 包。
+/// 包作者为了通过 CurseForge 审核，manifest 往往只写 Forge，真正的加载器
+/// 放在 overrides/cleanroom/*.zip（Prism/MMC 格式）。返回其中声明的 Cleanroom 版本。
+fn detect_cleanroom_override(
+    archive: &mut ZipArchive<std::fs::File>,
+    names: &[String],
+    overrides: &str,
+) -> Option<String> {
+    let prefix = format!("{}/", overrides.trim_matches('/'));
+    let mut candidates: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            name.starts_with(&prefix) && name.to_ascii_lowercase().ends_with(".zip")
+        })
+        .collect();
+    // cleanroom 目录 / 文件名优先，最多看 4 个 zip，避免大整合包反复读附件
+    candidates.sort_by_key(|name| {
+        let lower = name.to_ascii_lowercase();
+        (!lower.contains("cleanroom"), lower)
+    });
+    for name in candidates.into_iter().take(4) {
+        let Ok(bytes) = read_entry_limited(archive, name, 8 * 1024 * 1024) else {
+            continue;
+        };
+        if let Some(version) = cleanroom_version_from_mmc_zip(bytes, name) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// 判断一个 zip 是不是 Cleanroom 的 MMC 包并取出版本号。
+/// 补丁主类最准（Cleanroom 沿用 net.minecraftforge 这个 uid）；没有补丁时看组件表的 cachedName。
+fn cleanroom_version_from_mmc_zip(bytes: Vec<u8>, source_name: &str) -> Option<String> {
+    let mut nested = ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let nested_names = zip_names(&mut nested);
+    let mut detected = false;
+    let mut version = String::new();
+    for name in nested_names
+        .iter()
+        .filter(|name| name.starts_with("patches/") && name.ends_with(".json"))
+    {
+        let Ok(raw) = read_entry_limited(&mut nested, name, 1024 * 1024) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if profile_loader(&json) == "cleanroom" {
+            detected = true;
+            let found = text_field(&json, "version");
+            if !found.is_empty() {
+                version = found;
+            }
+            break;
+        }
+    }
+    if !detected {
+        if let Some(name) = nested_names.iter().find(|name| name.ends_with("mmc-pack.json")) {
+            if let Ok(raw) = read_entry_limited(&mut nested, name, 1024 * 1024) {
+                if let Ok(json) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(found) = cleanroom_from_components(&json) {
+                        detected = true;
+                        version = found;
+                    }
+                }
+            }
+        }
+    }
+    if !detected {
+        return None;
+    }
+    if version.is_empty() {
+        version = cleanroom_version_from_name(source_name).unwrap_or_default();
+    }
+    Some(version)
+}
+
+fn cleanroom_from_components(pack: &Value) -> Option<String> {
+    let components = pack.get("components")?.as_array()?;
+    for component in components {
+        let uid = text_field(component, "uid");
+        let name = text_field(component, "cachedName");
+        if uid == "net.minecraftforge" && name.eq_ignore_ascii_case("cleanroom") {
+            return Some(text_field(component, "version"));
+        }
+    }
+    None
+}
+
+/// 版本号缺失时从 `cleanroom-0.6.13-alpha.zip` 这样的文件名兜底。
+fn cleanroom_version_from_name(name: &str) -> Option<String> {
+    let base = name.rsplit('/').next()?.trim_end_matches(".zip");
+    let prefix = base.get(..10)?;
+    if !prefix.eq_ignore_ascii_case("cleanroom-") {
+        return None;
+    }
+    let version = &base[10..];
+    (!version.is_empty()).then(|| version.to_string())
+}
+
 /// 整合包声明的加载器启动器装不了时，导入前后给用户看的同一句话。
 fn unsupported_loader_warning(loader: &str) -> String {
     format!(
@@ -1357,9 +1488,20 @@ fn parse_pack(path: &str, server: bool) -> Result<ParsedPack> {
             .iter()
             .find(|loader| loader.primary)
             .or_else(|| manifest.minecraft.mod_loaders.first());
-        let (loader, loader_version) = loader_entry
+        let (mut loader, mut loader_version) = loader_entry
             .map(|entry| detect_loader(&entry.id))
             .unwrap_or_else(|| ("vanilla".into(), None));
+        let overrides = if manifest.overrides.is_empty() {
+            "overrides".to_string()
+        } else {
+            manifest.overrides.clone()
+        };
+        // 部分 Cleanroom 整合包为了过 CurseForge 审核，manifest 只写 Forge，
+        // 真正的加载器放在 overrides/cleanroom/*.zip 的 MMC 包里，需要改按 Cleanroom 安装
+        if let Some(cleanroom_version) = detect_cleanroom_override(&mut archive, &names, &overrides) {
+            loader = "cleanroom".into();
+            loader_version = (!cleanroom_version.is_empty()).then_some(cleanroom_version);
+        }
         let name = if manifest.name.is_empty() {
             zip_name.clone()
         } else {
@@ -1413,11 +1555,7 @@ fn parse_pack(path: &str, server: bool) -> Result<ParsedPack> {
                 game_version: manifest.minecraft.version,
                 loader,
                 loader_version,
-                overrides: if manifest.overrides.is_empty() {
-                    "overrides".into()
-                } else {
-                    manifest.overrides
-                },
+                overrides,
                 files: manifest
                     .files
                     .into_iter()
@@ -1492,7 +1630,12 @@ fn parse_pack(path: &str, server: bool) -> Result<ParsedPack> {
             if unsupported {
                 continue;
             }
-            let url = file.downloads.first().cloned().unwrap_or_default();
+            let urls: Vec<String> = file
+                .downloads
+                .into_iter()
+                .map(|url| url.trim().to_string())
+                .filter(|url| !url.is_empty())
+                .collect();
             let optional = if server {
                 env_server == "optional"
             } else {
@@ -1502,13 +1645,13 @@ fn parse_pack(path: &str, server: bool) -> Result<ParsedPack> {
                 files.push(PackFilePreview {
                     path: file.path.clone(),
                     size: file.file_size,
-                    url: if url.is_empty() { None } else { Some(url.clone()) },
+                    url: urls.first().cloned(),
                     required: !optional,
                 });
             }
             tasks.push((
                 file.path,
-                url,
+                urls,
                 if file.hashes.sha1.is_empty() {
                     None
                 } else {
@@ -1712,7 +1855,12 @@ fn mmc_loader(pack: &Value) -> Option<(String, Option<String>)> {
             .get("version")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let cached_name = text_field(component, "cachedName");
         let name = match uid.as_str() {
+            // Cleanroom 沿用 net.minecraftforge 的 uid，组件名能区分出来
+            "net.minecraftforge" if cached_name.eq_ignore_ascii_case("cleanroom") => {
+                "cleanroom".to_string()
+            }
             "net.minecraftforge" => "forge".to_string(),
             "net.neoforged" => "neoforge".to_string(),
             "org.quiltmc.quilt-loader" => "quilt".to_string(),
@@ -1749,6 +1897,7 @@ pub async fn download(
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(&name);
     let task = FileTask {
+        alternates: Vec::new(),
         url: url.to_string(),
         dest: dest.clone(),
         sha1: None,
@@ -2307,6 +2456,7 @@ fn curse_task(
     let file_name = download_file_name(file);
     Planned {
         task: FileTask {
+            alternates: Vec::new(),
             dest: root.join(sub).join(&file_name),
             url: file.url.clone(),
             sha1: file.sha1.clone(),
@@ -3463,12 +3613,19 @@ pub async fn import(
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| preview.name.clone());
+    let slug = |value: &str| {
+        if options.chinese_id {
+            slugify(value)
+        } else {
+            ascii_slug(value)
+        }
+    };
     let base_id = options
         .instance_id
         .clone()
-        .map(|value| ascii_slug(&value))
+        .map(|value| slug(&value))
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ascii_slug(&preview.suggested_id));
+        .unwrap_or_else(|| slug(&preview.suggested_id));
     let instance_id = reserve_instance_id(cfg, &base_id)?;
     // 写 json 前失败时收回空目录，避免 versions 下堆无用占位
     let mut reserved = ReservedInstance {
@@ -3492,7 +3649,10 @@ pub async fn import(
             files,
             overrides,
         } => {
-            ensure_vanilla(app, client, cfg, game_version, progress.clone()).await?;
+            // Cleanroom 是自包含清单，不需要先补原版
+            if loader != "cleanroom" {
+                ensure_vanilla(app, client, cfg, game_version, progress.clone()).await?;
+            }
             let (parent, requested, note) = ensure_pack_loader(
                 app,
                 client,
@@ -3678,7 +3838,10 @@ pub async fn import(
             loader_version,
             files,
         } => {
-            ensure_vanilla(app, client, cfg, game_version, progress.clone()).await?;
+            // Cleanroom 是自包含清单，不需要先补原版
+            if loader != "cleanroom" {
+                ensure_vanilla(app, client, cfg, game_version, progress.clone()).await?;
+            }
             let (parent, requested, note) = ensure_pack_loader(
                 app,
                 client,
@@ -3697,7 +3860,13 @@ pub async fn import(
                 &InstanceMeta {
                     display_name: Some(display_name.clone()),
                     description: format!(
-                        "从 Modrinth 整合包导入 · {game_version} · {}",
+                        "从 {} 整合包导入 · {game_version} · {}",
+                        options
+                            .source_label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or("Modrinth"),
                         loader_tag(loader)
                     ),
                     icon: "grass".into(),
@@ -3715,10 +3884,10 @@ pub async fn import(
             let root = instance::game_dir(cfg, &instance_id);
             let mut planned: Vec<Planned> = Vec::new();
             let mut pack_paths = Vec::new();
-            for (file_path, url, sha1, size, optional) in files {
+            for (file_path, urls, sha1, size, optional) in files {
                 // 可选文件也记入清单，避免下次更新时被当成「已移除」
                 pack_paths.push(file_path.clone());
-                if url.is_empty() {
+                let Some(url) = urls.first().cloned() else {
                     if !optional || options.install_optional {
                         failures.push(ImportFailure {
                             project_id: 0,
@@ -3728,7 +3897,7 @@ pub async fn import(
                         });
                     }
                     continue;
-                }
+                };
                 if *optional && !options.install_optional {
                     continue;
                 }
@@ -3737,7 +3906,9 @@ pub async fn import(
                 };
                 planned.push(Planned {
                     task: FileTask {
-                        url: url.clone(),
+                        url,
+                        // 清单里的其余等价源一起带上：主源失效时换源续下
+                        alternates: urls[1..].to_vec(),
                         dest: root.join(relative),
                         sha1: sha1.clone(),
                         size: *size,
@@ -3995,6 +4166,129 @@ mod tests {
     fn make_zip(label: &str, entries: &[(&str, &str)]) -> PathBuf {
         let bytes: Vec<(&str, &[u8])> = entries.iter().map(|(name, body)| (*name, body.as_bytes())).collect();
         make_zip_bytes(label, &bytes)
+    }
+
+    /// 在内存里打一个嵌套 zip，用来模拟 overrides 里的 Cleanroom MMC 包
+    fn nested_zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// CurseForge 清单只写 Forge，但 overrides/cleanroom 里藏着 Cleanroom MMC 包：
+    /// 导入预览必须改认 Cleanroom 与包里声明的版本，否则会装成普通 Forge。
+    #[test]
+    fn detects_cleanroom_hidden_in_curseforge_overrides() {
+        let nested = nested_zip_bytes(&[
+            (
+                "mmc-pack.json",
+                r#"{"formatVersion":1,"components":[{"cachedName":"Minecraft","uid":"net.minecraft","version":"1.12.2"},{"cachedName":"Cleanroom","uid":"net.minecraftforge","version":"0.6.13-alpha"}]}"#,
+            ),
+            (
+                "patches/net.minecraftforge.json",
+                r#"{"name":"Cleanroom","mainClass":"top.outlands.foundation.boot.Foundation","version":"0.6.13-alpha"}"#,
+            ),
+        ]);
+        let manifest = r#"{"manifestType":"minecraftModpack","name":"NovaEngineering-World","version":"1.20.0","minecraft":{"version":"1.12.2","modLoaders":[{"id":"forge-14.23.5.2864","primary":true}]},"overrides":"overrides","files":[{"projectID":1,"fileID":2,"required":true}]}"#;
+        let path = make_zip_bytes(
+            "cf-cleanroom",
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                (
+                    "overrides/cleanroom/cleanroom-0.6.13-alpha.zip",
+                    nested.as_slice(),
+                ),
+            ],
+        );
+        let parsed = parse_pack(path.to_str().unwrap(), false).unwrap();
+        assert_eq!(parsed.preview.loader, "cleanroom");
+        assert_eq!(
+            parsed.preview.loader_version.as_deref(),
+            Some("0.6.13-alpha")
+        );
+        assert_eq!(parsed.preview.game_version, "1.12.2");
+        assert!(parsed.preview.loader_supported);
+        assert!(parsed
+            .preview
+            .warnings
+            .iter()
+            .all(|item| !item.contains("暂不支持")));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// overrides 里的 zip 声明解压大小超过上限时必须在读取前拒绝，不能整包解压进内存
+    #[test]
+    fn skips_oversized_cleanroom_override_zip_before_reading() {
+        let manifest = r#"{"manifestType":"minecraftModpack","name":"BigOverride","version":"1.0","minecraft":{"version":"1.12.2","modLoaders":[{"id":"forge-14.23.5.2864","primary":true}]},"overrides":"overrides","files":[{"projectID":1,"fileID":2,"required":true}]}"#;
+        // 9 MB 零字节压缩后很小，但条目声明的大小超过 8 MB 上限
+        let big = vec![0u8; 9 * 1024 * 1024];
+        let path = make_zip_bytes(
+            "cf-cleanroom-big",
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                (
+                    "overrides/cleanroom/cleanroom-0.6.13-alpha.zip",
+                    big.as_slice(),
+                ),
+            ],
+        );
+        let mut archive = super::open_zip(path.to_str().unwrap()).unwrap();
+        let err = super::read_entry_limited(
+            &mut archive,
+            "overrides/cleanroom/cleanroom-0.6.13-alpha.zip",
+            8 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("过大"));
+        drop(archive);
+        let parsed = parse_pack(path.to_str().unwrap(), false).unwrap();
+        assert_eq!(parsed.preview.loader, "forge");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 普通 Forge 包的 overrides 里就算有 zip（地图 / 资源），也不能误判成 Cleanroom
+    #[test]
+    fn keeps_forge_when_override_zip_is_not_cleanroom() {
+        let nested = nested_zip_bytes(&[("mmc-pack.json", r#"{"components":[]}"#), ("readme.txt", "x")]);
+        let manifest = r#"{"manifestType":"minecraftModpack","name":"ForgePack","version":"1.0","minecraft":{"version":"1.12.2","modLoaders":[{"id":"forge-14.23.5.2864","primary":true}]},"overrides":"overrides","files":[{"projectID":1,"fileID":2,"required":true}]}"#;
+        let path = make_zip_bytes(
+            "cf-forge-zip",
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                ("overrides/maps/extra.zip", nested.as_slice()),
+            ],
+        );
+        let parsed = parse_pack(path.to_str().unwrap(), false).unwrap();
+        assert_eq!(parsed.preview.loader, "forge");
+        assert_eq!(
+            parsed.preview.loader_version.as_deref(),
+            Some("14.23.5.2864")
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 没有补丁时，Cleanroom 的 MMC 组件靠 cachedName 与普通 Forge 区分
+    #[test]
+    fn mmc_loader_distinguishes_cleanroom_component() {
+        let cleanroom = serde_json::json!({
+            "components": [{"uid": "net.minecraftforge", "cachedName": "Cleanroom", "version": "0.6.13-alpha"}]
+        });
+        assert_eq!(
+            mmc_loader(&cleanroom),
+            Some(("cleanroom".into(), Some("0.6.13-alpha".into())))
+        );
+        let forge = serde_json::json!({
+            "components": [{"uid": "net.minecraftforge", "cachedName": "Forge", "version": "14.23.5.2864"}]
+        });
+        assert_eq!(
+            mmc_loader(&forge),
+            Some(("forge".into(), Some("14.23.5.2864".into())))
+        );
     }
 
     /// 通用压缩包里识别出的加载器
@@ -4539,21 +4833,21 @@ mod tests {
         let files: Vec<UpdateFile> = vec![
             (
                 "mods/keep.jar".into(),
-                "https://example.com/keep.jar".into(),
+                vec!["https://example.com/keep.jar".into()],
                 Some(keep_sha),
                 4,
                 false,
             ),
             (
                 "mods/old.jar".into(),
-                "https://example.com/old.jar".into(),
+                vec!["https://example.com/old.jar".into()],
                 Some("0000000000000000000000000000000000000000".into()),
                 10,
                 false,
             ),
             (
                 "mods/new.jar".into(),
-                "https://example.com/new.jar".into(),
+                vec!["https://example.com/new.jar".into()],
                 Some("1111111111111111111111111111111111111111".into()),
                 20,
                 false,
@@ -4561,7 +4855,7 @@ mod tests {
             // 可选文件默认不下载，但要记入清单，避免被当成「已移除」
             (
                 "mods/optional.jar".into(),
-                "https://example.com/optional.jar".into(),
+                vec!["https://example.com/optional.jar".into()],
                 None,
                 5,
                 true,
@@ -4587,6 +4881,42 @@ mod tests {
         assert_eq!(plan.download_bytes, 10 + 20);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Modrinth 清单里同一文件可有多个等价下载地址：解析时全部保留，
+    /// 计划任务把第一个当主地址、其余塞进 alternates，下载层才能换源续下
+    #[test]
+    fn keeps_all_modrinth_download_urls() {
+        let path = make_zip(
+            "mr-multi-urls",
+            &[(
+                "modrinth.index.json",
+                r#"{"name":"多源包","versionId":"1.0","dependencies":{"minecraft":"1.20.1","forge":"47.4.29"},"files":[{"path":"mods/a.jar","hashes":{"sha1":"1111111111111111111111111111111111111111"},"downloads":["https://mediafilez.forgecdn.net/files/9713/529/a.jar","https://edge.forgecdn.net/files/9713/529/a.jar","https://cdn.modrinth.com/data/x/versions/y/a.jar"],"fileSize":123}]}"#,
+            )],
+        );
+        let parsed = parse_pack(path.to_str().unwrap(), false).unwrap();
+        let super::SourceData::Modrinth { files, .. } = parsed.source else {
+            panic!("应识别为 Modrinth 整合包");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].1,
+            vec![
+                "https://mediafilez.forgecdn.net/files/9713/529/a.jar".to_string(),
+                "https://edge.forgecdn.net/files/9713/529/a.jar".to_string(),
+                "https://cdn.modrinth.com/data/x/versions/y/a.jar".to_string(),
+            ]
+        );
+
+        let root = temp_dir("mr-multi-plan");
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = plan_update(&root, &files, None, false);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].url, files[0].1[0]);
+        assert_eq!(plan.tasks[0].alternates, files[0].1[1..].to_vec());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// HMCL 的 modpack.cfg 也能作为旧清单来源

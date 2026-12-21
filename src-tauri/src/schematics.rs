@@ -457,7 +457,52 @@ fn embedded_preview(root: &NbtCompound) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// 16 种染色变体：羊毛、地毯、混凝土、陶瓦、染色玻璃等共用同一套颜色顺序。
+const DYE_COLORS: [(&str, u32); 16] = [
+    ("white", 0xf0f0f0),
+    ("orange", 0xd97828),
+    ("magenta", 0xc554b0),
+    ("light_blue", 0x5aa9d6),
+    ("yellow", 0xe0c645),
+    ("lime", 0x6bbf46),
+    ("pink", 0xe48aa8),
+    ("gray", 0x4a4f55),
+    ("light_gray", 0x9a9a94),
+    ("cyan", 0x2b8a96),
+    ("purple", 0x7a2fa8),
+    ("blue", 0x334c9e),
+    ("brown", 0x6b4a2f),
+    ("green", 0x4a6b2a),
+    ("red", 0xa52b2b),
+    ("black", 0x1b1b1b),
+];
+
+/// 带染色前缀的方块名（red_wool / blue_concrete 等）按颜色表取色。
+fn dyed_color(name: &str) -> Option<u32> {
+    let dyed = [
+        "_wool",
+        "_carpet",
+        "_concrete",
+        "_concrete_powder",
+        "_terracotta",
+        "_stained_glass",
+        "_stained_glass_pane",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix));
+    if !dyed {
+        return None;
+    }
+    DYE_COLORS
+        .iter()
+        .find(|(color, _)| name.starts_with(color) && name.as_bytes().get(color.len()) == Some(&b'_'))
+        .map(|(_, value)| *value)
+}
+
 fn block_color(name: &str) -> u32 {
+    if let Some(color) = dyed_color(name) {
+        return color;
+    }
     match name {
         "stone" => 0x7f7f7f,
         "cobblestone" => 0x8a8a8a,
@@ -786,9 +831,26 @@ fn doc_from_schem(root: &NbtCompound) -> Result<SchematicDoc> {
     ))
 }
 
+/// 1.12 及之前的染色方块：数字 ID + 元数据 0..15 还原成具体颜色名称。
+/// 其它方块的元数据（台阶朝向、木头种类等）仍按通用名统计。
+fn legacy_colored_name(id: u32, data: u8) -> Option<String> {
+    let color = DYE_COLORS.get(usize::from(data & 0x0f))?.0;
+    let suffix = match id {
+        35 => "wool",
+        95 => "stained_glass",
+        159 => "terracotta",
+        160 => "stained_glass_pane",
+        171 => "carpet",
+        251 => "concrete",
+        252 => "concrete_powder",
+        _ => return None,
+    };
+    Some(format!("{color}_{suffix}"))
+}
+
 /// 旧版 `.schematic`（WorldEdit / MCEdit，1.12 及之前）没有调色板：
 /// `Blocks` 是单字节数字 ID，`AddBlocks` 用半字节补高位，`Data` 存变体元数据。
-/// 这里按 1.12 的数字 ID 表还原方块名，元数据变体（羊毛颜色、木头种类等）不细分。
+/// 染色方块按 `Data` 还原颜色变体，其余方块仍按 1.12 数字 ID 表给通用名。
 fn doc_from_schematic(root: &NbtCompound) -> Result<SchematicDoc> {
     let width = number(root, "Width") as i32;
     let height = number(root, "Height") as i32;
@@ -808,6 +870,14 @@ fn doc_from_schematic(root: &NbtCompound) -> Result<SchematicDoc> {
         Ok(NbtTag::ByteArray(raw)) => raw.iter().map(|value| *value as u8).collect(),
         _ => Vec::new(),
     };
+    // Data 在标准 .schematic 里每格一字节；少数工具按半字节压缩，两种都兼容
+    let data: Vec<u8> = match root.get::<_, &NbtTag>("Data") {
+        Ok(NbtTag::ByteArray(raw)) => raw.iter().map(|value| *value as u8).collect(),
+        _ => Vec::new(),
+    };
+    let volume_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(length as usize);
 
     let mut palette: Vec<String> = Vec::new();
     let mut palette_index: HashMap<String, u32> = HashMap::new();
@@ -827,16 +897,34 @@ fn doc_from_schematic(root: &NbtCompound) -> Result<SchematicDoc> {
                     let high = if index % 2 == 0 { byte >> 4 } else { byte & 0x0f };
                     id |= u32::from(high) << 8;
                 }
-                let Some(name) = legacy_name(id) else {
-                    continue;
+                let block_data = if data.len() >= volume_len && volume_len > 0 {
+                    data.get(index).copied().unwrap_or(0)
+                } else if !data.is_empty() {
+                    let byte = data.get(index / 2).copied().unwrap_or(0);
+                    // 与 AddBlocks 一致：偶数索引在第一个字节的高四位
+                    if index % 2 == 0 {
+                        byte >> 4
+                    } else {
+                        byte & 0x0f
+                    }
+                } else {
+                    0
                 };
-                let global = match palette_index.get(name) {
+                let name: String = if let Some(colored) = legacy_colored_name(id, block_data) {
+                    colored
+                } else {
+                    let Some(base) = legacy_name(id) else {
+                        continue;
+                    };
+                    base.to_string()
+                };
+                let global = match palette_index.get(&name) {
                     Some(value) => *value,
                     None => {
                         let value = palette.len() as u32;
-                        palette.push(name.to_string());
+                        palette.push(name.clone());
                         counts.push(0);
-                        palette_index.insert(name.to_string(), value);
+                        palette_index.insert(name, value);
                         value
                     }
                 };
@@ -1758,6 +1846,67 @@ mod tests {
         let info = list[0].info.as_ref().unwrap();
         assert_eq!(info.width, 2);
         assert_eq!(info.total_volume, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_legacy_schematic_dye_variants() {
+        let root = temp_dir("schematic-dye");
+        let schematics = root.join("schematics");
+        std::fs::create_dir_all(&schematics).unwrap();
+        let path = schematics.join("colors.schematic");
+        let mut nbt = NbtCompound::new();
+        nbt.insert("Width", NbtTag::Short(3));
+        nbt.insert("Height", NbtTag::Short(1));
+        nbt.insert("Length", NbtTag::Short(1));
+        // 35:14 = 红色羊毛，251:11 = 蓝色混凝土，35:0 = 白色羊毛
+        nbt.insert("Blocks", NbtTag::ByteArray(vec![35, 251u8 as i8, 35]));
+        nbt.insert("Data", NbtTag::ByteArray(vec![14, 11, 0]));
+        let mut out = Vec::new();
+        write_nbt(&mut out, Some(""), &nbt, Flavor::GzCompressed).unwrap();
+        std::fs::write(&path, out).unwrap();
+
+        let cfg = cfg_for(&root);
+        let materials = materials(&cfg, "1.12.2", "", "colors.schematic").unwrap();
+        assert_eq!(materials.total, 3);
+        let names: Vec<&str> = materials.items.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"red_wool"));
+        assert!(names.contains(&"blue_concrete"));
+        assert!(names.contains(&"white_wool"));
+
+        let scene = scene(&cfg, "1.12.2", "", "colors.schematic").unwrap();
+        assert!(scene.palette.iter().any(|color| color == "#a52b2b"));
+        assert_eq!(dyed_color("light_blue_terracotta"), Some(0x5aa9d6));
+        assert_eq!(dyed_color("stone"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_packed_nibble_schematic_dye_variants() {
+        let root = temp_dir("schematic-packed-dye");
+        let schematics = root.join("schematics");
+        std::fs::create_dir_all(&schematics).unwrap();
+        let path = schematics.join("packed.schematic");
+        let mut nbt = NbtCompound::new();
+        nbt.insert("Width", NbtTag::Short(3));
+        nbt.insert("Height", NbtTag::Short(1));
+        nbt.insert("Length", NbtTag::Short(1));
+        // 35:14 = 红色羊毛，251:11 = 蓝色混凝土，35:0 = 白色羊毛
+        nbt.insert("Blocks", NbtTag::ByteArray(vec![35, 251u8 as i8, 35]));
+        // 半字节压缩的 Data 长度不足 3：偶数索引在高四位 [(14<<4)|11, 0]
+        let packed = ((14u8 << 4) | 11u8) as i8;
+        nbt.insert("Data", NbtTag::ByteArray(vec![packed, 0]));
+        let mut out = Vec::new();
+        write_nbt(&mut out, Some(""), &nbt, Flavor::GzCompressed).unwrap();
+        std::fs::write(&path, out).unwrap();
+
+        let cfg = cfg_for(&root);
+        let materials = materials(&cfg, "1.12.2", "", "packed.schematic").unwrap();
+        assert_eq!(materials.total, 3);
+        let names: Vec<&str> = materials.items.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"red_wool"), "材料清单：{names:?}");
+        assert!(names.contains(&"blue_concrete"), "材料清单：{names:?}");
+        assert!(names.contains(&"white_wool"), "材料清单：{names:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

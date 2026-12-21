@@ -497,6 +497,7 @@ async fn repair_assets(
             tokio::fs::create_dir_all(parent).await?;
         }
         let task = FileTask {
+            alternates: Vec::new(),
             url: index.url.clone(),
             dest: index_path.clone(),
             sha1: Some(index.sha1.clone()),
@@ -519,6 +520,7 @@ async fn repair_assets(
             continue;
         }
         tasks.push(FileTask {
+            alternates: Vec::new(),
             url: format!(
                 "https://resources.download.minecraft.net/{prefix}/{}",
                 object.hash
@@ -925,6 +927,7 @@ fn push_library_task(
             let _ = std::fs::remove_file(&dest);
         }
         tasks.push(FileTask {
+            alternates: Vec::new(),
             url: dl.url.clone(),
             dest: dest.clone(),
             sha1: Some(dl.sha1.clone()),

@@ -313,6 +313,7 @@ async fn install_inner(
             continue;
         }
         tasks.push(FileTask {
+            alternates: Vec::new(),
             url: dl.url,
             dest,
             sha1: Some(dl.sha1),

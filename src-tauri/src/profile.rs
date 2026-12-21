@@ -110,6 +110,7 @@ async fn install_profile_files(
                     app,
                     client,
                     vec![FileTask {
+                        alternates: Vec::new(),
                         url: dl.url.clone(),
                         dest,
                         sha1: Some(dl.sha1.clone()),
@@ -159,6 +160,7 @@ async fn install_profile_files(
             continue;
         }
         tasks.push(FileTask {
+            alternates: Vec::new(),
             url: dl.url,
             dest,
             sha1: Some(dl.sha1),
@@ -214,6 +216,7 @@ async fn install_profile_files(
                 continue;
             }
             asset_tasks.push(FileTask {
+                alternates: Vec::new(),
                 url: format!(
                     "https://resources.download.minecraft.net/{}/{}",
                     &obj.hash[..2],
@@ -255,6 +258,7 @@ async fn install_profile_files(
             app,
             client,
             vec![FileTask {
+                alternates: Vec::new(),
                 url: logging.file.url.clone(),
                 dest: game_root
                     .join("assets")
@@ -582,6 +586,7 @@ pub async fn install_cleanroom(
         app,
         client,
         vec![FileTask {
+            alternates: Vec::new(),
             url,
             dest: jar.clone(),
             sha1: None,

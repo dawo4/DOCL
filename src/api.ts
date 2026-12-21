@@ -164,6 +164,16 @@ export interface ServerPluginUpdate {
   file: string;
   current: string;
   latest: string;
+  download_url: string;
+  file_name: string;
+  sha1: string;
+}
+
+export interface ServerPluginUpdateResult {
+  /// 更新后的插件文件名（版本变了可能改名）
+  file: string;
+  /// 旧插件备份位置
+  backup: string | null;
 }
 
 export interface ServerPluginUpdateReport {
@@ -333,6 +343,20 @@ export interface Config {
   window_vibrancy: boolean;
   /// 从 MC 百科补全模组中文名
   mcmod_names: boolean;
+  /// 详情页简介正文与更新日志自动翻译为中文
+  translate_detail: boolean;
+  /// 可选：OpenAI 兼容翻译接口地址
+  translate_api_base: string;
+  /// 可选：LLM 翻译接口密钥
+  translate_api_key: string;
+  /// 可选：LLM 翻译模型名
+  translate_model: string;
+  /// 翻译优先级：model 优先大模型 / free 优先免费接口
+  translate_priority: string;
+  /// 当前选中的 AI 服务商 id
+  ai_provider: string;
+  /// AI 服务商配置列表
+  ai_providers: AiProviderConfig[];
   /// 记住启动器窗口大小
   remember_window: boolean;
   launcher_window_w: number;
@@ -341,6 +365,22 @@ export interface Config {
   portable_root: string | null;
   /// 低内存模式：降低 WebView2 缓存与 JS 堆上限，并关闭毛玻璃/动效（重启后生效）
   low_memory: boolean;
+}
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  models: string[];
+  disabled_models: string[];
+  active_model: string;
+  enabled: boolean;
+}
+
+export interface AiTestReply {
+  latency_ms: number;
+  reply: string;
 }
 
 export interface BackgroundInfo {
@@ -577,6 +617,37 @@ export interface JunkReport {
   failed: number;
   /// 失败示例
   failed_samples: string[];
+}
+
+/// 磁盘占用统计里的单个分类
+export interface UsageBucket {
+  key: string;
+  label: string;
+  bytes: number;
+  /// 目录存在时给出绝对路径，供「打开目录」使用
+  path: string | null;
+}
+
+export interface InstanceUsage {
+  id: string;
+  display_name: string;
+  path: string;
+  bytes: number;
+  buckets: UsageBucket[];
+  /// 仅作为父版本存在，不在版本页默认展示
+  dependency: boolean;
+}
+
+/// 游戏目录与启动器数据目录的磁盘占用
+export interface DiskUsage {
+  game_dir: string;
+  game_bytes: number;
+  instances: InstanceUsage[];
+  shared: UsageBucket[];
+  data_dir: string;
+  data_bytes: number;
+  data_buckets: UsageBucket[];
+  total: number;
 }
 
 /// 启动前自检发现的单个问题
@@ -1286,6 +1357,10 @@ export interface ModpackImportOptions {
   server?: boolean;
   /// 资源页项目图标地址；包内没有自带 icon 时作为实例图标
   icon_url?: string | null;
+  /// 版本目录名是否保留中文（默认只保留 ASCII；开启后中文包名的目录也会显示中文）
+  chinese_id?: boolean;
+  /// 来源展示名（例如 "FTB"），为空时按 Modrinth 处理
+  source_label?: string | null;
 }
 
 export interface ModpackImportResult {
@@ -1453,6 +1528,79 @@ export interface CfFileView {
   server_pack_file_id: string | null;
   /// 必需前置的项目 ID
   dependencies: string[];
+}
+
+/// 详情页作者
+export interface ProjectAuthor {
+  name: string;
+  role: string;
+  avatar_url: string;
+  url: string;
+}
+
+/// 详情页相关链接
+export interface ProjectLink {
+  label: string;
+  url: string;
+}
+
+/// 详情页图库图片
+export interface GalleryImage {
+  /// 原图地址
+  url: string;
+  /// 缩略图地址
+  thumbnail: string;
+  title: string;
+  description: string;
+  featured: boolean;
+}
+
+/// 详情页版本与更新日志
+export interface DetailVersion {
+  id: string;
+  name: string;
+  version_number: string;
+  date: string;
+  /// 1 = 正式版，2 = 测试版，3 = Alpha
+  release_type: number;
+  downloads: number | null;
+  game_versions: string[];
+  loaders: string[];
+  changelog: string;
+  /// markdown / html / text
+  changelog_format: string;
+}
+
+/// 详情页统一数据
+export interface ProjectDetail {
+  source: string;
+  id: string;
+  title: string;
+  summary: string;
+  body: string;
+  /// markdown / html / text
+  body_format: string;
+  icon_url: string;
+  website_url: string;
+  published: string;
+  updated: string;
+  downloads: number;
+  followers: number;
+  license: string;
+  license_url: string;
+  loaders: string[];
+  game_versions: string[];
+  categories: string[];
+  authors: ProjectAuthor[];
+  links: ProjectLink[];
+  gallery: GalleryImage[];
+  versions: DetailVersion[];
+}
+
+/// 单独补充的简介正文（CurseForge）
+export interface ProjectBody {
+  body: string;
+  format: string;
 }
 
 /// 模组安装完成后，后端自动补齐前置的结果。
@@ -1816,6 +1964,7 @@ export const api = {
   exportSettings: (path: string) => invoke<void>("export_settings", { path }),
   importSettings: (path: string) => invoke<Config>("import_settings", { path }),
   cleanJunk: () => invoke<JunkReport>("clean_junk"),
+  diskUsage: () => invoke<DiskUsage>("disk_usage"),
   crashAnalyze: (versionId: string, exitCode?: number | null) =>
     invoke<CrashReport>("crash_analyze", { versionId, exitCode: exitCode ?? null }),
   crashExport: (versionId: string) =>
@@ -1965,6 +2114,36 @@ export const api = {
     }),
   modrinthCategories: (kind: string) =>
     invoke<string[]>("modrinth_categories", { kind }),
+  ftbSearch: (
+    query: string,
+    gameVersion?: string | null,
+    loader?: string | null,
+    index = 0,
+    sortField = 2,
+    force = false
+  ) =>
+    invoke<CfSearchResult>("ftb_search", {
+      query,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+      index,
+      sortField,
+      force,
+    }),
+  ftbFiles: (packId: string, gameVersion?: string | null, loader?: string | null) =>
+    invoke<CfFileView[]>("ftb_files", {
+      packId,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+    }),
+  ftbInspect: (packId: string, versionId: string) =>
+    invoke<PackPreview>("ftb_inspect", { packId, versionId }),
+  ftbImport: (
+    packId: string,
+    versionId: string,
+    options: ModpackImportOptions,
+    jobId?: string
+  ) => invoke<ModpackImportResult>("ftb_import", { packId, versionId, options, jobId }),
   modrinthFiles: (
     projectId: string,
     gameVersion?: string | null,
@@ -1986,6 +2165,17 @@ export const api = {
     invoke<string>("cf_install_world", { versionId, url, fileName, jobId }),
   contentProjects: (source: string, ids: string[]) =>
     invoke<CfProject[]>("content_projects", { source, ids }),
+  projectDetail: (source: string, id: string) =>
+    invoke<ProjectDetail>("project_detail", { source, id }),
+  projectDescription: (source: string, id: string) =>
+    invoke<ProjectBody>("project_description", { source, id }),
+  imageProxy: (url: string) => invoke<string>("image_proxy", { url }),
+  translateContent: (text: string, format: string, requestId = "") =>
+    invoke<string>("translate_content", { text, format, requestId }),
+  aiTestProvider: (baseUrl: string, apiKey: string, model: string) =>
+    invoke<AiTestReply>("ai_test_provider", { baseUrl, apiKey, model }),
+  aiFetchModels: (baseUrl: string, apiKey: string) =>
+    invoke<string[]>("ai_fetch_models", { baseUrl, apiKey }),
   projectTranslations: (source: string, ids: string[]) =>
     invoke<Record<string, { summary: string }>>("project_translations", {
       source,
@@ -2149,6 +2339,20 @@ export const api = {
     invoke<number>("server_plugin_import", { versionId, paths }),
   serverPluginsUpdates: (versionId: string) =>
     invoke<ServerPluginUpdateReport>("server_plugins_updates", { versionId }),
+  serverPluginUpdate: (
+    versionId: string,
+    file: string,
+    url: string,
+    fileName: string,
+    sha1?: string | null
+  ) =>
+    invoke<ServerPluginUpdateResult>("server_plugin_update", {
+      versionId,
+      file,
+      url,
+      fileName,
+      sha1: sha1 ?? null,
+    }),
   serverPackExport: (versionId: string, target: string) =>
     invoke<ServerPackExport>("server_pack_export", { versionId, target }),
   terracottaPrepare: () => invoke<TcStatus>("terracotta_prepare"),
@@ -2173,6 +2377,21 @@ export const api = {
 
 export function onInstallProgress(cb: (p: ProgressSnapshot) => void): Promise<UnlistenFn> {
   return listen<ProgressSnapshot>("install-progress", (e) => cb(e.payload));
+}
+
+export interface TranslateProgressEvent {
+  request_id: string;
+  /// start / progress / finishing / done / error
+  stage: string;
+  done: number;
+  total: number;
+  error: string | null;
+}
+
+export function onTranslateProgress(
+  cb: (event: TranslateProgressEvent) => void
+): Promise<UnlistenFn> {
+  return listen<TranslateProgressEvent>("translate-progress", (e) => cb(e.payload));
 }
 
 export function onGameLog(cb: (l: LogLine) => void): Promise<UnlistenFn> {

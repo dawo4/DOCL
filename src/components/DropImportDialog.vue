@@ -104,6 +104,8 @@ const serverPacks = computed(() => packs.value.filter((item) => isServerPack(ite
 
 /// 清单里标记为可选的文件总数。默认不装：可选项常是互斥的备选，全装可能冲突
 const installOptional = ref(false);
+/// 版本文件夹（实例目录）是否保留中文名；默认只保留 ASCII
+const chineseId = ref(false);
 const optionalTotal = computed(() =>
   clientPacks.value.reduce(
     (sum, item) => sum + (packMeta.value[item.path]?.optional_count ?? 0),
@@ -255,7 +257,8 @@ async function importPacks() {
         {
           parent_version: target.value || null,
           instance_name: name || null,
-          install_optional: installOptional.value
+          install_optional: installOptional.value,
+          chinese_id: chineseId.value
         },
         name || pack.file_name
       );
@@ -429,6 +432,17 @@ async function importServerPacks() {
         </span>
       </div>
       <WoodToggle v-model="installOptional" :disabled="busy" />
+    </div>
+
+    <div v-if="clientPacks.length" class="optional">
+      <div class="optional__text">
+        <strong>版本文件夹显示中文</strong>
+        <span>
+          开启后在 .minecraft/versions 下用带中文的目录名（更直观）；部分非中文系统区域下
+          Java 不认中文路径，启动前会给出提示，遇到问题请关闭本开关改用英文目录重新导入
+        </span>
+      </div>
+      <WoodToggle v-model="chineseId" :disabled="busy" />
     </div>
 
     <p v-if="unsupportedLoaders.length" class="warn">

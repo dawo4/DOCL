@@ -1,5 +1,8 @@
 use crate::curseforge::{CfFileView, CfProject, CfSearchResult};
 use crate::download;
+use crate::projectdetail::{
+    DetailVersion, GalleryImage, ProjectAuthor, ProjectDetail, ProjectLink,
+};
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 
@@ -23,75 +26,97 @@ async fn get_api<T: serde::de::DeserializeOwned>(
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrSearchResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     hits: Vec<MrHit>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     total_hits: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrHit {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     project_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     slug: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     categories: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     downloads: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     icon_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     date_modified: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     project_type: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct MrHashes {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    sha1: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     filename: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     size: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     primary: bool,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    hashes: MrHashes,
+}
+
+/// 优先取 Modrinth 标记的 primary 文件，没有时退回第一个。
+fn primary_file(files: &[MrFile]) -> Option<&MrFile> {
+    files
+        .iter()
+        .find(|file| file.primary && !file.url.trim().is_empty())
+        .or_else(|| files.iter().find(|file| !file.url.trim().is_empty()))
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrDependency {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     project_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     dependency_type: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrVersion {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     project_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     version_number: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     version_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     date_published: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    downloads: u64,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    changelog: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     game_versions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    loaders: Vec<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     dependencies: Vec<MrDependency>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     files: Vec<MrFile>,
 }
 
@@ -126,11 +151,11 @@ fn clean(value: &str) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 struct MrTag {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     project_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     header: String,
 }
 
@@ -324,6 +349,23 @@ pub struct HashMatch {
     pub version_id: String,
     pub version_number: String,
     pub date_published: String,
+    /// 版本主文件的下载地址与校验信息；插件更新时直接用它们替换旧文件
+    pub download_url: String,
+    pub file_name: String,
+    pub sha1: String,
+}
+
+fn match_from_version(version: MrVersion) -> HashMatch {
+    let file = primary_file(&version.files);
+    HashMatch {
+        project_id: version.project_id,
+        version_id: version.id,
+        version_number: version.version_number,
+        date_published: version.date_published,
+        download_url: file.map(|item| item.url.clone()).unwrap_or_default(),
+        file_name: file.map(|item| item.filename.clone()).unwrap_or_default(),
+        sha1: file.map(|item| item.hashes.sha1.to_ascii_lowercase()).unwrap_or_default(),
+    }
 }
 
 /// 按文件 SHA-1 反查 Modrinth 版本；未收录时返回 None。
@@ -336,45 +378,52 @@ pub async fn hash_match(client: &reqwest::Client, hash: &str) -> Option<HashMatc
         get_api(client, &format!("/version_file/{hash}?algorithm=sha1"))
             .await
             .ok()?;
-    Some(HashMatch {
-        project_id: version.project_id,
-        version_id: version.id,
-        version_number: version.version_number,
-        date_published: version.date_published,
-    })
+    Some(match_from_version(version))
 }
 
-/// 取项目最新版本：优先正式版，其次 beta / alpha；同类按发布时间倒序。
-/// 传入游戏版本时先按版本过滤，插件未标注版本则回退到完整列表。
-pub async fn latest_release(
-    client: &reqwest::Client,
-    project_id: &str,
+fn json_array(items: &[String]) -> String {
+    let list: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", list.join(","))
+}
+
+/// 构造 Modrinth 版本查询路径。加载器约束始终保留，不生成无过滤的查询。
+fn release_query(id: &str, game_version: Option<&str>, loaders: &[String]) -> String {
+    let mut url = reqwest::Url::parse(&format!("{BASE}/project/{id}/version"))
+        .expect("Modrinth 基础地址应当合法");
+    {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(version) = game_version.filter(|value| !value.is_empty()) {
+            pairs.append_pair("game_versions", &json_array(&[clean(version)]));
+        }
+        pairs.append_pair("loaders", &json_array(loaders));
+    }
+    url.as_str().strip_prefix(BASE).unwrap_or("/").to_string()
+}
+
+/// 在候选版本里按加载器与游戏版本再过滤一遍，优先正式版、同类按发布时间倒序。
+/// 插件版本未标注 game_versions 时允许保留（兼容旧插件），但绝不放过其它加载器。
+fn select_latest(
+    mut versions: Vec<MrVersion>,
     game_version: Option<&str>,
-) -> Option<HashMatch> {
-    let id = clean(project_id);
-    if id.is_empty() {
-        return None;
-    }
-    let mut url = reqwest::Url::parse(&format!("{BASE}/project/{id}/version")).ok()?;
-    let mut filtered = false;
-    if let Some(version) = game_version.filter(|value| !value.is_empty()) {
-        url.query_pairs_mut().append_pair(
-            "game_versions",
-            &format!("[\"{}\"]", clean(version)),
-        );
-        filtered = true;
-    }
-    let path = url
-        .as_str()
-        .strip_prefix(BASE)
-        .unwrap_or("/")
-        .to_string();
-    let mut versions: Vec<MrVersion> = get_api(client, &path).await.ok()?;
-    if versions.is_empty() && filtered {
-        versions = get_api(client, &format!("/project/{id}/version"))
-            .await
-            .ok()?;
-    }
+    loaders: &[String],
+) -> Option<MrVersion> {
+    versions.retain(|version| {
+        let loader_ok = version
+            .loaders
+            .iter()
+            .any(|item| loaders.iter().any(|tag| item.trim().eq_ignore_ascii_case(tag)));
+        let game_ok = match game_version.filter(|value| !value.is_empty()) {
+            Some(game) => {
+                version.game_versions.is_empty()
+                    || version
+                        .game_versions
+                        .iter()
+                        .any(|item| item.trim().eq_ignore_ascii_case(game))
+            }
+            None => true,
+        };
+        loader_ok && game_ok
+    });
     versions.sort_by(|a, b| {
         let rank = |value: &MrVersion| match value.version_type.as_str() {
             "release" => 0,
@@ -385,34 +434,142 @@ pub async fn latest_release(
             .cmp(&rank(b))
             .then_with(|| b.date_published.cmp(&a.date_published))
     });
-    let version = versions.into_iter().next()?;
-    Some(HashMatch {
-        project_id: version.project_id,
-        version_id: version.id,
-        version_number: version.version_number,
-        date_published: version.date_published,
-    })
+    versions.into_iter().next()
 }
 
-#[derive(Debug, Deserialize)]
-struct MrProjectDetail {    #[serde(default)]
+/// 取项目最新版本：优先正式版，其次 beta / alpha；同类按发布时间倒序。
+/// 加载器约束不可为空；传入游戏版本时先按版本过滤，结果为空时仅去掉游戏版本过滤
+/// 再按加载器查一次（兼容未标注游戏版本的插件），不会回退到所有加载器的版本。
+pub async fn latest_release(
+    client: &reqwest::Client,
+    project_id: &str,
+    game_version: Option<&str>,
+    loaders: &[&str],
+) -> Option<HashMatch> {
+    let id = clean(project_id);
+    let loaders: Vec<String> = loaders
+        .iter()
+        .map(|item| clean(item))
+        .filter(|item| !item.is_empty())
+        .collect();
+    if id.is_empty() || loaders.is_empty() {
+        return None;
+    }
+    let game_version = game_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(clean)
+        .filter(|value| !value.is_empty());
+
+    let path = release_query(&id, game_version.as_deref(), &loaders);
+    let mut versions: Vec<MrVersion> = match get_api(client, &path).await {
+        Ok(list) => list,
+        Err(_) => return None,
+    };
+    if versions.is_empty() && game_version.is_some() {
+        let fallback = release_query(&id, None, &loaders);
+        versions = get_api(client, &fallback).await.ok()?;
+    }
+    let version = select_latest(versions, game_version.as_deref(), &loaders)?;
+    Some(match_from_version(version))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrLicense {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    name: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrGalleryItem {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    raw_url: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    featured: bool,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     title: String,
-    #[serde(default)]
-    slug: String,
-    #[serde(default)]
-    project_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     description: String,
-    #[serde(default)]
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrDonation {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    platform: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrTeamUser {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    username: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrTeamMember {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    role: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    user: MrTeamUser,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct MrProjectDetail {
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    id: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    title: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    slug: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    project_type: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    description: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    body: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    published: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    updated: String,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     downloads: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    followers: u64,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     date_modified: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     categories: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    loaders: Vec<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    game_versions: Vec<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
     icon_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    issues_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    source_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    wiki_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    discord_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    donation_urls: Vec<MrDonation>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    gallery: Vec<MrGalleryItem>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    license: Option<MrLicense>,
+    #[serde(default, deserialize_with = "crate::projectdetail::null_to_default")]
+    team: String,
 }
 
 /// 按项目 ID 取详情，用于下载页展示前置资源。
@@ -440,6 +597,11 @@ pub async fn projects(client: &reqwest::Client, ids: &[String]) -> Result<Vec<Cf
             };
             let slug = project.slug.clone();
             let website_url = format!("https://modrinth.com/{}/{}", page_type, slug);
+            let updated = if project.updated.is_empty() {
+                project.date_modified
+            } else {
+                project.updated
+            };
             CfProject {
                 source: "modrinth".into(),
                 id: project.id,
@@ -451,7 +613,7 @@ pub async fn projects(client: &reqwest::Client, ids: &[String]) -> Result<Vec<Cf
                 class_id: 0,
                 logo_url: project.icon_url.unwrap_or_default(),
                 author: String::new(),
-                updated: project.date_modified,
+                updated,
                 categories: project
                     .categories
                     .into_iter()
@@ -460,4 +622,391 @@ pub async fn projects(client: &reqwest::Client, ids: &[String]) -> Result<Vec<Cf
             }
         })
         .collect())
+}
+
+fn usable_link(url: Option<&str>) -> Option<String> {
+    let value = url?.trim();
+    if value.starts_with("https://") || value.starts_with("http://") {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn version_release_type(kind: &str) -> i32 {
+    match kind {
+        "release" => 1,
+        "beta" => 2,
+        "alpha" => 3,
+        _ => 1,
+    }
+}
+
+/// 把 Modrinth 项目详情、版本列表与团队成员映射成统一详情结构。
+fn detail_from_raw(
+    project: MrProjectDetail,
+    versions: Vec<MrVersion>,
+    members: Vec<MrTeamMember>,
+) -> ProjectDetail {
+    let page_type = if project.project_type.is_empty() {
+        "mod".to_string()
+    } else {
+        project.project_type.clone()
+    };
+    let website = format!("https://modrinth.com/{}/{}", page_type, project.slug);
+    let mut links = Vec::new();
+    for (label, url) in [
+        ("源码仓库", project.source_url.as_deref()),
+        ("问题反馈", project.issues_url.as_deref()),
+        ("Wiki", project.wiki_url.as_deref()),
+        ("Discord", project.discord_url.as_deref()),
+    ] {
+        if let Some(url) = usable_link(url) {
+            links.push(ProjectLink {
+                label: label.to_string(),
+                url,
+            });
+        }
+    }
+    for donation in &project.donation_urls {
+        if let Some(url) = usable_link(Some(&donation.url)) {
+            let label = if donation.platform.trim().is_empty() {
+                "赞助".to_string()
+            } else {
+                format!("赞助（{}）", donation.platform.trim())
+            };
+            links.push(ProjectLink { label, url });
+        }
+    }
+    let authors = members
+        .into_iter()
+        .filter(|member| !member.user.username.trim().is_empty())
+        .map(|member| {
+            let name = member.user.username.trim().to_string();
+            ProjectAuthor {
+                url: format!("https://modrinth.com/user/{name}"),
+                name,
+                role: member.role.trim().to_string(),
+                avatar_url: member.user.avatar_url.unwrap_or_default(),
+            }
+        })
+        .collect();
+    let gallery = project
+        .gallery
+        .into_iter()
+        .filter_map(|item| {
+            let url = if item.raw_url.trim().is_empty() {
+                item.url.trim().to_string()
+            } else {
+                item.raw_url.trim().to_string()
+            };
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return None;
+            }
+            let thumbnail = if item.url.trim().is_empty() {
+                url.clone()
+            } else {
+                item.url.trim().to_string()
+            };
+            Some(GalleryImage {
+                url,
+                thumbnail,
+                title: item.title,
+                description: item.description,
+                featured: item.featured,
+            })
+        })
+        .collect();
+    let detail_versions = versions
+        .into_iter()
+        .map(|version| DetailVersion {
+            id: version.id,
+            name: if version.name.trim().is_empty() {
+                version.version_number.clone()
+            } else {
+                version.name
+            },
+            version_number: version.version_number,
+            date: version.date_published,
+            release_type: version_release_type(&version.version_type),
+            downloads: (version.downloads > 0).then_some(version.downloads),
+            game_versions: version.game_versions,
+            loaders: version.loaders,
+            changelog_format: if version.changelog.trim().is_empty() {
+                "text".into()
+            } else {
+                "markdown".into()
+            },
+            changelog: version.changelog,
+        })
+        .collect();
+    let license = project.license.unwrap_or_default();
+    let license_name = if license.name.trim().is_empty() {
+        license.id.trim().to_string()
+    } else {
+        license.name.trim().to_string()
+    };
+    ProjectDetail {
+        source: "modrinth".into(),
+        id: project.id,
+        title: project.title,
+        summary: project.description,
+        body_format: "markdown".into(),
+        body: project.body,
+        icon_url: project.icon_url.unwrap_or_default(),
+        website_url: website,
+        published: project.published,
+        updated: project.updated,
+        downloads: project.downloads,
+        followers: project.followers,
+        license: license_name,
+        license_url: license.url,
+        loaders: project.loaders,
+        game_versions: project.game_versions,
+        categories: project
+            .categories
+            .into_iter()
+            .filter(|name| loader_tag(name).is_none())
+            .collect(),
+        authors,
+        links,
+        gallery,
+        versions: detail_versions,
+    }
+}
+
+/// 获取 Modrinth 项目详情：简介 Markdown、图库、链接、作者与最近 30 个版本。
+/// 版本或团队成员接口失败时不阻塞基础详情。
+pub async fn project_detail(client: &reqwest::Client, project_id: &str) -> Result<ProjectDetail> {
+    let id = project_id.trim();
+    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        bail!("无效的 Modrinth 项目 ID");
+    }
+    let project: MrProjectDetail = get_api(client, &format!("/project/{id}")).await?;
+    let versions_path = format!("/project/{id}/version?limit=30");
+    let members_path = format!("/team/{}/members", project.team);
+    let (versions, members) = tokio::join!(
+        async {
+            get_api::<Vec<MrVersion>>(client, &versions_path)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            if project.team.trim().is_empty() {
+                Vec::new()
+            } else {
+                get_api::<Vec<MrTeamMember>>(client, &members_path)
+                    .await
+                    .unwrap_or_default()
+            }
+        }
+    );
+    Ok(detail_from_raw(project, versions, members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        detail_from_raw, release_query, select_latest, MrProjectDetail, MrTeamMember, MrVersion,
+    };
+    use std::collections::HashMap;
+
+    fn version(
+        id: &str,
+        version_type: &str,
+        date: &str,
+        game_versions: &[&str],
+        loaders: &[&str],
+    ) -> MrVersion {
+        MrVersion {
+            id: id.into(),
+            project_id: "proj".into(),
+            name: String::new(),
+            version_number: id.into(),
+            version_type: version_type.into(),
+            date_published: date.into(),
+            downloads: 0,
+            changelog: String::new(),
+            game_versions: game_versions.iter().map(|item| item.to_string()).collect(),
+            loaders: loaders.iter().map(|item| item.to_string()).collect(),
+            dependencies: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selects_latest_for_matching_loader_and_version() {
+        let versions = vec![
+            version("old", "release", "2026-01-01", &["1.20.1"], &["paper"]),
+            version("wrong-loader", "release", "2026-02-01", &["1.20.1"], &["fabric"]),
+            version("new", "release", "2026-03-01", &["1.20.1"], &["paper", "spigot"]),
+            version("other-game", "release", "2026-04-01", &["1.21.1"], &["paper"]),
+        ];
+        let loaders = vec!["paper".to_string(), "spigot".to_string()];
+        let picked = select_latest(versions, Some("1.20.1"), &loaders).unwrap();
+        assert_eq!(picked.id, "new");
+    }
+
+    #[test]
+    fn allows_unversioned_plugin_but_skips_other_game_versions() {
+        let versions = vec![
+            version("other-game", "release", "2026-03-01", &["1.21.1"], &["paper"]),
+            version("unversioned", "beta", "2026-02-01", &[], &["paper"]),
+            version("wrong-loader", "release", "2026-04-01", &["1.20.1"], &["fabric"]),
+        ];
+        let loaders = vec!["paper".to_string()];
+        let picked = select_latest(versions, Some("1.20.1"), &loaders).unwrap();
+        assert_eq!(picked.id, "unversioned");
+        assert!(select_latest(
+            vec![version("other-game", "release", "2026-03-01", &["1.21.1"], &["paper"])],
+            Some("1.20.1"),
+            &loaders
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn release_query_keeps_loader_constraint() {
+        let path = release_query(
+            "proj",
+            Some("1.20.1"),
+            &["paper".to_string(), "spigot".to_string()],
+        );
+        let url = reqwest::Url::parse(&format!("https://api.modrinth.com/v2{path}")).unwrap();
+        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("loaders").map(String::as_str),
+            Some("[\"paper\",\"spigot\"]")
+        );
+        assert_eq!(
+            pairs.get("game_versions").map(String::as_str),
+            Some("[\"1.20.1\"]")
+        );
+
+        let fallback = release_query("proj", None, &["paper".to_string()]);
+        let url = reqwest::Url::parse(&format!("https://api.modrinth.com/v2{fallback}")).unwrap();
+        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert!(pairs.get("game_versions").is_none());
+        assert_eq!(pairs.get("loaders").map(String::as_str), Some("[\"paper\"]"));
+    }
+
+    #[test]
+    fn maps_modrinth_detail_with_versions_and_team() {
+        let project: MrProjectDetail = serde_json::from_str(
+            r##"{
+              "id": "AANobbMI",
+              "title": "Sodium",
+              "slug": "sodium",
+              "project_type": "mod",
+              "description": "A high-performance rendering engine",
+              "body": "# Sodium\n\nImproves FPS.",
+              "published": "2021-01-03T00:53:34Z",
+              "updated": "2026-12-08T17:00:48Z",
+              "downloads": 267319610,
+              "followers": 43869,
+              "categories": ["optimization", "fabric"],
+              "loaders": ["fabric", "neoforge"],
+              "game_versions": ["1.20.1", "1.21.1"],
+              "icon_url": "https://cdn.modrinth.com/icon.webp",
+              "source_url": "https://github.com/CaffeineMC/sodium",
+              "issues_url": "https://github.com/CaffeineMC/sodium/issues",
+              "donation_urls": [{"platform": "Ko-fi", "url": "https://caffeinemc.net/donate"}],
+              "license": {"id": "MIT", "name": "MIT License", "url": "https://example.com/license"},
+              "gallery": [{
+                "url": "https://cdn.modrinth.com/a_350.webp",
+                "raw_url": "https://cdn.modrinth.com/a.webp",
+                "featured": true,
+                "title": "Underwater Lighting",
+                "description": "Smooth lighting"
+              }],
+              "team": "4reLOAKe"
+            }"##,
+        )
+        .unwrap();
+        let member: MrTeamMember = serde_json::from_str(
+            r#"{"role":"Project Lead","user":{"username":"jellysquid3","avatar_url":"https://cdn.modrinth.com/user.png"}}"#,
+        )
+        .unwrap();
+        let version: MrVersion = serde_json::from_str(
+            r#"{
+              "id": "Q5eO2uNw",
+              "name": "Sodium 0.9.4 for Fabric 26.4",
+              "version_number": "mc26.4-0.9.4-fabric",
+              "version_type": "beta",
+              "date_published": "2026-12-08T17:00:48Z",
+              "downloads": 1020728,
+              "changelog": "- Updated to Minecraft 26.4",
+              "game_versions": ["26.4"],
+              "loaders": ["fabric"],
+              "files": []
+            }"#,
+        )
+        .unwrap();
+        let detail = detail_from_raw(project, vec![version], vec![member]);
+        assert_eq!(detail.source, "modrinth");
+        assert_eq!(detail.website_url, "https://modrinth.com/mod/sodium");
+        assert_eq!(detail.body_format, "markdown");
+        assert!(detail.body.contains("Improves FPS"));
+        assert_eq!(detail.license, "MIT License");
+        assert_eq!(detail.authors.len(), 1);
+        assert_eq!(detail.authors[0].name, "jellysquid3");
+        assert_eq!(detail.authors[0].role, "Project Lead");
+        assert_eq!(detail.links.len(), 3);
+        assert_eq!(detail.links[0].label, "源码仓库");
+        assert_eq!(detail.gallery[0].url, "https://cdn.modrinth.com/a.webp");
+        assert_eq!(detail.gallery[0].thumbnail, "https://cdn.modrinth.com/a_350.webp");
+        assert_eq!(detail.versions[0].release_type, 2);
+        assert_eq!(detail.versions[0].downloads, Some(1020728));
+        assert_eq!(detail.versions[0].changelog_format, "markdown");
+        assert!(detail.categories.contains(&"optimization".to_string()));
+        assert!(!detail.categories.contains(&"fabric".to_string()));
+    }
+
+    /// 线上实测不少项目 license.url、gallery.title/description 等字段为显式 null，
+    /// 必须按缺失处理，不能导致整个详情反序列化失败。
+    #[test]
+    fn tolerates_null_fields_in_project_detail() {
+        let project: MrProjectDetail = serde_json::from_str(
+            r##"{
+              "id": "AANobbMI",
+              "title": "Sodium",
+              "slug": "sodium",
+              "project_type": "mod",
+              "description": "desc",
+              "body": null,
+              "published": "2021-01-03T00:53:34Z",
+              "updated": "2026-12-08T17:00:48Z",
+              "downloads": 1,
+              "followers": 2,
+              "categories": null,
+              "loaders": ["fabric"],
+              "game_versions": ["1.21.1"],
+              "icon_url": null,
+              "source_url": null,
+              "issues_url": null,
+              "wiki_url": null,
+              "discord_url": null,
+              "donation_urls": null,
+              "gallery": [{
+                "url": "https://cdn.modrinth.com/a_350.webp",
+                "raw_url": "https://cdn.modrinth.com/a.webp",
+                "featured": true,
+                "title": null,
+                "description": null
+              }],
+              "license": {"id": "MIT", "name": null, "url": null},
+              "team": null
+            }"##,
+        )
+        .unwrap();
+        assert!(project.source_url.is_none());
+        assert!(project.gallery[0].title.is_empty());
+        assert!(project.license.as_ref().unwrap().url.is_empty());
+        let detail = detail_from_raw(project, Vec::new(), Vec::new());
+        assert_eq!(detail.license, "MIT");
+        assert_eq!(detail.license_url, "");
+        assert_eq!(detail.gallery.len(), 1);
+        assert_eq!(detail.gallery[0].title, "");
+        assert!(detail.links.is_empty());
+    }
 }

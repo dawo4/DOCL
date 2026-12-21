@@ -1284,6 +1284,41 @@ export async function importModpack(
   );
 }
 
+/// 从 FTB 公开接口导入整合包：后端会转成临时 mrpack 后复用统一导入流程
+export async function importFtbModpack(
+  packId: string,
+  versionId: string,
+  options: import("./api").ModpackImportOptions,
+  title: string
+) {
+  return (
+    (await enqueueJob({
+      title: `导入 FTB 整合包 · ${title}`,
+      stage: "install",
+      message: `准备导入 ${title}…`,
+      errorPrefix: "导入失败",
+      key: `ftb-pack-import:${packId}:${versionId}`,
+      run: async (jobId, job) => {
+        const result = await api.ftbImport(packId, versionId, options, jobId);
+        await refreshInstalled();
+        await refreshConfig();
+        await refreshInstanceMetas();
+        job.notes = [...result.warnings, ...result.hints];
+        notify(
+          result.failures.length
+            ? `已导入 ${result.display_name}，${result.failures.length} 个文件未完成`
+            : `已导入 ${result.display_name}`
+        );
+        if (result.failures.length) {
+          job.partial = true;
+          job.error = failureNames(result.failures);
+        }
+        return result;
+      },
+    })) ?? null
+  );
+}
+
 /// 整批补下某个任务上一批失败的文件，不必重新导入整个整合包
 export function retryFailedDownloads(sourceJob?: string) {
   return enqueueJob({

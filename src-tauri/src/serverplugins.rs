@@ -1,11 +1,13 @@
 use crate::config::Config;
 use crate::modrinth;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::StreamExt;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// 服务端 plugins 目录里的一个插件。
@@ -24,6 +26,17 @@ pub struct PluginUpdate {
     pub file: String,
     pub current: String,
     pub latest: String,
+    pub download_url: String,
+    pub file_name: String,
+    pub sha1: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginUpdateResult {
+    /// 更新后的插件文件名（可能因版本变化而改名）
+    pub file: String,
+    /// 旧插件备份位置；没有备份时为 None
+    pub backup: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,6 +55,57 @@ fn plugins_dir(cfg: &Config, version_id: &str) -> PathBuf {
 
 fn enabled_name(name: &str) -> bool {
     !name.to_ascii_lowercase().ends_with(".disabled")
+}
+
+/* ---------- 按插件的并发互斥 ---------- */
+
+fn updating_plugins() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn plugin_key(dir: &Path, file: &str) -> String {
+    dir.join(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn is_plugin_updating(dir: &Path, file: &str) -> bool {
+    updating_plugins()
+        .lock()
+        .map(|set| set.contains(&plugin_key(dir, file)))
+        .unwrap_or(false)
+}
+
+/// 更新期间的占位守卫：离开作用域自动释放所有占用的键。
+struct PluginUpdateGuard(Vec<String>);
+
+impl Drop for PluginUpdateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = updating_plugins().lock() {
+            for key in &self.0 {
+                set.remove(key);
+            }
+        }
+    }
+}
+
+fn acquire_plugin_update(dir: &Path, keys: &[&str]) -> Result<PluginUpdateGuard> {
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|file| plugin_key(dir, file))
+        .collect();
+    let mut set = updating_plugins()
+        .lock()
+        .map_err(|_| anyhow!("插件更新状态不可用"))?;
+    if keys.iter().any(|key| set.contains(key)) {
+        bail!("该插件正在更新中，请稍候");
+    }
+    for key in &keys {
+        set.insert(key.clone());
+    }
+    Ok(PluginUpdateGuard(keys))
 }
 
 /// 去掉 `.disabled` 与 `.jar`，作为没有元数据时的显示名。
@@ -203,6 +267,9 @@ fn safe_file(dir: &Path, file: &str) -> Result<PathBuf> {
 /// 启用 / 禁用：`.jar` 与 `.jar.disabled` 互转，服务端下次启动生效。
 pub fn set_enabled(cfg: &Config, version_id: &str, file: &str, enabled: bool) -> Result<()> {
     let dir = plugins_dir(cfg, version_id);
+    if is_plugin_updating(&dir, file) {
+        bail!("插件正在更新中，请稍候");
+    }
     let source = safe_file(&dir, file)?;
     if enabled {
         let lower = file.to_ascii_lowercase();
@@ -232,6 +299,9 @@ pub fn set_enabled(cfg: &Config, version_id: &str, file: &str, enabled: bool) ->
 
 pub fn remove(cfg: &Config, version_id: &str, file: &str) -> Result<()> {
     let dir = plugins_dir(cfg, version_id);
+    if is_plugin_updating(&dir, file) {
+        bail!("插件正在更新中，请稍候");
+    }
     let path = safe_file(&dir, file)?;
     std::fs::remove_file(&path).with_context(|| format!("删除插件失败：{file}"))?;
     Ok(())
@@ -284,6 +354,22 @@ fn file_sha1(path: &Path) -> Option<String> {
     Some(format!("{:x}", hasher.finalize()))
 }
 
+/// 服务端加载器 → Modrinth 插件版本可接受的加载器标签。
+/// 查不到对应关系时返回空列表：宁可不提示更新，也不跨加载器替换插件。
+fn plugin_loader_tags(loader: &str) -> Vec<&'static str> {
+    match loader.trim().to_ascii_lowercase().as_str() {
+        "paper" => vec!["paper", "spigot", "bukkit"],
+        "purpur" => vec!["purpur", "paper", "spigot", "bukkit"],
+        "folia" => vec!["folia"],
+        "spigot" => vec!["spigot", "bukkit"],
+        "fabric" => vec!["fabric", "quilt"],
+        "quilt" => vec!["quilt", "fabric"],
+        "forge" => vec!["forge"],
+        "neoforge" => vec!["neoforge"],
+        _ => Vec::new(),
+    }
+}
+
 /// 通过 Modrinth 文件哈希反查项目与版本，再取项目最新版本对比。
 /// 单次最多检查 30 个，避免插件很多时把界面卡在网络上。
 pub async fn check_updates(
@@ -293,9 +379,10 @@ pub async fn check_updates(
 ) -> Result<PluginUpdateReport> {
     const LIMIT: usize = 30;
     let dir = plugins_dir(cfg, version_id);
-    let game_version = crate::server::server_context(cfg, version_id)
-        .ok()
-        .map(|(game, _, _)| game);
+    let (game_version, server_loader) = match crate::server::server_context(cfg, version_id) {
+        Ok((game, loader, _)) => (Some(game), loader),
+        Err(_) => (None, String::new()),
+    };
     let plugins: Vec<ServerPlugin> = list(cfg, version_id)?
         .into_iter()
         .filter(|item| item.enabled)
@@ -323,6 +410,7 @@ pub async fn check_updates(
         futures::stream::iter(planned.into_iter().map(|(plugin, hash)| {
             let client = client.clone();
             let game_version = game_version.clone();
+            let server_loader = server_loader.clone();
             async move {
                 let Some(hash) = hash else {
                     return Err(plugin.file);
@@ -330,14 +418,20 @@ pub async fn check_updates(
                 let Some(current) = modrinth::hash_match(&client, &hash).await else {
                     return Err(plugin.file);
                 };
-                let Some(latest) =
-                    modrinth::latest_release(&client, &current.project_id, game_version.as_deref())
-                        .await
+                let loader_tags = plugin_loader_tags(&server_loader);
+                let Some(latest) = modrinth::latest_release(
+                    &client,
+                    &current.project_id,
+                    game_version.as_deref(),
+                    &loader_tags,
+                )
+                .await
                 else {
                     return Ok(None);
                 };
                 if latest.version_id == current.version_id
                     || latest.date_published <= current.date_published
+                    || latest.download_url.trim().is_empty()
                 {
                     return Ok(None);
                 }
@@ -353,6 +447,9 @@ pub async fn check_updates(
                     } else {
                         latest.version_number
                     },
+                    download_url: latest.download_url,
+                    file_name: latest.file_name,
+                    sha1: latest.sha1,
                 }))
             }
         }))
@@ -379,9 +476,184 @@ pub async fn check_updates(
     })
 }
 
+/// Windows 保留设备名（不带扩展名时也不能用）
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn check_update_name(name: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+    {
+        bail!("非法的插件文件名");
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        bail!("插件文件名包含控制字符");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        bail!("插件文件名不能以点或空格结尾");
+    }
+    if is_reserved_device_name(name) {
+        bail!("插件文件名使用了系统保留名称：{name}");
+    }
+    if !name.to_ascii_lowercase().ends_with(".jar") {
+        bail!("插件更新只支持 .jar 文件：{name}");
+    }
+    Ok(())
+}
+
+/// 下载临时文件守卫：无论成功失败离开作用域都会尝试删除临时文件。
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 把下载好的临时文件替换到目标位置：先备份旧插件；
+/// 同名替换或目标名被占用时都先用 rename 暂存，新文件落位失败就恢复原状。
+#[allow(clippy::too_many_arguments)]
+fn commit_replacement(
+    dir: &Path,
+    backup_dir: &Path,
+    old: &Path,
+    target: &Path,
+    tmp: &Path,
+    file: &str,
+    target_name: &str,
+    stamp: u64,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(backup_dir)?;
+    let backup = backup_dir.join(format!("{file}.{stamp}.bak"));
+    std::fs::copy(old, &backup).with_context(|| format!("备份旧插件失败：{file}"))?;
+
+    let staged_old = dir.join(format!(".{}.old", uuid::Uuid::new_v4()));
+    let staged_conflict = dir.join(format!(".{}.old", uuid::Uuid::new_v4()));
+    let mut moved_old = false;
+    let mut moved_conflict = false;
+    if old == target {
+        std::fs::rename(old, &staged_old).with_context(|| format!("暂存旧插件失败：{file}"))?;
+        moved_old = true;
+    } else if target.exists() {
+        // 新文件名已被另一个文件占用：先备份再把占用文件暂时挪开，失败时可原样放回
+        let conflict_backup = backup_dir.join(format!("{target_name}.{stamp}.bak"));
+        std::fs::copy(target, &conflict_backup)?;
+        std::fs::rename(target, &staged_conflict)
+            .with_context(|| format!("暂存同名插件失败：{target_name}"))?;
+        moved_conflict = true;
+    }
+    if let Err(err) = std::fs::rename(tmp, target) {
+        if moved_old {
+            let _ = std::fs::rename(&staged_old, old);
+        }
+        if moved_conflict {
+            let _ = std::fs::rename(&staged_conflict, target);
+        }
+        return Err(err).with_context(|| format!("写入新插件失败：{target_name}"));
+    }
+    if moved_old {
+        let _ = std::fs::remove_file(&staged_old);
+    } else {
+        let _ = std::fs::remove_file(old);
+    }
+    if moved_conflict {
+        let _ = std::fs::remove_file(&staged_conflict);
+    }
+    Ok(backup)
+}
+
+/// 下载新版本并替换旧插件：旧插件先备份到服务端 `backups/plugins`，
+/// 已禁用的插件更新后仍保持禁用；任何一步失败都不破坏原文件。
+pub async fn apply_update(
+    client: &reqwest::Client,
+    cfg: &Config,
+    version_id: &str,
+    file: &str,
+    url: &str,
+    file_name: &str,
+    expected_sha1: Option<&str>,
+) -> Result<PluginUpdateResult> {
+    let dir = plugins_dir(cfg, version_id);
+    let old = safe_file(&dir, file)?;
+    let new_name = file_name.trim();
+    check_update_name(new_name)?;
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("缺少插件下载地址");
+    }
+    let expected_sha1 = expected_sha1
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("缺少插件校验值（SHA1），已拒绝更新"))?;
+    if let Some(snapshot) = crate::server::status() {
+        if snapshot.version_id == version_id {
+            bail!("服务端运行中，请先停止服务端再更新插件");
+        }
+    }
+    // 保持原来的启用状态：已禁用的插件更新后仍是禁用
+    let target_name = if enabled_name(file) {
+        new_name.to_string()
+    } else {
+        format!("{new_name}.disabled")
+    };
+    let _update_guard = acquire_plugin_update(&dir, &[file, target_name.as_str()])?;
+    let target = dir.join(&target_name);
+    let tmp = dir.join(format!(".{}.update", uuid::Uuid::new_v4()));
+    let _tmp_guard = TempFileGuard(tmp.clone());
+    let mut urls = vec![crate::mirror::rewrite(url), url.to_string()];
+    urls.dedup();
+    let mut ignore = |_: u64, _: u64| {};
+    crate::download::download_stream(client, &urls, &tmp, &mut ignore).await?;
+    let mut hasher = Sha1::new();
+    crate::download::hash_existing(&tmp, &mut hasher).await?;
+    let actual = format!("{:x}", hasher.finalize());
+    if !expected_sha1.eq_ignore_ascii_case(&actual) {
+        bail!("插件校验失败（SHA1 不匹配）：{new_name}");
+    }
+
+    // 覆盖前先备份旧插件：同时保留原文件名，方便手动还原
+    let backup_dir = crate::server::resolved_server_dir(cfg, version_id)
+        .join("backups")
+        .join("plugins");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let backup = commit_replacement(
+        &dir,
+        &backup_dir,
+        &old,
+        &target,
+        &tmp,
+        file,
+        &target_name,
+        stamp,
+    )?;
+    Ok(PluginUpdateResult {
+        file: target_name,
+        backup: Some(backup.to_string_lossy().to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fallback_name, read_meta, set_enabled};
+    use super::{
+        acquire_plugin_update, check_update_name, commit_replacement, fallback_name,
+        plugin_loader_tags, read_meta, set_enabled,
+    };
     use crate::config::Config;
     use std::io::Write;
 
@@ -415,6 +687,188 @@ mod tests {
         );
         assert_eq!(fallback_name("EssentialsX.jar.disabled"), "EssentialsX");
         assert_eq!(fallback_name("Paper.jar"), "Paper");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_unsafe_update_file_names() {
+        assert!(check_update_name("EssentialsX-2.21.0.jar").is_ok());
+        assert!(check_update_name("").is_err());
+        assert!(check_update_name("../evil.jar").is_err());
+        assert!(check_update_name("sub/evil.jar").is_err());
+        assert!(check_update_name("C:\\evil.jar").is_err());
+        assert!(check_update_name("plugin.zip").is_err());
+        // Windows 非法字符、控制字符、尾随点 / 空格与保留设备名
+        assert!(check_update_name("a<b>.jar").is_err());
+        assert!(check_update_name("a|b.jar").is_err());
+        assert!(check_update_name("a?b.jar").is_err());
+        assert!(check_update_name("a*b.jar").is_err());
+        assert!(check_update_name("a\"b.jar").is_err());
+        assert!(check_update_name("bad\u{0007}.jar").is_err());
+        assert!(check_update_name("evil.jar.").is_err());
+        assert!(check_update_name("evil.jar ").is_ok());
+        assert!(check_update_name("CON.jar").is_err());
+        assert!(check_update_name("nul.jar").is_err());
+        assert!(check_update_name("COM1.jar").is_err());
+        assert!(check_update_name("LPT9.jar").is_err());
+        assert!(check_update_name("console.jar").is_ok());
+    }
+
+    #[test]
+    fn update_guard_is_per_plugin_and_released() {
+        let root = temp_root("guard");
+        let dir = root.join("docl-servers").join("1.21.1").join("plugins");
+        let guard = acquire_plugin_update(&dir, &["Old.jar", "New.jar"]).unwrap();
+        assert!(acquire_plugin_update(&dir, &["Old.jar"]).is_err());
+        assert!(acquire_plugin_update(&dir, &["New.jar"]).is_err());
+        // 其它插件互不影响
+        assert!(acquire_plugin_update(&dir, &["Other.jar"]).is_ok());
+        drop(guard);
+        assert!(acquire_plugin_update(&dir, &["Old.jar"]).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 缺少 SHA1 必须拒绝更新，且在发起任何网络请求前失败
+    #[test]
+    fn update_rejects_empty_sha1() {
+        let root = temp_root("sha1");
+        let plugins = root.join("docl-servers").join("1.21.1").join("plugins");
+        write_plugin(&plugins.join("Old.jar"), "name: Old\nversion: 1\n");
+        let mut cfg = Config::default();
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let client = crate::http::client();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for sha1 in [None, Some("   ")] {
+            let err = runtime
+                .block_on(super::apply_update(
+                    &client,
+                    &cfg,
+                    "1.21.1",
+                    "Old.jar",
+                    "https://example.com/x.jar",
+                    "New.jar",
+                    sha1,
+                ))
+                .unwrap_err();
+            assert!(err.to_string().contains("SHA1"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maps_server_loaders_for_plugin_updates() {
+        assert_eq!(
+            plugin_loader_tags("paper"),
+            vec!["paper", "spigot", "bukkit"]
+        );
+        assert_eq!(plugin_loader_tags("spigot"), vec!["spigot", "bukkit"]);
+        assert!(plugin_loader_tags("purpur").contains(&"paper"));
+        assert_eq!(plugin_loader_tags("folia"), vec!["folia"]);
+        assert_eq!(plugin_loader_tags("fabric"), vec!["fabric", "quilt"]);
+        assert!(plugin_loader_tags("vanilla").is_empty());
+        assert!(plugin_loader_tags("").is_empty());
+    }
+
+    #[test]
+    fn commit_replacement_swaps_plugin_and_backs_up_old() {
+        let root = temp_root("commit-ok");
+        let server = root.join("docl-servers").join("1.21.1");
+        let plugins = server.join("plugins");
+        let backups = server.join("backups").join("plugins");
+        let old = plugins.join("Old-1.jar");
+        write_plugin(&old, "name: Old\nversion: 1\n");
+        let target = plugins.join("New-2.jar");
+        let tmp = plugins.join(".new.update");
+        write_plugin(&tmp, "name: New\nversion: 2\n");
+
+        let backup = commit_replacement(
+            &plugins,
+            &backups,
+            &old,
+            &target,
+            &tmp,
+            "Old-1.jar",
+            "New-2.jar",
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(target.is_file());
+        assert!(!old.exists());
+        assert!(!tmp.exists());
+        assert_eq!(read_meta(&target).0, "New");
+        assert_eq!(backup, backups.join("Old-1.jar.1700000000.bak"));
+        assert_eq!(read_meta(&backup).0, "Old");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_replacement_restores_conflicting_target_when_write_fails() {
+        let root = temp_root("commit-conflict");
+        let server = root.join("docl-servers").join("1.21.1");
+        let plugins = server.join("plugins");
+        let backups = server.join("backups").join("plugins");
+        let old = plugins.join("Old-1.jar");
+        write_plugin(&old, "name: Old\nversion: 1\n");
+        let target = plugins.join("New-2.jar");
+        write_plugin(&target, "name: Other\nversion: 2\n");
+        // 临时文件不存在：冲突文件被挪开后，rename 落位阶段必然失败
+        let missing_tmp = plugins.join(".missing.update");
+
+        let result = commit_replacement(
+            &plugins,
+            &backups,
+            &old,
+            &target,
+            &missing_tmp,
+            "Old-1.jar",
+            "New-2.jar",
+            1_700_000_001,
+        );
+        assert!(result.is_err());
+        assert!(old.is_file());
+        assert_eq!(read_meta(&old).0, "Old");
+        assert!(target.is_file());
+        assert_eq!(read_meta(&target).0, "Other");
+        let leftovers: Vec<String> = std::fs::read_dir(&plugins)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不应残留暂存文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_replacement_restores_old_plugin_when_same_name_write_fails() {
+        let root = temp_root("commit-same");
+        let server = root.join("docl-servers").join("1.21.1");
+        let plugins = server.join("plugins");
+        let backups = server.join("backups").join("plugins");
+        let old = plugins.join("Same.jar");
+        write_plugin(&old, "name: Same\nversion: 1\n");
+        let missing_tmp = plugins.join(".missing.update");
+
+        let result = commit_replacement(
+            &plugins,
+            &backups,
+            &old,
+            &old,
+            &missing_tmp,
+            "Same.jar",
+            "Same.jar",
+            1_700_000_002,
+        );
+        assert!(result.is_err());
+        assert!(old.is_file());
+        assert_eq!(read_meta(&old).0, "Same");
+        let leftovers: Vec<String> = std::fs::read_dir(&plugins)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".old"))
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不应残留暂存文件：{leftovers:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

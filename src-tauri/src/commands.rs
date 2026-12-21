@@ -231,6 +231,16 @@ pub async fn clean_junk(state: State<'_, AppState>) -> CmdResult<crate::cleanup:
         .map_err(err)
 }
 
+/// 统计游戏目录与启动器数据目录的磁盘占用（按实例与内容类型拆分）。
+#[tauri::command]
+pub async fn disk_usage(state: State<'_, AppState>) -> CmdResult<crate::diskusage::DiskUsage> {
+    let cfg = state.config.lock().unwrap().clone();
+    // 遍历所有版本的目录与共享目录，大目录耗时明显，放阻塞线程
+    tokio::task::spawn_blocking(move || crate::diskusage::scan(&cfg))
+        .await
+        .map_err(err)
+}
+
 #[tauri::command]
 pub fn app_version() -> String {
     appupdate::CURRENT_VERSION.to_string()
@@ -2434,6 +2444,98 @@ pub async fn modrinth_categories(
 }
 
 #[tauri::command]
+pub async fn ftb_search(
+    state: State<'_, AppState>,
+    query: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+    index: u32,
+    sort_field: Option<u32>,
+    force: Option<bool>,
+) -> CmdResult<curseforge::CfSearchResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::ftb::search(
+        &state.client,
+        &cfg,
+        &query,
+        game_version.as_deref(),
+        loader.as_deref(),
+        index,
+        sort_field.unwrap_or(2),
+        force.unwrap_or(false),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ftb_files(
+    state: State<'_, AppState>,
+    pack_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+) -> CmdResult<Vec<curseforge::CfFileView>> {
+    crate::ftb::files(
+        &state.client,
+        &pack_id,
+        game_version.as_deref(),
+        loader.as_deref(),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ftb_inspect(
+    state: State<'_, AppState>,
+    pack_id: String,
+    version_id: String,
+) -> CmdResult<modpack::PackPreview> {
+    crate::ftb::preview(&state.client, &pack_id, &version_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn ftb_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pack_id: String,
+    version_id: String,
+    options: modpack::ImportOptions,
+    job_id: Option<String>,
+) -> CmdResult<modpack::ImportResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    let progress = begin_job(&state, job_id, "install", "准备导入 FTB 整合包…");
+    download::reset_failed_batch(&progress.job);
+    modpack::reset_pending_specs(&progress.job);
+
+    let result = crate::ftb::import(
+        &app,
+        &state.client,
+        &cfg,
+        &pack_id,
+        &version_id,
+        &options,
+        progress.clone(),
+    )
+    .await;
+
+    finish_job(&state, &app, &progress);
+
+    match result {
+        Ok(imported) => {
+            let mut current = cfg;
+            current.selected_version = Some(imported.instance_id.clone());
+            let _ = config::save(&current);
+            *state.config.lock().unwrap() = current;
+            Ok(imported)
+        }
+        Err(error) => Err(err(error)),
+    }
+}
+
+#[tauri::command]
 pub async fn modrinth_files(
     state: State<'_, AppState>,
     project_id: String,
@@ -2469,6 +2571,36 @@ pub async fn content_projects(
     }
 }
 
+/// 详情页统一详情：简介正文、版本与更新日志、图库、作者、相关链接等。
+#[tauri::command]
+pub async fn project_detail(
+    state: State<'_, AppState>,
+    source: String,
+    id: String,
+) -> CmdResult<crate::projectdetail::ProjectDetail> {
+    crate::projectdetail::detail(&state.client, &source, &id)
+        .await
+        .map_err(err)
+}
+
+/// CurseForge 额外简介正文（其余来源的正文已包含在 project_detail 中）。
+#[tauri::command]
+pub async fn project_description(
+    state: State<'_, AppState>,
+    source: String,
+    id: String,
+) -> CmdResult<crate::projectdetail::ProjectBody> {
+    crate::projectdetail::description(&state.client, &source, &id)
+        .await
+        .map_err(err)
+}
+
+/// 详情页图片代理：下载并缓存图片，返回 data URL。
+#[tauri::command]
+pub async fn image_proxy(url: String) -> CmdResult<String> {
+    crate::imagecache::fetch_image(&url).await.map_err(err)
+}
+
 /// 取整合包配套服务端包的下载直链，供「下载服务端」一键使用。
 #[tauri::command]
 pub async fn cf_file_link(
@@ -2480,6 +2612,114 @@ pub async fn cf_file_link(
     curseforge::file_link(&state.client, &project_id, &file_id, prefer_mirror)
         .await
         .map_err(err)
+}
+
+/// 翻译进度事件：前端按 requestId 对应到简介或某个版本的更新日志
+#[derive(serde::Serialize, Clone)]
+struct TranslateProgressEvent {
+    request_id: String,
+    /// start / progress / finishing / done / error
+    stage: String,
+    done: usize,
+    total: usize,
+    error: Option<String>,
+}
+
+/// 翻译详情正文 / 更新日志：按设置优先级选择 LLM 或免费在线翻译，结果落盘缓存。
+#[tauri::command]
+pub async fn translate_content(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    format: String,
+    request_id: Option<String>,
+) -> CmdResult<String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let request_id = request_id.unwrap_or_default();
+    let send = |stage: &str, done: usize, total: usize, error: Option<String>| {
+        if request_id.is_empty() {
+            return;
+        }
+        let _ = app.emit(
+            "translate-progress",
+            TranslateProgressEvent {
+                request_id: request_id.clone(),
+                stage: stage.to_string(),
+                done,
+                total,
+                error,
+            },
+        );
+    };
+    send("start", 0, 0, None);
+    let result = crate::translate::translate_content_with_progress(
+        &state.client,
+        &cfg,
+        &text,
+        &format,
+        |done, total| {
+            if request_id.is_empty() {
+                return;
+            }
+            let stage = if total > 0 && done >= total {
+                "finishing"
+            } else {
+                "progress"
+            };
+            let _ = app.emit(
+                "translate-progress",
+                TranslateProgressEvent {
+                    request_id: request_id.clone(),
+                    stage: stage.to_string(),
+                    done,
+                    total,
+                    error: None,
+                },
+            );
+        },
+    )
+    .await;
+    match &result {
+        Ok(_) => send("done", 0, 0, None),
+        Err(error) => send("error", 0, 0, Some(error.to_string())),
+    }
+    result.map_err(err)
+}
+
+#[derive(serde::Serialize)]
+pub struct AiTestReply {
+    pub latency_ms: u64,
+    pub reply: String,
+}
+
+/// 从 OpenAI 兼容服务商获取可用模型列表（一键获取新模型）。
+#[tauri::command]
+pub async fn ai_fetch_models(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+) -> CmdResult<Vec<String>> {
+    crate::translate::fetch_models(&state.client, &base_url, &api_key)
+        .await
+        .map_err(err)
+}
+
+/// 测试 AI 服务商连接：发送一条最小对话并返回耗时与模型回复。
+#[tauri::command]
+pub async fn ai_test_provider(
+    state: State<'_, AppState>,
+    base_url: String,
+    api_key: String,
+    model: String,
+) -> CmdResult<AiTestReply> {
+    let started = std::time::Instant::now();
+    let reply = crate::translate::test_llm(&state.client, &base_url, &api_key, &model)
+        .await
+        .map_err(err)?;
+    Ok(AiTestReply {
+        latency_ms: started.elapsed().as_millis() as u64,
+        reply,
+    })
 }
 
 /// 取一批项目的中文名（CurseForge / Modrinth），失败时前端保持英文原名。
@@ -3789,6 +4029,30 @@ pub async fn server_plugins_updates(
     serverplugins::check_updates(&state.client, &cfg, &version_id)
         .await
         .map_err(err)
+}
+
+/// 下载并替换单个插件，返回新文件名与旧插件备份位置。
+#[tauri::command]
+pub async fn server_plugin_update(
+    state: State<'_, AppState>,
+    version_id: String,
+    file: String,
+    url: String,
+    file_name: String,
+    sha1: Option<String>,
+) -> CmdResult<serverplugins::PluginUpdateResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    serverplugins::apply_update(
+        &state.client,
+        &cfg,
+        &version_id,
+        &file,
+        &url,
+        &file_name,
+        sha1.as_deref(),
+    )
+    .await
+    .map_err(err)
 }
 
 /// 把服务端实际加载的 Mod / 配置 / 插件导出为可分发的 zip。

@@ -11,8 +11,10 @@ import {
   pickJavaExe,
   pickSettingsFile,
   saveSettingsDialog,
+  type AiProviderConfig,
   type Config,
   type CustomTheme,
+  type DiskUsage,
   type GameDirEntry,
   type SourceProbe,
   type UpdateInfo,
@@ -116,6 +118,13 @@ const form = reactive<Config>({
   ui_density: "normal",
   window_vibrancy: false,
   mcmod_names: true,
+  translate_detail: true,
+  translate_api_base: "",
+  translate_api_key: "",
+  translate_model: "",
+  translate_priority: "model",
+  ai_provider: "",
+  ai_providers: [],
   remember_window: true,
   launcher_window_w: 0,
   launcher_window_h: 0,
@@ -193,6 +202,13 @@ const autoSaveKeys: (keyof Config)[] = [
   "version_isolation",
   "window_vibrancy",
   "mcmod_names",
+  "translate_detail",
+  "translate_api_base",
+  "translate_api_key",
+  "translate_model",
+  "translate_priority",
+  "ai_provider",
+  "ai_providers",
   "remember_window",
   "low_memory",
 ];
@@ -291,6 +307,7 @@ type SettingsTab =
   | "appearance"
   | "performance"
   | "download"
+  | "ai"
   | "multiplayer"
   | "update"
   | "about";
@@ -302,10 +319,501 @@ const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
   { value: "appearance", label: "外观", icon: "image" },
   { value: "performance", label: "性能与参数", icon: "sun" },
   { value: "download", label: "下载", icon: "download" },
+  { value: "ai", label: "AI 功能", icon: "sparkles" },
   { value: "multiplayer", label: "联机", icon: "globe" },
   { value: "update", label: "更新", icon: "refresh" },
   { value: "about", label: "关于", icon: "star" },
 ];
+
+const translatePriorityOptions = [
+  { value: "model", label: "优先大模型（失败回退免费）" },
+  { value: "free", label: "优先免费接口（失败再用大模型）" },
+];
+
+/* ---------- AI 服务商与模型配置 ---------- */
+
+interface AiProviderPreset {
+  id: string;
+  name: string;
+  desc: string;
+  baseUrl: string;
+  models: string[];
+  badge: string;
+  local?: boolean;
+}
+
+const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    desc: "深度求索 · V4 系列",
+    baseUrl: "https://api.deepseek.com/v1",
+    models: ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"],
+    badge: "D",
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    desc: "GPT 6 系列",
+    baseUrl: "https://api.openai.com/v1",
+    models: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.1-sol"],
+    badge: "O",
+  },
+  {
+    id: "qwen",
+    name: "通义千问",
+    desc: "阿里云百炼 · DashScope",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    models: ["qwen3.7-plus", "qwen3.8-flash", "qwen3.8-max", "qwen4-max"],
+    badge: "Q",
+  },
+  {
+    id: "moonshot",
+    name: "Kimi",
+    desc: "月之暗面 · K3 / K2.7",
+    baseUrl: "https://api.moonshot.cn/v1",
+    models: ["kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6"],
+    badge: "K",
+  },
+  {
+    id: "zhipu",
+    name: "智谱 GLM",
+    desc: "智谱开放平台 · GLM-5 系列",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    models: ["glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3"],
+    badge: "Z",
+  },
+  {
+    id: "siliconflow",
+    name: "硅基流动",
+    desc: "SiliconFlow",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    models: [
+      "deepseek-ai/DeepSeek-V4.1-Flash",
+      "deepseek-ai/DeepSeek-V4-Pro",
+      "moonshotai/Kimi-K2.6",
+    ],
+    badge: "S",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    desc: "聚合模型网关",
+    baseUrl: "https://openrouter.ai/api/v1",
+    models: [
+      "deepseek/deepseek-v4.1-flash",
+      "openai/gpt-6.2-sol",
+      "anthropic/claude-sonnet-5.5",
+      "qwen/qwen3.7-plus",
+      "moonshotai/kimi-k2.6",
+      "z-ai/glm-5.4",
+    ],
+    badge: "R",
+  },
+  {
+    id: "ollama",
+    name: "Ollama 本地",
+    desc: "本地运行 · 可无需密钥",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    models: ["qwen3.8:27b", "qwen4", "deepseek-v4.1-flash", "glm-5.3-flash"],
+    badge: "L",
+    local: true,
+  },
+  {
+    id: "custom",
+    name: "自定义",
+    desc: "任意 OpenAI 兼容接口",
+    baseUrl: "",
+    models: [],
+    badge: "+",
+  },
+];
+
+/// 旧版预设里的模型 ID：已过时（接口下架 / 停服），自动从用户配置里清理
+const LEGACY_AI_MODELS = new Set([
+  "deepseek-chat",
+  "deepseek-reasoner",
+  "gpt-4o-mini",
+  "gpt-4o",
+  "gpt-4.1-mini",
+  "qwen-plus",
+  "qwen-turbo",
+  "qwen-max",
+  "moonshot-v1-8k",
+  "moonshot-v1-32k",
+  "kimi-latest",
+  "glm-4-flash",
+  "glm-4-air",
+  "glm-4-plus",
+  "deepseek-ai/DeepSeek-V3",
+  "Qwen/Qwen2.5-72B-Instruct",
+  "openai/gpt-4o-mini",
+  "deepseek/deepseek-chat",
+  "qwen2.5:7b",
+  "llama3.1:8b",
+]);
+
+const aiProviderSearch = ref("");
+const aiModelSearch = ref("");
+const aiNewModel = ref("");
+const aiTestBusy = ref(false);
+const aiFetchBusy = ref(false);
+const aiTestResult = ref<{ ok: boolean; text: string } | null>(null);
+
+function aiPreset(id: string) {
+  return AI_PROVIDER_PRESETS.find((item) => item.id === id);
+}
+
+function aiEntry(id: string) {
+  return (form.ai_providers ?? []).find((item) => item.id === id);
+}
+
+function isLocalAiUrl(url: string) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(url.trim());
+}
+
+const aiSelectedId = computed(() => form.ai_provider?.trim() || "deepseek");
+const aiCurrentPreset = computed(() => aiPreset(aiSelectedId.value));
+const aiCurrentEntry = computed(() => aiEntry(aiSelectedId.value));
+const aiCurrentTitle = computed(
+  () =>
+    aiCurrentEntry.value?.name?.trim() ||
+    aiCurrentPreset.value?.name ||
+    aiSelectedId.value
+);
+const aiCurrentDesc = computed(
+  () => aiCurrentPreset.value?.desc || "自定义 OpenAI 兼容服务商"
+);
+const aiCurrentBadge = computed(
+  () =>
+    aiCurrentPreset.value?.badge ||
+    aiCurrentTitle.value.slice(0, 1).toUpperCase()
+);
+const aiCurrentBase = computed(
+  () => aiCurrentEntry.value?.base_url ?? aiCurrentPreset.value?.baseUrl ?? ""
+);
+const aiCurrentKey = computed(() => aiCurrentEntry.value?.api_key ?? "");
+const aiCurrentEnabled = computed(() => aiCurrentEntry.value?.enabled ?? false);
+const aiCurrentSavedKey = computed(() => !!aiCurrentKey.value.trim());
+const aiCurrentLocal = computed(
+  () => !!aiCurrentPreset.value?.local || isLocalAiUrl(aiCurrentBase.value)
+);
+const aiCurrentDisabled = computed(() => aiCurrentEntry.value?.disabled_models ?? []);
+const aiCurrentModels = computed(() => {
+  const list: string[] = [];
+  const presetModels = aiCurrentPreset.value?.models ?? [];
+  const push = (model: string) => {
+    const value = model.trim();
+    if (value && !list.includes(value)) list.push(value);
+  };
+  for (const model of presetModels) push(model);
+  for (const model of aiCurrentEntry.value?.models ?? []) {
+    if (LEGACY_AI_MODELS.has(model) && !presetModels.includes(model)) continue;
+    push(model);
+  }
+  return list;
+});
+const aiEnabledModels = computed(() =>
+  aiCurrentModels.value.filter((model) => !aiCurrentDisabled.value.includes(model))
+);
+const aiCurrentActiveModel = computed(() => {
+  const entry = aiCurrentEntry.value;
+  const active = entry?.active_model?.trim() ?? "";
+  if (active && !aiCurrentDisabled.value.includes(active)) return active;
+  return aiEnabledModels.value[0] ?? "";
+});
+const aiModelOptions = computed(() =>
+  aiEnabledModels.value.map((model) => ({ value: model, label: model }))
+);
+const aiVisibleModels = computed(() => {
+  const keyword = aiModelSearch.value.trim().toLowerCase();
+  const list = aiCurrentModels.value;
+  return keyword ? list.filter((model) => model.toLowerCase().includes(keyword)) : list;
+});
+
+interface AiProviderRow {
+  id: string;
+  name: string;
+  desc: string;
+  badge: string;
+  local: boolean;
+  enabled: boolean;
+  configured: boolean;
+}
+
+const aiProviderList = computed<AiProviderRow[]>(() => {
+  const saved = form.ai_providers ?? [];
+  const canUse = (entry: AiProviderConfig | undefined, local: boolean) =>
+    !!entry &&
+    entry.enabled &&
+    !!entry.base_url.trim() &&
+    (local || !!entry.api_key.trim());
+  const list: AiProviderRow[] = AI_PROVIDER_PRESETS.map((preset) => {
+    const entry = saved.find((item) => item.id === preset.id);
+    return {
+      id: preset.id,
+      name: entry?.name?.trim() || preset.name,
+      desc: preset.desc,
+      badge: preset.badge,
+      local: !!preset.local,
+      enabled: entry?.enabled ?? false,
+      configured: canUse(entry, !!preset.local || isLocalAiUrl(preset.baseUrl)),
+    };
+  });
+  for (const entry of saved) {
+    if (AI_PROVIDER_PRESETS.some((preset) => preset.id === entry.id)) continue;
+    const title = entry.name?.trim() || entry.id;
+    list.push({
+      id: entry.id,
+      name: title,
+      desc: entry.base_url || "自定义 OpenAI 兼容服务商",
+      badge: title.slice(0, 1).toUpperCase(),
+      local: isLocalAiUrl(entry.base_url),
+      enabled: entry.enabled,
+      configured: canUse(entry, isLocalAiUrl(entry.base_url)),
+    });
+  }
+  const keyword = aiProviderSearch.value.trim().toLowerCase();
+  if (!keyword) return list;
+  return list.filter((item) =>
+    `${item.name} ${item.id} ${item.desc}`.toLowerCase().includes(keyword)
+  );
+});
+
+function prettyModelName(id: string) {
+  const tail = id.split("/").pop() ?? id;
+  return tail
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (lower === "deepseek") return "DeepSeek";
+      if (lower === "gpt") return "GPT";
+      if (lower === "glm") return "GLM";
+      if (lower === "llm") return "LLM";
+      if (lower === "qwen") return "Qwen";
+      if (lower === "kimi") return "Kimi";
+      if (lower === "llama") return "Llama";
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(" ");
+}
+
+/// 新 AI 服务商配置已经接管翻译设置后，清理隐藏的旧版字段，避免旧密钥继续留在磁盘上
+function clearLegacyAiFields() {
+  if (form.translate_api_base) form.translate_api_base = "";
+  if (form.translate_api_key) form.translate_api_key = "";
+  if (form.translate_model) form.translate_model = "";
+}
+
+/// 选中服务商在配置里还没有记录时，用预设值创建一条并持久化；
+/// 旧配置里残留的过期预设模型也会一并清理。
+function ensureAiProviderSelected() {
+  if (!form.ai_provider?.trim()) form.ai_provider = "deepseek";
+  const id = form.ai_provider.trim();
+  if (!aiEntry(id)) {
+    const preset = aiPreset(id);
+    const legacyBase = form.translate_api_base?.trim() ?? "";
+    const legacyKey = form.translate_api_key?.trim() ?? "";
+    const legacyModel = form.translate_model?.trim() ?? "";
+    const useLegacy =
+      !(form.ai_providers?.length) &&
+      !!legacyBase &&
+      (isLocalAiUrl(legacyBase) || !!legacyKey);
+    const models = [...(preset?.models ?? [])];
+    if (useLegacy && legacyModel && !models.includes(legacyModel)) models.unshift(legacyModel);
+    const entry: AiProviderConfig = {
+      id,
+      name: preset?.name ?? id,
+      base_url: useLegacy ? legacyBase : preset?.baseUrl ?? "",
+      api_key: useLegacy ? legacyKey : "",
+      models,
+      disabled_models: [],
+      active_model: useLegacy && legacyModel ? legacyModel : models[0] ?? "",
+      enabled: true,
+    };
+    form.ai_providers = [...(form.ai_providers ?? []), entry];
+  }
+  normalizeAiProvider(id);
+  clearLegacyAiFields();
+}
+
+/// 清理旧版预设模型，并补上新版预设模型
+function normalizeAiProvider(id: string) {
+  const entry = aiEntry(id);
+  if (!entry) return;
+  const presetModels = aiPreset(id)?.models ?? [];
+  const models: string[] = [];
+  for (const model of [...presetModels, ...entry.models]) {
+    if (LEGACY_AI_MODELS.has(model) && !presetModels.includes(model)) continue;
+    if (model && !models.includes(model)) models.push(model);
+  }
+  let active = entry.active_model;
+  if (!active || (LEGACY_AI_MODELS.has(active) && !presetModels.includes(active))) {
+    active = models.find((item) => !entry.disabled_models.includes(item)) ?? models[0] ?? "";
+  }
+  const changed =
+    models.length !== entry.models.length ||
+    models.some((model, index) => model !== entry.models[index]) ||
+    active !== entry.active_model;
+  if (changed) {
+    updateAiProvider({ models, active_model: active });
+  }
+}
+
+function updateAiProvider(patch: Partial<AiProviderConfig>) {
+  const id = aiSelectedId.value;
+  const preset = aiCurrentPreset.value;
+  const existing = aiEntry(id);
+  const base: AiProviderConfig = existing ?? {
+    id,
+    name: preset?.name ?? id,
+    base_url: preset?.baseUrl ?? "",
+    api_key: "",
+    models: [...(preset?.models ?? [])],
+    disabled_models: [],
+    active_model: preset?.models?.[0] ?? "",
+    enabled: true,
+  };
+  const updated = { ...base, ...patch };
+  const others = (form.ai_providers ?? []).filter((item) => item.id !== id);
+  form.ai_providers = [...others, updated];
+}
+
+function selectAiProvider(id: string) {
+  if (aiSelectedId.value === id) return;
+  form.ai_provider = id;
+  aiModelSearch.value = "";
+  aiNewModel.value = "";
+  aiTestResult.value = null;
+  ensureAiProviderSelected();
+}
+
+function toggleAiModel(model: string, enabled: boolean) {
+  const models = [...aiCurrentModels.value];
+  const disabled = new Set(aiCurrentDisabled.value);
+  if (enabled) disabled.delete(model);
+  else disabled.add(model);
+  let active = aiCurrentActiveModel.value;
+  if (!enabled && active === model) {
+    active = models.find((item) => item !== model && !disabled.has(item)) ?? "";
+  }
+  if (enabled && !active) active = model;
+  updateAiProvider({
+    models,
+    disabled_models: [...disabled],
+    active_model: active,
+  });
+}
+
+function selectAiModel(model: string) {
+  if (!aiEnabledModels.value.includes(model)) return;
+  updateAiProvider({ active_model: model });
+}
+
+function addAiModel() {
+  const id = aiNewModel.value.trim();
+  if (!id) return;
+  if (aiCurrentModels.value.includes(id)) {
+    notify("该模型已在列表中");
+    aiNewModel.value = "";
+    return;
+  }
+  updateAiProvider({
+    models: [...aiCurrentModels.value, id],
+    active_model: aiCurrentActiveModel.value || id,
+  });
+  aiNewModel.value = "";
+  aiModelSearch.value = "";
+}
+
+const aiEffectiveText = computed(() => {
+  const usable =
+    !!aiCurrentEntry.value?.enabled &&
+    !!aiCurrentBase.value.trim() &&
+    (aiCurrentLocal.value || !!aiCurrentKey.value.trim()) &&
+    !!aiCurrentActiveModel.value;
+  if (form.translate_priority === "free") {
+    return usable
+      ? `优先免费接口，失败回退 ${aiCurrentTitle.value}`
+      : "免费在线翻译";
+  }
+  if (usable) return `${aiCurrentTitle.value} · ${aiCurrentActiveModel.value}`;
+  return "未配置可用服务商，使用免费在线翻译";
+});
+
+async function saveAiConfig() {
+  ensureAiProviderSelected();
+  await runAutoSave();
+  notify("AI 配置已保存");
+}
+
+/// 一键从服务商 `/models` 接口拉取当前可用模型，并合并到模型列表
+async function fetchAiModels() {
+  if (aiFetchBusy.value) return;
+  const base = aiCurrentBase.value.trim();
+  if (!base) {
+    notify("请先填写接口地址", "err");
+    return;
+  }
+  aiFetchBusy.value = true;
+  try {
+    const list = await api.aiFetchModels(base, aiCurrentKey.value);
+    if (!list.length) {
+      notify("接口没有返回可用的文本模型");
+      return;
+    }
+    const merged = [...aiCurrentModels.value];
+    let added = 0;
+    for (const id of list) {
+      if (!merged.includes(id)) {
+        merged.push(id);
+        added += 1;
+      }
+    }
+    const fetchedSet = new Set(list);
+    const disabled = aiCurrentDisabled.value.filter((id) => !fetchedSet.has(id));
+    const active = aiCurrentActiveModel.value || list[0];
+    updateAiProvider({ models: merged, disabled_models: disabled, active_model: active });
+    aiModelSearch.value = "";
+    notify(`已获取 ${list.length} 个模型${added ? `，新增 ${added} 个` : ""}`);
+  } catch (err) {
+    notify(`获取模型失败：${String(err)}`, "err");
+  } finally {
+    aiFetchBusy.value = false;
+  }
+}
+
+async function testAiProvider() {
+  if (aiTestBusy.value) return;
+  const base = aiCurrentBase.value.trim();
+  if (!base) {
+    notify("请先填写接口地址", "err");
+    return;
+  }
+  const model = aiCurrentActiveModel.value;
+  if (!model) {
+    notify("请先启用并选择一个模型", "err");
+    return;
+  }
+  aiTestBusy.value = true;
+  aiTestResult.value = null;
+  try {
+    const result = await api.aiTestProvider(base, aiCurrentKey.value, model);
+    aiTestResult.value = {
+      ok: true,
+      text: `连接成功 · ${result.latency_ms} ms · 模型回复：${result.reply}`,
+    };
+  } catch (err) {
+    aiTestResult.value = { ok: false, text: `连接失败：${String(err)}` };
+  } finally {
+    aiTestBusy.value = false;
+  }
+}
+
+watch(settingsTab, (tab) => {
+  if (tab === "ai") ensureAiProviderSelected();
+});
 
 /// 关于页的固定入口；爱发电链接来自作者主页
 const PROJECT_URL = "https://github.com/dawo4/DOCL";
@@ -1374,6 +1882,37 @@ const pclBusy = ref(false);
 const hmclBusy = ref(false);
 const cleaningJunk = ref(false);
 
+const diskOpen = ref(false);
+const diskBusy = ref(false);
+const diskData = ref<DiskUsage | null>(null);
+const diskExpanded = ref<Record<string, boolean>>({});
+
+async function loadDiskUsage() {
+  if (diskBusy.value) return;
+  diskBusy.value = true;
+  try {
+    diskData.value = await api.diskUsage();
+  } catch (err) {
+    notify(`统计磁盘占用失败：${String(err)}`, "err");
+  } finally {
+    diskBusy.value = false;
+  }
+}
+
+function openDiskUsage() {
+  diskOpen.value = true;
+  diskExpanded.value = {};
+  void loadDiskUsage();
+}
+
+function toggleDiskRow(key: string) {
+  diskExpanded.value = { ...diskExpanded.value, [key]: !diskExpanded.value[key] };
+}
+
+function openUsagePath(path: string | null | undefined) {
+  if (path) void openFolder(path);
+}
+
 /// 清理启动器缓存与各版本的游戏日志、崩溃报告；存档与 Mod 不受影响
 async function cleanJunk() {
   if (cleaningJunk.value) return;
@@ -1679,7 +2218,7 @@ async function removeJava(path: string, source: string) {
           </div>
         </div>
       </div>
-      <div class="setting setting--last">
+      <div class="setting">
         <div class="setting__label">
           <strong>清理游戏垃圾</strong>
           <span>清理启动器的临时文件与旧缓存，以及所有版本的日志、崩溃报告等可再生成的内容</span>
@@ -1688,6 +2227,18 @@ async function removeJava(path: string, source: string) {
           <WoodButton variant="soft" size="sm" :disabled="cleaningJunk" @click="cleanJunk">
             <AppIcon name="trash" :size="14" />
             {{ cleaningJunk ? "清理中…" : "清理游戏垃圾" }}
+          </WoodButton>
+        </div>
+      </div>
+      <div class="setting setting--last">
+        <div class="setting__label">
+          <strong>磁盘占用</strong>
+          <span>按实例与内容类型统计游戏目录和启动器数据占用的空间，可直接打开对应目录清理</span>
+        </div>
+        <div class="setting__control">
+          <WoodButton variant="soft" size="sm" @click="openDiskUsage">
+            <AppIcon name="layers" :size="14" />
+            查看占用
           </WoodButton>
         </div>
       </div>
@@ -2501,9 +3052,294 @@ async function removeJava(path: string, source: string) {
     </section>
 
     <section
+      v-if="settingsTab === 'ai'"
+      class="card card-pad group reveal ai-settings"
+      :style="{ '--i': 5 }"
+    >
+      <div class="group-head">
+        <div class="group-titles">
+          <div class="section-title">AI 功能</div>
+        </div>
+        <span class="group-line" />
+        <span class="ai-top-badge" :class="{ 'ai-top-badge--on': form.translate_detail }">
+          <span class="ai-top-badge__dot" />
+          {{ form.translate_detail ? "自动汉化运行中" : "自动汉化已关闭" }}
+        </span>
+      </div>
+
+      <div class="ai-overview">
+        <div class="ai-feature">
+          <div class="ai-feature__head">
+            <span class="ai-feature__icon">
+              <AppIcon name="search" :size="15" />
+            </span>
+            <div class="ai-feature__title">
+              <strong>模组中文名</strong>
+              <span class="muted small">从 MC 百科补全项目中文名，缓存 30 天</span>
+            </div>
+            <WoodToggle v-model="form.mcmod_names" />
+          </div>
+        </div>
+        <div class="ai-feature">
+          <div class="ai-feature__head">
+            <span class="ai-feature__icon">
+              <AppIcon name="sparkles" :size="15" />
+            </span>
+            <div class="ai-feature__title">
+              <strong>详情页自动汉化</strong>
+              <span class="muted small">自动翻译简介正文与更新日志，可随时切回原文</span>
+            </div>
+            <WoodToggle v-model="form.translate_detail" />
+          </div>
+        </div>
+        <div class="ai-feature ai-feature--select">
+          <div class="ai-feature__head">
+            <span class="ai-feature__icon">
+              <AppIcon name="sliders" :size="15" />
+            </span>
+            <div class="ai-feature__title">
+              <strong>翻译优先级</strong>
+              <span class="muted small">决定大模型与免费接口谁先用</span>
+            </div>
+          </div>
+          <WoodSelect v-model="form.translate_priority" :options="translatePriorityOptions" />
+        </div>
+      </div>
+
+      <div class="ai-workspace">
+        <aside class="ai-providers">
+          <div class="ai-panel-title">
+            <span>服务商</span>
+            <span class="ai-count-chip">{{ aiProviderList.length }}</span>
+          </div>
+          <label class="ai-search">
+            <AppIcon name="search" :size="14" />
+            <input v-model="aiProviderSearch" placeholder="搜索服务商" />
+          </label>
+          <div class="ai-provider-list">
+            <button
+              v-for="item in aiProviderList"
+              :key="item.id"
+              type="button"
+              class="ai-provider-row"
+              :class="{ 'ai-provider-row--on': aiSelectedId === item.id }"
+              @click="selectAiProvider(item.id)"
+            >
+              <span class="ai-provider-badge">
+                {{ item.badge }}
+              </span>
+              <span class="ai-provider-row__text">
+                <strong>{{ item.name }}</strong>
+                <small>{{ item.desc }}</small>
+              </span>
+              <span
+                class="ai-provider-state"
+                :class="{ 'ai-provider-state--on': item.configured && item.enabled }"
+                :title="item.configured && item.enabled ? '已启用并已配置' : '未启用或未配置'"
+              >
+                <span class="ai-provider-dot" />
+              </span>
+            </button>
+            <p v-if="!aiProviderList.length" class="muted small ai-provider-empty">
+              没有匹配的服务商
+            </p>
+          </div>
+          <div class="ai-side-status">
+            <span class="ai-side-status__label">当前翻译来源</span>
+            <strong class="ai-side-status__value">
+              {{ form.translate_detail ? aiEffectiveText : "自动汉化已关闭" }}
+            </strong>
+          </div>
+        </aside>
+
+        <div class="ai-config">
+          <div class="ai-config__hero">
+            <span
+              class="ai-provider-badge ai-provider-badge--xl"
+            >
+              {{ aiCurrentBadge }}
+            </span>
+            <div class="ai-config__title">
+              <div class="ai-config__name-row">
+                <h3>{{ aiCurrentTitle }}</h3>
+                <span class="ai-status-chip" :class="{ 'ai-status-chip--on': aiCurrentEnabled }">
+                  <span class="ai-status-chip__dot" />
+                  {{ aiCurrentEnabled ? "已启用" : "已禁用" }}
+                </span>
+              </div>
+              <span class="muted small mono">{{ aiSelectedId }} · {{ aiCurrentDesc }}</span>
+            </div>
+            <div class="ai-config__switch">
+              <span class="muted small">启用服务商</span>
+              <WoodToggle
+                :model-value="aiCurrentEnabled"
+                @update:model-value="updateAiProvider({ enabled: $event })"
+              />
+            </div>
+          </div>
+
+          <div class="ai-meta-strip">
+            <div class="ai-meta">
+              <span class="muted small">协议</span>
+              <strong>OpenAI 兼容</strong>
+            </div>
+            <div class="ai-meta">
+              <span class="muted small">模型</span>
+              <strong>{{ aiEnabledModels.length }} / {{ aiCurrentModels.length }} 已启用</strong>
+            </div>
+            <div class="ai-meta">
+              <span class="muted small">密钥</span>
+              <strong>{{ aiCurrentSavedKey ? "已保存" : aiCurrentLocal ? "无需密钥" : "未填写" }}</strong>
+            </div>
+          </div>
+
+          <div class="ai-section">
+            <div class="ai-section__head">
+              <div class="ai-section__title">
+                <strong>连接配置</strong>
+                <span class="muted small">填写服务商提供的 OpenAI 兼容接口地址与密钥</span>
+              </div>
+            </div>
+            <div class="ai-fields">
+              <label class="ai-field">
+                <span class="ai-field__label">API 端点</span>
+                <WoodInput
+                  :model-value="aiCurrentBase"
+                  mono
+                  placeholder="https://api.deepseek.com/v1"
+                  @update:model-value="updateAiProvider({ base_url: $event })"
+                />
+                <span class="ai-field__hint muted small">
+                  会自动补全 /chat/completions，例如 https://api.deepseek.com/v1
+                </span>
+              </label>
+              <label class="ai-field">
+                <span class="ai-field__label">API 密钥</span>
+                <WoodInput
+                  :model-value="aiCurrentKey"
+                  type="password"
+                  mono
+                  placeholder="sk-..."
+                  @update:model-value="updateAiProvider({ api_key: $event })"
+                />
+                <span class="ai-field__hint muted small">
+                  {{
+                    aiCurrentSavedKey
+                      ? "密钥已保存在本机配置，不会上传到其它地方"
+                      : aiCurrentLocal
+                        ? "本地服务可无需密钥；如果接口要求鉴权再填写"
+                        : "尚未填写密钥；未配置可用服务商时自动使用免费在线翻译"
+                  }}
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="ai-section">
+            <div class="ai-section__head">
+              <div class="ai-section__title">
+                <strong>可用模型</strong>
+                <span class="muted small">点击条目设为当前翻译模型，右侧开关控制是否启用</span>
+              </div>
+              <div class="ai-models__tools">
+                <label class="ai-search ai-search--models">
+                  <AppIcon name="search" :size="14" />
+                  <input v-model="aiModelSearch" placeholder="搜索模型" />
+                </label>
+                <WoodButton
+                  variant="soft"
+                  size="sm"
+                  :disabled="aiFetchBusy"
+                  title="从当前服务商的 /models 接口拉取最新可用模型"
+                  @click="fetchAiModels"
+                >
+                  <AppIcon name="refresh" :size="13" />
+                  {{ aiFetchBusy ? "获取中…" : "一键获取模型" }}
+                </WoodButton>
+              </div>
+            </div>
+            <div class="ai-model-list">
+              <div
+                v-for="model in aiVisibleModels"
+                :key="model"
+                class="ai-model-row"
+                :class="{
+                  'ai-model-row--active': aiCurrentActiveModel === model,
+                  'ai-model-row--off': aiCurrentDisabled.includes(model),
+                }"
+                @click="selectAiModel(model)"
+              >
+                <span class="ai-model-icon">{{ prettyModelName(model).slice(0, 1) }}</span>
+                <span class="ai-model-text">
+                  <strong>{{ prettyModelName(model) }}</strong>
+                  <small class="mono">
+                    {{ model }} · {{ aiCurrentPreset?.models.includes(model) ? "内置" : "自定义" }}
+                  </small>
+                </span>
+                <span v-if="aiCurrentActiveModel === model" class="ai-model-active">当前</span>
+                <span class="ai-model-toggle" @click.stop>
+                  <WoodToggle
+                    :model-value="!aiCurrentDisabled.includes(model)"
+                    @update:model-value="toggleAiModel(model, $event)"
+                  />
+                </span>
+              </div>
+              <p v-if="!aiVisibleModels.length" class="muted small ai-model-empty">
+                没有匹配的模型，可在下方手动添加
+              </p>
+            </div>
+            <div class="ai-model-add">
+              <WoodInput v-model="aiNewModel" mono placeholder="输入模型 ID，例如 deepseek-chat" />
+              <WoodButton
+                variant="soft"
+                size="sm"
+                :disabled="!aiNewModel.trim()"
+                @click="addAiModel"
+              >
+                <AppIcon name="plus" :size="14" />
+                添加模型
+              </WoodButton>
+            </div>
+          </div>
+
+          <div class="ai-footer">
+            <div class="ai-footer__model">
+              <span class="muted small">当前翻译模型</span>
+              <WoodSelect
+                v-if="aiEnabledModels.length"
+                :model-value="aiCurrentActiveModel"
+                :options="aiModelOptions"
+                @update:model-value="updateAiProvider({ active_model: $event })"
+              />
+              <span v-else class="muted small ai-model-empty">请先在上方启用至少一个模型</span>
+            </div>
+            <div class="ai-footer__actions">
+              <WoodButton variant="soft" size="sm" :disabled="aiTestBusy" @click="testAiProvider">
+                <AppIcon name="play" :size="13" />
+                {{ aiTestBusy ? "测试中…" : "测试连接" }}
+              </WoodButton>
+              <WoodButton variant="primary" size="sm" @click="saveAiConfig">
+                <AppIcon name="check" :size="13" />
+                保存配置
+              </WoodButton>
+            </div>
+          </div>
+
+          <p
+            v-if="aiTestResult"
+            class="ai-test-result"
+            :class="{ 'ai-test-result--ok': aiTestResult.ok }"
+          >
+            {{ aiTestResult.text }}
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section
       v-if="settingsTab === 'multiplayer'"
       class="card card-pad group reveal"
-      :style="{ '--i': 5 }"
+      :style="{ '--i': 6 }"
     >
       <div class="group-head">
         <div class="group-titles">
@@ -2893,6 +3729,97 @@ async function removeJava(path: string, source: string) {
           留言由赞助者提供，不代表 DOCL 观点；需要撤回或修改请联系作者。
         </p>
       </div>
+    </WoodModal>
+
+    <WoodModal
+      v-if="diskOpen"
+      title="磁盘占用"
+      :width="620"
+      :z-index="130"
+      @close="diskOpen = false"
+    >
+      <div class="disk-panel">
+        <div v-if="diskBusy && !diskData" class="disk-state">
+          <span class="skeleton" />
+          <span class="muted small">正在统计磁盘占用…</span>
+        </div>
+        <template v-else-if="diskData">
+          <div class="disk-total">
+            <span class="muted small">合计占用</span>
+            <strong>{{ formatBytes(diskData.total) }}</strong>
+          </div>
+
+          <section class="disk-section">
+            <header class="disk-section__head">
+              <strong>游戏目录</strong>
+              <span class="muted small mono" :title="diskData.game_dir">
+                {{ diskData.game_dir }} · {{ formatBytes(diskData.game_bytes) }}
+              </span>
+            </header>
+            <div v-if="!diskData.instances.length" class="muted small">还没有安装版本</div>
+            <div
+              v-for="item in diskData.instances"
+              :key="item.id"
+              class="disk-row"
+            >
+              <button class="disk-row__head" @click="toggleDiskRow(item.id)">
+                <span class="disk-row__arrow">{{ diskExpanded[item.id] ? "▾" : "▸" }}</span>
+                <span class="disk-row__name">
+                  {{ item.display_name }}
+                  <span v-if="item.dependency" class="tag">依赖</span>
+                </span>
+                <span class="muted small mono">{{ formatBytes(item.bytes) }}</span>
+              </button>
+              <div v-if="diskExpanded[item.id]" class="disk-buckets">
+                <div v-for="bucket in item.buckets" :key="bucket.key" class="disk-bucket">
+                  <span>{{ bucket.label }}</span>
+                  <span class="muted small mono">{{ formatBytes(bucket.bytes) }}</span>
+                  <button
+                    v-if="bucket.path"
+                    class="disk-link"
+                    @click="openUsagePath(bucket.path)"
+                  >
+                    打开
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-for="bucket in diskData.shared" :key="bucket.key" class="disk-bucket disk-bucket--shared">
+              <span>{{ bucket.label }}</span>
+              <span class="muted small mono">{{ formatBytes(bucket.bytes) }}</span>
+              <button v-if="bucket.path" class="disk-link" @click="openUsagePath(bucket.path)">
+                打开
+              </button>
+            </div>
+          </section>
+
+          <section class="disk-section">
+            <header class="disk-section__head">
+              <strong>启动器数据</strong>
+              <span class="muted small mono" :title="diskData.data_dir">
+                {{ diskData.data_dir }} · {{ formatBytes(diskData.data_bytes) }}
+              </span>
+            </header>
+            <div v-if="!diskData.data_buckets.length" class="muted small">暂无数据</div>
+            <div v-for="bucket in diskData.data_buckets" :key="bucket.key" class="disk-bucket">
+              <span>{{ bucket.label }}</span>
+              <span class="muted small mono">{{ formatBytes(bucket.bytes) }}</span>
+              <button v-if="bucket.path" class="disk-link" @click="openUsagePath(bucket.path)">
+                打开
+              </button>
+            </div>
+          </section>
+        </template>
+        <div v-else class="muted small">暂无统计数据</div>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="diskBusy" @click="loadDiskUsage">
+          <AppIcon name="refresh" :size="13" />
+          {{ diskBusy ? "统计中…" : "重新统计" }}
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" @click="diskOpen = false">关闭</WoodButton>
+      </template>
     </WoodModal>
   </div>
 </template>
@@ -4803,9 +5730,823 @@ async function removeJava(path: string, source: string) {
   background: var(--moss-soft);
 }
 
+/* 磁盘占用面板 */
+.disk-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.disk-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 0;
+}
+
+.disk-state .skeleton {
+  width: 120px;
+  height: 14px;
+  border-radius: 4px;
+}
+
+.disk-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.disk-total strong {
+  font-size: var(--text-xl);
+  color: var(--walnut-deep);
+}
+
+.disk-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.disk-section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.disk-section__head strong {
+  font-size: var(--text-base);
+  color: var(--walnut-deep);
+}
+
+.disk-section__head .mono {
+  overflow-wrap: anywhere;
+}
+
+.disk-row {
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.disk-row__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.disk-row__head:hover {
+  background: var(--panel-2);
+}
+
+.disk-row__arrow {
+  width: 12px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.disk-row__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.disk-buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 10px 8px 30px;
+  border-top: 1px dashed var(--line);
+}
+
+.disk-bucket {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: var(--text-sm);
+}
+
+.disk-bucket > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.disk-bucket--shared {
+  padding: 5px 4px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+.disk-link {
+  padding: 1px 6px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 0;
+  background: none;
+  color: var(--moss);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.disk-link:hover {
+  background: var(--moss-soft);
+}
+
+/* ---------- AI 功能设置页 ---------- */
+.ai-top-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.ai-top-badge__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.ai-top-badge--on {
+  color: var(--moss);
+}
+
+.ai-top-badge--on .ai-top-badge__dot {
+  background: var(--moss);
+}
+
+.ai-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(224px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.ai-feature {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ai-feature__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ai-feature__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.ai-feature__title {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-feature__title strong {
+  font-size: var(--text-sm);
+  line-height: 1.35;
+}
+
+.ai-feature__title span {
+  line-height: 1.5;
+}
+
+.ai-feature__head :deep(.toggle) {
+  flex: none;
+}
+
+.ai-feature--select {
+  justify-content: space-between;
+}
+
+.ai-feature--select :deep(.select) {
+  width: 100%;
+}
+
+.ai-workspace {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.ai-providers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 540px;
+  padding: 13px 12px 12px;
+  border-right: 1px solid var(--line);
+  background: var(--paper-2);
+}
+
+.ai-panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+  font-weight: 700;
+  font-size: var(--text-sm);
+}
+
+.ai-count-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ai-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--muted);
+  transition: border-color 0.15s ease;
+}
+
+.ai-search:focus-within {
+  border-color: var(--moss);
+}
+
+.ai-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+
+.ai-search input::placeholder {
+  color: var(--muted);
+}
+
+.ai-provider-list {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.ai-provider-list::-webkit-scrollbar,
+.ai-model-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ai-provider-list::-webkit-scrollbar-thumb,
+.ai-model-list::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+}
+
+.ai-provider-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ai-provider-row:hover {
+  background: var(--panel);
+}
+
+.ai-provider-row--on {
+  background: var(--moss-soft);
+  border-color: color-mix(in srgb, var(--moss) 34%, var(--line));
+}
+
+.ai-provider-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--ink-soft);
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.ai-provider-row--on .ai-provider-badge {
+  border-color: color-mix(in srgb, var(--moss) 36%, var(--line-strong));
+  color: var(--moss);
+}
+
+.ai-provider-badge--xl {
+  width: 42px;
+  height: 42px;
+  font-size: 17px;
+  color: var(--moss);
+}
+
+.ai-provider-row__text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-provider-row__text strong {
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-provider-row__text small {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-provider-state {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.ai-provider-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.ai-provider-state--on .ai-provider-dot {
+  background: var(--moss);
+}
+
+.ai-provider-empty {
+  padding: 14px 6px;
+  text-align: center;
+}
+
+.ai-side-status {
+  display: grid;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 2px;
+  background: transparent;
+}
+
+.ai-side-status__label {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ai-side-status__value {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ai-config {
+  display: grid;
+  gap: 15px;
+  align-content: start;
+  min-width: 0;
+  padding: 17px 19px 19px;
+}
+
+.ai-config__hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding-bottom: 13px;
+  border-bottom: 1px dashed var(--line);
+}
+
+.ai-config__title {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-config__name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-config__name-row h3 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.25;
+  color: var(--ink);
+  font-family: var(--font-display);
+}
+
+.ai-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ai-status-chip__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.ai-status-chip--on {
+  border-color: color-mix(in srgb, var(--moss) 30%, var(--line));
+  color: var(--moss);
+}
+
+.ai-status-chip--on .ai-status-chip__dot {
+  background: var(--moss);
+}
+
+.ai-config__title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-config__switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.ai-meta-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ai-meta {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ai-meta strong {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.ai-section {
+  display: grid;
+  gap: 10px;
+}
+
+.ai-section__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ai-section__title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-section__title strong {
+  font-size: var(--text-sm);
+}
+
+.ai-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ai-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ai-field__label {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+
+.ai-field__hint {
+  line-height: 1.45;
+}
+
+.ai-models__tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.ai-search--models {
+  width: 190px;
+  height: 32px;
+}
+
+.ai-model-list {
+  display: grid;
+  gap: 5px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.ai-model-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: transparent;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+}
+
+.ai-model-row:hover {
+  background: var(--paper-2);
+}
+
+.ai-model-row--active {
+  background: var(--moss-soft);
+  border-color: color-mix(in srgb, var(--moss) 34%, var(--line));
+}
+
+.ai-model-row--off {
+  opacity: 0.55;
+}
+
+.ai-model-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.ai-model-row--active .ai-model-icon {
+  color: var(--moss);
+}
+
+.ai-model-text {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-model-text strong {
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-model-text small {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-model-active {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--moss) 30%, var(--line));
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--moss);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ai-model-toggle {
+  display: inline-flex;
+  flex: none;
+}
+
+.ai-model-empty {
+  margin: 0;
+  padding: 10px 4px;
+}
+
+.ai-model-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-model-add :deep(.input) {
+  height: 32px;
+}
+
+.ai-footer {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 13px;
+  border-top: 1px dashed var(--line);
+}
+
+.ai-footer__model {
+  display: grid;
+  gap: 5px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.ai-footer__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-test-result {
+  margin: -4px 0 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  border-radius: 2px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ai-test-result--ok {
+  border-color: color-mix(in srgb, var(--moss) 42%, var(--line));
+  background: var(--moss-soft);
+  color: var(--moss);
+}
+
 @media (max-width: 1040px) {
   .profile-bg-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ai-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-providers {
+    min-height: 0;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .ai-provider-list {
+    max-height: 230px;
+  }
+
+  .ai-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .ai-overview {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-meta-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-section__head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ai-models__tools {
+    flex-wrap: wrap;
+  }
+
+  .ai-search--models {
+    width: auto;
+    flex: 1;
+    min-width: 140px;
+  }
+
+  .ai-config__hero {
+    flex-wrap: wrap;
+  }
+
+  .ai-config__switch {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 </style>
