@@ -1,6 +1,6 @@
 {
-  "version": "1.8.0",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.0/DOCL_1.8.0_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.0/DOCL_1.8.0_portable.zip",
-  "notes": "新增「链接下载」：任意 http(s) 链接都能下，支持多连接分块、断点续传与失败重试；开启智能识别后可按当前实例挑选 Modrinth / CurseForge 的项目文件，下载完直接装进实例，另有 BT / 磁力下载、剪贴板粘贴、百度直链适配与 BT 独立上下行限速。投影页升级为完整管理器：读取 litematic 元数据、子文件夹、列表 / 卡片双视图、内嵌预览图、3D 预览与材料清单、重复检测、一键安装 Litematica。本地服务端新增世界备份与一键还原、客户端 Mod 一致性校验、插件管理、导出可分发的服务端包，异常退出按退避自动重启并保留崩溃日志。实例页新增依赖检查与前置一键补装、Mod 批量撤销、额外 classpath 前置（修复 GTNH / lwjgl3ify 启动）。通用：Ctrl/Cmd + K 命令面板、弹窗内下拉菜单可点可键盘操作、安装向导不再多出原版条目、下载进度与速度读数重做。修复 Prism 导入重复 JVM 参数导致 GTNH 启动失败、Java 24+ 的 ZGC 警告、异常投影导致闪退、分块下载拼出损坏文件、局域网地址与端口判定等数十项问题。"
+  "version": "1.8.1",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.1/DOCL_1.8.1_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.1/DOCL_1.8.1_portable.zip",
+  "notes": "模组 / 资源 / 整合包详情页全面增强：新增简介正文、更新日志、图库灯箱、作者角色、标签、相关链接与 MC 百科，正文图片支持代理与懒加载，外链统一由系统浏览器打开；新增「AI 功能」设置页，详情页简介与更新日志可自动汉化并支持中文 / 原文切换，可配置大模型、免费接口、MyMemory 邮箱或百度 / 腾讯云 / 讯飞官方免费额度接口，支持一键获取模型与连接测试。下载新增 FTB 整合包来源（迁移到 FTB 新接口）、模组加载器筛选与页码分页；新增磁盘占用统计、Mod 勾选更新、服务端插件一键更新、控制台历史与高亮、旧版 .schematic 染色变体。修复整合包多地址备用下载、Cleanroom 整合包识别与安装失败、详情空字段解析、图片加载与跳转、搜索分页竞态、便携版磁盘占用重复统计等问题，为 Cleanroom / FTB 等新增下载源补齐国内镜像，并加固 API 密钥 DPAPI 加密存储、配置原子写入、CSP 与图片代理 DNS 重绑定防护。"
 }

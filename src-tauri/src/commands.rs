@@ -189,11 +189,13 @@ pub fn save_config(
 }
 
 /// 把当前设置导出成可读 JSON，方便迁移到另一台电脑。
+/// API 密钥在导出文件里同样使用 DPAPI 加密，不会明文落盘。
 #[tauri::command]
 pub fn export_settings(state: State<'_, AppState>, path: String) -> CmdResult<()> {
-    let config = state.config.lock().unwrap().clone();
+    let mut config = state.config.lock().unwrap().clone();
+    config::encrypt_secrets(&mut config).map_err(err)?;
     let text = serde_json::to_string_pretty(&config).map_err(err)?;
-    std::fs::write(path.trim(), text).map_err(err)?;
+    config::write_atomic(std::path::Path::new(path.trim()), text.as_bytes()).map_err(err)?;
     Ok(())
 }
 
@@ -203,6 +205,8 @@ pub fn import_settings(state: State<'_, AppState>, path: String) -> CmdResult<Co
     let bytes = std::fs::read(path.trim()).map_err(err)?;
     let mut config: Config = serde_json::from_slice(&bytes)
         .map_err(|e| format!("配置文件格式不正确：{e}"))?;
+    // 兼容旧版明文导出与加密后的 config.json 备份：统一先解密再写回
+    config::decrypt_secrets(&mut config);
     // 导入的配置可能来自另一台电脑/另一个目录，先按当前位置纠正路径
     config.rebase_paths();
     config.heal_paths();

@@ -79,6 +79,12 @@ pub fn usable_system_proxy() -> Option<String> {
     system_proxy().filter(|address| proxy_reachable(address))
 }
 
+/// 系统是否配置了代理（只读注册表，不做连通性探测）。
+/// 未配置代理时通常处于国内直连环境，免费翻译会优先走无需代理的接口。
+pub(crate) fn proxy_configured() -> bool {
+    system_proxy().is_some()
+}
+
 /// 本地服务与国内镜像不走代理
 fn proxy_bypass(host: &str) -> bool {
     matches!(

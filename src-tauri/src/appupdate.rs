@@ -66,20 +66,13 @@ fn validate_url(url: &str) -> Result<&str> {
     Ok(url)
 }
 
-/// GitHub 在国内经常直连失败，这几个公开加速站按「前缀代理」拼接原地址，做兜底备用
-const GITHUB_PROXIES: &[&str] = &[
-    "https://ghfast.top/",
-    "https://gh-proxy.com/",
-    "https://ghproxy.net/",
-];
-
 /// 更新包候选地址：官方优先，直连失败再依次试加速镜像（download_stream 会逐个尝试并续传）
 fn download_candidates(url: &str) -> Vec<String> {
     let mut list = vec![url.to_string()];
     if url.starts_with("https://github.com/")
         || url.starts_with("https://objects.githubusercontent.com/")
     {
-        for proxy in GITHUB_PROXIES {
+        for proxy in crate::mirror::GITHUB_PROXIES {
             list.push(format!("{proxy}{url}"));
         }
     }
@@ -104,7 +97,7 @@ fn manifest_candidates(url: &str) -> Vec<String> {
                 parts[0], parts[1], parts[2], parts[3]
             ));
         }
-        for proxy in GITHUB_PROXIES {
+        for proxy in crate::mirror::GITHUB_PROXIES {
             list.push(format!("{proxy}{url}"));
         }
     }
@@ -233,7 +226,7 @@ mod tests {
         assert!(list
             .iter()
             .any(|item| item == "https://cdn.jsdelivr.net/gh/dawo4/DOCL@main/update.json"));
-        assert!(list.iter().any(|item| item.starts_with("https://ghfast.top/")));
+        assert!(list.iter().any(|item| item.starts_with("https://gh-proxy.com/")));
     }
 
     #[test]
@@ -242,7 +235,7 @@ mod tests {
             "https://github.com/dawo4/DOCL/releases/download/v1.6.7/DOCL_1.6.7_x64-setup.exe";
         let list = download_candidates(url);
         assert_eq!(list[0], url);
-        assert!(list[1].starts_with("https://ghfast.top/https://github.com/"));
+        assert!(list[1].starts_with("https://gh-proxy.com/https://github.com/"));
     }
 
     #[test]

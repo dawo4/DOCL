@@ -4604,7 +4604,7 @@ button.cf-side__author:hover {
 
 .cf-translate-float__error {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   min-width: 0;
   font-size: var(--text-xs);
@@ -4612,14 +4612,19 @@ button.cf-side__author:hover {
 }
 
 .cf-translate-float__errtext {
+  display: -webkit-box;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .cf-translate-float__retry {
   margin-left: auto;
+  margin-top: -1px;
   flex: none;
   padding: 1px 7px;
   border: 1px dashed var(--line-strong);

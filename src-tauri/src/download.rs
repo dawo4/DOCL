@@ -495,23 +495,32 @@ pub async fn get_bytes_race(
     lanes: usize,
     spawn_delay_ms: u64,
 ) -> Result<Vec<u8>> {
-    let lanes = lanes.clamp(1, 4);
     let targets = crate::sources::candidates(url, use_mirror);
+    race_targets(client, targets, url, progress, lanes, spawn_delay_ms).await
+}
 
+/// 竞速请求的具体实现：依次补位直到全部候选都失败或有一个成功。
+async fn race_targets(
+    client: &reqwest::Client,
+    targets: Vec<String>,
+    original: &str,
+    progress: Option<&Arc<ProgressState>>,
+    lanes: usize,
+    spawn_delay_ms: u64,
+) -> Result<Vec<u8>> {
+    let lanes = lanes.clamp(1, 4);
+    if targets.is_empty() {
+        bail!("没有可用的下载源：{original}");
+    }
     let mut pending = FuturesUnordered::new();
-    let mut started = 0usize;
+    let mut next = 1usize;
     let mut errors: Vec<String> = Vec::new();
 
+    // 先发一路，其余通道等补位间隔或上一路失败后自动补上
+    pending.push(get_bytes_once(client, targets[0].clone()));
+
     loop {
-        if started < lanes {
-            let target = targets[started % targets.len()].clone();
-            pending.push(get_bytes_once(client, target));
-            started += 1;
-        }
-        if pending.is_empty() {
-            break;
-        }
-        let can_spawn = started < lanes;
+        let can_spawn = next < targets.len() && pending.len() < lanes;
         tokio::select! {
             biased;
             _ = wait_cancel_opt(progress) => bail!("下载已取消"),
@@ -527,12 +536,23 @@ pub async fn get_bytes_race(
                     }
                     None => {}
                 }
+                // 有通道空出来立即补下一个源，不能只试前 lanes 个
+                if next < targets.len() && pending.len() < lanes {
+                    pending.push(get_bytes_once(client, targets[next].clone()));
+                    next += 1;
+                }
             }
-            _ = tokio::time::sleep(Duration::from_millis(spawn_delay_ms)), if can_spawn => {}
+            _ = tokio::time::sleep(Duration::from_millis(spawn_delay_ms)), if can_spawn => {
+                pending.push(get_bytes_once(client, targets[next].clone()));
+                next += 1;
+            }
+        }
+        if pending.is_empty() && next >= targets.len() {
+            break;
         }
     }
     if errors.is_empty() {
-        Err(anyhow!("网络请求失败：{url}"))
+        Err(anyhow!("网络请求失败：{original}"))
     } else {
         // 错误会原样显示在提示条里，最多列三条，其余只报数量
         let shown: Vec<&str> = errors.iter().take(3).map(String::as_str).collect();
@@ -2117,6 +2137,30 @@ mod tests {
             .await
             .expect("换源失败");
         assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    /// 竞速请求不能只试前 lanes 个候选：前两个都失败时还要补位尝试第三个
+    #[tokio::test]
+    async fn race_tries_candidates_beyond_lanes() {
+        let body = b"third".to_vec();
+        let full = body.clone();
+        let bad1 =
+            spawn_server(Arc::new(|_| response("500 Internal Server Error", 0, "", &[]))).await;
+        let bad2 =
+            spawn_server(Arc::new(|_| response("404 Not Found", 0, "", &[]))).await;
+        let good =
+            spawn_server(Arc::new(move |_| response("200 OK", full.len(), "", &full))).await;
+        let result = race_targets(
+            &reqwest::Client::new(),
+            vec![bad1, bad2, good],
+            "test",
+            None,
+            2,
+            10,
+        )
+        .await
+        .expect("竞速未继续尝试后续候选");
+        assert_eq!(result, body);
     }
 
     /// 服务端声明 16 字节却提前断开：应报错且不落盘；

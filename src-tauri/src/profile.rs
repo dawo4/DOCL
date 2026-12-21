@@ -9,6 +9,7 @@ use crate::download::{self, FileTask, ProgressState};
 use crate::install::{self, InstalledVersion};
 use crate::models::{AssetIndexFile, DoclMeta, VersionDetail};
 use anyhow::{anyhow, bail, Context, Result};
+use sha1::{Digest, Sha1};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -17,6 +18,8 @@ use tauri::AppHandle;
 
 /// `version.json` 与 `install_profile.json` 这类小清单的大小上限
 const META_LIMIT: u64 = 8 * 1024 * 1024;
+/// 安装器内嵌单个库的大小上限，防止异常压缩包把内存撑爆
+const EMBEDDED_LIBRARY_LIMIT: u64 = 128 * 1024 * 1024;
 
 /// Cleanroom 的 GitHub release 列表（Atom 公开可用，不走会限流的 REST API）
 const CLEANROOM_RELEASES: &str = "https://github.com/CleanroomMC/Cleanroom/releases.atom";
@@ -63,6 +66,7 @@ pub async fn install_profile(
 
     // 1) 先写清单：后面的步骤都按这份 json 落盘，失败时也能看出装到哪一步
     progress.set_message("正在写入版本清单…");
+    let dir_existed = version_dir.exists();
     tokio::fs::create_dir_all(&version_dir).await?;
     let mut written = detail.clone();
     // 调用方可能改过版本 id（自定义 profile 安装），目录名与清单必须一致
@@ -76,6 +80,10 @@ pub async fn install_profile(
     if outcome.is_err() {
         // 失败时删掉清单：否则半成品会被当成「已安装」，重试直接命中「已存在」
         let _ = tokio::fs::remove_file(&json_path).await;
+        // 本次新建的目录整个收回，避免 versions 下留下只有 jar 的残骸
+        if !dir_existed {
+            let _ = tokio::fs::remove_dir_all(&version_dir).await;
+        }
     }
     outcome
 }
@@ -151,13 +159,15 @@ async fn install_profile_files(
         let Some(relative) = safe_library_path(&path) else {
             bail!("库 {} 的路径不合法：{path}", lib.name);
         };
-        if !dl.url.starts_with("https://") {
-            bail!("库 {} 的下载地址不是 https：{}", lib.name, dl.url);
-        }
         let dest = game_root.join("libraries").join(relative);
         let up_to_date = download_up_to_date(&dest, dl.size, &dl.sha1).await;
         if up_to_date {
             continue;
+        }
+        // 安装器内嵌库（如 Cleanroom 主库）在清单里下载地址为空，已经由
+        // extract_embedded_libraries 解出并校验过；其余非 https 地址仍然拒绝
+        if !dl.url.starts_with("https://") {
+            bail!("库 {} 的下载地址不是 https：{}", lib.name, dl.url);
         }
         tasks.push(FileTask {
             alternates: Vec::new(),
@@ -385,9 +395,10 @@ pub fn cleanroom_game_version(detail: &VersionDetail, install_profile_mc: Option
 pub async fn cleanroom_versions(
     client: &reqwest::Client,
 ) -> Result<Vec<install::LoaderVersion>> {
+    // GitHub 直连不稳定，竞速请求让官方与加速镜像同时跑，谁先返回用谁
     let bytes = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        download::get_bytes(client, CLEANROOM_RELEASES, false),
+        std::time::Duration::from_secs(30),
+        download::get_bytes_race(client, CLEANROOM_RELEASES, true, None, 2, 800),
     )
     .await
     .map_err(|_| anyhow!("获取 Cleanroom 版本列表失败，请检查网络或代理"))?
@@ -558,6 +569,58 @@ pub fn parse_release_feed(text: &str) -> Vec<(String, String)> {    let mut rele
     releases
 }
 
+/// 把安装器内嵌的库解出到 `libraries`。
+///
+/// Forge 系安装器会把随包携带的库放在安装器内的 `maven/<maven 路径>` 下，
+/// 对应的 `version.json` 条目 `downloads.artifact.url` 为空（例如 Cleanroom 的
+/// `com.cleanroommc:cleanroom`）。官方安装器同样从内嵌文件复制；这里校验 SHA1
+/// 后落盘，随后 `install_profile_files` 会按「已是最新」跳过下载地址检查。
+fn extract_embedded_libraries(archive: &Path, cfg: &Config, detail: &VersionDetail) -> Result<()> {
+    let libraries_dir = cfg.game_root().join("libraries");
+    let mut opened: Option<zip::ZipArchive<std::fs::File>> = None;
+    for lib in &detail.libraries {
+        let Some((dl, path)) = install::library_artifact(lib) else {
+            continue;
+        };
+        if !dl.url.is_empty() || path.is_empty() {
+            continue;
+        }
+        let Some(relative) = safe_library_path(&path) else {
+            bail!("库 {} 的路径不合法：{path}", lib.name);
+        };
+        let entry_name = format!("maven/{}", path.replace('\\', "/"));
+        let zip = match opened.as_mut() {
+            Some(zip) => zip,
+            None => {
+                let handle = crate::ziputil::open(archive)
+                    .with_context(|| format!("无法打开 {}", archive.display()))?;
+                opened.insert(handle)
+            }
+        };
+        let mut entry = zip.by_name(&entry_name).with_context(|| {
+            format!(
+                "库 {} 没有下载地址，且安装器内缺少 {entry_name}",
+                lib.name
+            )
+        })?;
+        if entry.size() > EMBEDDED_LIBRARY_LIMIT {
+            bail!("安装器内嵌库 {} 过大（{} 字节）", lib.name, entry.size());
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes)?;
+        if !dl.sha1.is_empty() {
+            let actual = format!("{:x}", Sha1::digest(&bytes));
+            if !actual.eq_ignore_ascii_case(&dl.sha1) {
+                bail!("安装器内嵌库 {} 校验失败，安装包可能已损坏", lib.name);
+            }
+        }
+        let dest = libraries_dir.join(relative);
+        crate::config::write_atomic(&dest, &bytes)
+            .with_context(|| format!("写入内嵌库失败：{}", dest.display()))?;
+    }
+    Ok(())
+}
+
 /// 一键安装 Cleanroom 指定版本。
 ///
 /// 缺少 Java 时不偷偷装（那是几十 MB 的下载），用 `NEED_JAVA:<大版本>` 交给前端弹窗。
@@ -594,7 +657,7 @@ pub async fn install_cleanroom(
             label: format!("Cleanroom {tag} 安装包"),
         }],
         1,
-        false,
+        cfg.use_mirror(),
         progress.clone(),
     )
     .await?;
@@ -618,6 +681,12 @@ pub async fn install_cleanroom(
     if crate::launch::find_java(cfg, required).is_err() {
         let _ = tokio::fs::remove_file(&jar).await;
         bail!("NEED_JAVA:{required}");
+    }
+
+    // 主库内嵌在安装器 maven/ 下（清单里 url 为空），先解出到 libraries
+    if let Err(error) = extract_embedded_libraries(&jar, cfg, &detail) {
+        let _ = tokio::fs::remove_file(&jar).await;
+        return Err(error);
     }
 
     let install_mc = read_install_profile_minecraft(&jar);
@@ -868,5 +937,104 @@ mod tests {
             snapshot_jar_name("1.12.2-SNAPSHOT", "20171128.144431", "4"),
             "liteloader-1.12.2-20171128.144431-4.jar"
         );
+    }
+
+    fn embedded_library_detail(sha1: &str, size: u64) -> VersionDetail {
+        serde_json::from_value(serde_json::json!({
+            "id": "Cleanroom-1.0.0",
+            "libraries": [{
+                "name": "com.cleanroommc:cleanroom:0.6.13-alpha",
+                "downloads": {
+                    "artifact": {
+                        "path": "com/cleanroommc/cleanroom/0.6.13-alpha/cleanroom-0.6.13-alpha.jar",
+                        "url": "",
+                        "sha1": sha1,
+                        "size": size
+                    }
+                }
+            }]
+        }))
+        .unwrap()
+    }
+
+    /// Cleanroom 清单里主库下载地址为空，必须从安装器内嵌 maven/ 解出
+    #[test]
+    fn extracts_embedded_library_when_url_is_empty() {
+        let dir = temp_path("embedded");
+        let mut cfg = Config::default();
+        cfg.game_dir = dir.join("game").to_string_lossy().to_string();
+        let payload = b"embedded-cleanroom-jar".to_vec();
+        let sha1 = format!("{:x}", Sha1::digest(&payload));
+        let jar = dir.join("installer.jar");
+        write_zip(
+            &jar,
+            &[
+                (
+                    "version.json",
+                    serde_json::to_vec(&embedded_library_detail(
+                        &sha1,
+                        payload.len() as u64,
+                    ))
+                    .unwrap(),
+                ),
+                (
+                    "maven/com/cleanroommc/cleanroom/0.6.13-alpha/cleanroom-0.6.13-alpha.jar",
+                    payload.clone(),
+                ),
+            ],
+        );
+        let detail = read_version_json(&jar).unwrap();
+        extract_embedded_libraries(&jar, &cfg, &detail).unwrap();
+        let dest = cfg.game_root().join(
+            "libraries/com/cleanroommc/cleanroom/0.6.13-alpha/cleanroom-0.6.13-alpha.jar",
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内嵌文件缺失或 SHA1 不符时必须报错，不能悄悄装一个坏库
+    #[test]
+    fn rejects_broken_embedded_library() {
+        let dir = temp_path("embedded-bad");
+        let mut cfg = Config::default();
+        cfg.game_dir = dir.join("game").to_string_lossy().to_string();
+        let payload = b"wrong-bytes".to_vec();
+
+        let missing = dir.join("missing.jar");
+        write_zip(
+            &missing,
+            &[(
+                "version.json",
+                serde_json::to_vec(&embedded_library_detail("", 0)).unwrap(),
+            )],
+        );
+        let detail = read_version_json(&missing).unwrap();
+        assert!(extract_embedded_libraries(&missing, &cfg, &detail).is_err());
+
+        let corrupt = dir.join("corrupt.jar");
+        write_zip(
+            &corrupt,
+            &[
+                (
+                    "version.json",
+                    serde_json::to_vec(&embedded_library_detail(
+                        "0000000000000000000000000000000000000000",
+                        payload.len() as u64,
+                    ))
+                    .unwrap(),
+                ),
+                (
+                    "maven/com/cleanroommc/cleanroom/0.6.13-alpha/cleanroom-0.6.13-alpha.jar",
+                    payload.clone(),
+                ),
+            ],
+        );
+        let detail = read_version_json(&corrupt).unwrap();
+        assert!(extract_embedded_libraries(&corrupt, &cfg, &detail).is_err());
+        let dest = cfg.game_root().join(
+            "libraries/com/cleanroommc/cleanroom/0.6.13-alpha/cleanroom-0.6.13-alpha.jar",
+        );
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

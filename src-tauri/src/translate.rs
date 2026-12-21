@@ -7,13 +7,16 @@
 
 use crate::config::{self, Config};
 use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
+use futures::{StreamExt, TryStreamExt};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -150,6 +153,61 @@ const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 fn query_limit() -> &'static Semaphore {
     static LIMIT: OnceLock<Semaphore> = OnceLock::new();
     LIMIT.get_or_init(|| Semaphore::new(2))
+}
+
+/// Google 免费接口失败后的冷却截止时间：国内直连 Google 会被墙，
+/// 不能每一批文本都白等一次超时，失败后短时间内直接跳过它。
+fn google_cooldown() -> &'static Mutex<Option<Instant>> {
+    static COOLDOWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(None))
+}
+
+fn google_in_cooldown() -> bool {
+    google_cooldown()
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+        .is_some_and(|until| until > Instant::now())
+}
+
+fn mark_google_down() {
+    if let Ok(mut guard) = google_cooldown().lock() {
+        *guard = Some(Instant::now() + Duration::from_secs(120));
+    }
+}
+
+fn clear_google_down() {
+    if let Ok(mut guard) = google_cooldown().lock() {
+        *guard = None;
+    }
+}
+
+const MYMEMORY_QUOTA_ERROR: &str = "MYMEMORY_QUOTA_EXHAUSTED";
+
+/// MyMemory 匿名接口每个 IP 每天约 5000 字符，触发 429 后短时间内不再重复请求
+fn mymemory_cooldown() -> &'static Mutex<Option<Instant>> {
+    static COOLDOWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(None))
+}
+
+fn mymemory_in_cooldown() -> bool {
+    mymemory_cooldown()
+        .lock()
+        .ok()
+        .and_then(|value| *value)
+        .is_some_and(|until| until > Instant::now())
+}
+
+fn mark_mymemory_quota() {
+    if let Ok(mut guard) = mymemory_cooldown().lock() {
+        *guard = Some(Instant::now() + Duration::from_secs(600));
+    }
+}
+
+fn clear_mymemory_cooldown() {
+    if let Ok(mut guard) = mymemory_cooldown().lock() {
+        *guard = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -784,10 +842,11 @@ async fn translate_google(
             pairs.append_pair("q", text);
         }
     }
+    // 国内直连 Google 通常是被丢弃而不是立刻拒绝，超时不宜过长
     let response = client
         .get(url)
         .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .context("请求免费翻译接口失败")?;
@@ -798,63 +857,612 @@ async fn translate_google(
     parse_google_response(&value, texts.len()).ok_or_else(|| anyhow!("免费翻译结果格式异常"))
 }
 
-async fn translate_mymemory_one(client: &reqwest::Client, text: &str) -> Result<String> {
-    // MyMemory 匿名接口单次约 500 字节，长文本切块后逐块翻译
-    let mut result = String::new();
-    for chunk in split_text_chunks(text, 420) {
-        let (leading, core, trailing) = split_ws(&chunk);
-        if core.is_empty() {
-            result.push_str(&chunk);
-            continue;
-        }
-        let mut url = reqwest::Url::parse("https://api.mymemory.translated.net/get")?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs
-                .append_pair("q", &core)
-                .append_pair("langpair", "en|zh-CN");
-        }
-        let value: Value = client
-            .get(url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .context("请求 MyMemory 翻译失败")?
-            .json()
-            .await
-            .context("解析 MyMemory 翻译失败")?;
-        let status = value
-            .get("responseStatus")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let translated = value
-            .pointer("/responseData/translatedText")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if status != 200
-            || translated.is_empty()
-            || translated.to_ascii_uppercase().contains("MYMEMORY WARNING")
-        {
-            let detail: String = translated.chars().take(80).collect();
-            bail!("MyMemory 翻译失败：{detail}");
-        }
-        result.push_str(&leading);
-        result.push_str(translated);
-        result.push_str(&trailing);
+/// MyMemory 匿名接口单次约 500 字节，单块翻译；填写 de 邮箱后每日额度从 5000 提升到 50000 字符。
+/* ---------- 官方免费额度翻译接口（百度 / 腾讯云 / 讯飞） ---------- */
+
+fn value_as_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        text.to_string()
+    } else if let Some(number) = value.as_i64() {
+        number.to_string()
+    } else {
+        String::new()
     }
-    Ok(result)
 }
 
-async fn translate_mymemory(
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    let mut url = reqwest::Url::parse("http://localhost/").expect("固定 URL 解析失败");
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in pairs {
+            query.append_pair(key, value);
+        }
+    }
+    url.query().unwrap_or("").to_string()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&sha256_bytes(data))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut normalized = [0u8; 64];
+    if key.len() > 64 {
+        normalized[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for index in 0..64 {
+        ipad[index] = normalized[index] ^ 0x36;
+        opad[index] = normalized[index] ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// 把 Unix 秒数拆成 UTC 年月日时分秒与星期（0=周日）。
+fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32, u32, usize) {
+    let days = (secs / 86400) as i64;
+    let rem = (secs % 86400) as u32;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let weekday = ((days + 4).rem_euclid(7)) as usize;
+    (
+        year,
+        month as u32,
+        day as u32,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        weekday,
+    )
+}
+
+fn utc_ymd(secs: u64) -> String {
+    let (year, month, day, ..) = utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn utc_rfc1123(secs: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day, hour, minute, second, weekday) = utc_parts(secs);
+    let month_name = MONTHS[(month as usize).saturating_sub(1).min(11)];
+    format!(
+        "{}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
+        WEEKDAYS[weekday]
+    )
+}
+
+/// 百度翻译开放平台通用文本翻译：支持多行 q，按行返回 trans_result。
+async fn translate_baidu(
     client: &reqwest::Client,
+    cfg: &Config,
     texts: &[String],
 ) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(texts.len());
-    for text in texts {
-        out.push(translate_mymemory_one(client, text).await?);
+    let app_id = cfg.translate_baidu_app_id.trim();
+    let secret = cfg.translate_baidu_secret.trim();
+    if app_id.is_empty() || secret.is_empty() {
+        bail!("未填写百度翻译 AppID 或密钥");
     }
-    Ok(out)
+    struct BaiduRow {
+        core: String,
+        ending: String,
+        line: Option<usize>,
+    }
+    let mut layout: Vec<Vec<BaiduRow>> = Vec::with_capacity(texts.len());
+    let mut lines: Vec<String> = Vec::new();
+    for text in texts {
+        let mut rows = Vec::new();
+        if !text.is_empty() {
+            for part in text.split_inclusive('\n') {
+                let (core, ending) = if let Some(stripped) = part.strip_suffix("\r\n") {
+                    (stripped.to_string(), "\r\n".to_string())
+                } else if let Some(stripped) = part.strip_suffix('\n') {
+                    (stripped.to_string(), "\n".to_string())
+                } else {
+                    (part.to_string(), String::new())
+                };
+                let line = if core.trim().is_empty() {
+                    None
+                } else {
+                    let index = lines.len();
+                    lines.push(core.clone());
+                    Some(index)
+                };
+                rows.push(BaiduRow {
+                    core,
+                    ending,
+                    line,
+                });
+            }
+        }
+        layout.push(rows);
+    }
+    if lines.is_empty() {
+        return Ok(texts.to_vec());
+    }
+    let q = lines.join("\n");
+    // 标准版免费额度 QPS=1，连续批次遇到 54003 时短退避重试，避免直接失败回退
+    let mut attempts = 0usize;
+    let value = loop {
+        attempts += 1;
+        let salt = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0)
+            .to_string();
+        let sign = format!(
+            "{:x}",
+            md5::compute(format!("{app_id}{q}{salt}{secret}").as_bytes())
+        );
+        let body = form_body(&[
+            ("q", q.as_str()),
+            ("from", "auto"),
+            ("to", "zh"),
+            ("appid", app_id),
+            ("salt", salt.as_str()),
+            ("sign", sign.as_str()),
+        ]);
+        let response = client
+            .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .timeout(Duration::from_secs(20))
+            .body(body)
+            .send()
+            .await
+            .context("请求百度翻译失败")?;
+        let http_status = response.status();
+        let value: Value = response.json().await.context("解析百度翻译响应失败")?;
+        let error_code = value
+            .get("error_code")
+            .map(value_as_text)
+            .unwrap_or_default();
+        let success_code =
+            error_code.is_empty() || error_code == "0" || error_code == "52000";
+        if http_status.is_success() && success_code {
+            break value;
+        }
+        if error_code == "54003" && attempts < 3 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            continue;
+        }
+        let message = value
+            .get("error_msg")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        bail!("百度翻译错误 {error_code}：{message}");
+    };
+    let results = value
+        .get("trans_result")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("百度翻译响应缺少结果"))?;
+    if results.len() != lines.len() {
+        bail!("百度翻译结果数量不匹配");
+    }
+    let translated: Vec<String> = results
+        .iter()
+        .map(|item| {
+            item.get("dst")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let mut output = Vec::with_capacity(texts.len());
+    for rows in layout {
+        let mut text = String::new();
+        for row in rows {
+            if let Some(index) = row.line {
+                text.push_str(&translated[index]);
+            } else {
+                text.push_str(&row.core);
+            }
+            text.push_str(&row.ending);
+        }
+        output.push(text);
+    }
+    Ok(output)
+}
+
+/// 腾讯云机器翻译 TextTranslateBatch，使用 TC3-HMAC-SHA256 签名。
+async fn translate_tencent(
+    client: &reqwest::Client,
+    cfg: &Config,
+    texts: &[String],
+) -> Result<Vec<String>> {
+    let secret_id = cfg.translate_tencent_secret_id.trim();
+    let secret_key = cfg.translate_tencent_secret_key.trim();
+    if secret_id.is_empty() || secret_key.is_empty() {
+        bail!("未填写腾讯云 SecretId 或 SecretKey");
+    }
+    let host = "tmt.tencentcloudapi.com";
+    let service = "tmt";
+    let action = "TextTranslateBatch";
+    let content_type = "application/json; charset=utf-8";
+    let mut output = Vec::with_capacity(texts.len());
+    for chunk in texts.chunks(20) {
+        let payload = json!({
+            "SourceTextList": chunk,
+            "Source": "auto",
+            "Target": "zh",
+            "ProjectId": 0
+        });
+        let payload_text = serde_json::to_string(&payload)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_secs())
+            .unwrap_or(0);
+        let date = utc_ymd(timestamp);
+        let canonical_headers = format!(
+            "content-type:{content_type}\nhost:{host}\nx-tc-action:{}\n",
+            action.to_ascii_lowercase()
+        );
+        let signed_headers = "content-type;host;x-tc-action";
+        let canonical_request = format!(
+            "POST\n/\n\n{canonical_headers}\n{signed_headers}\n{}",
+            sha256_hex(payload_text.as_bytes())
+        );
+        let credential_scope = format!("{date}/{service}/tc3_request");
+        let string_to_sign = format!(
+            "TC3-HMAC-SHA256\n{timestamp}\n{credential_scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+        let secret_date = hmac_sha256(
+            format!("TC3{secret_key}").as_bytes(),
+            date.as_bytes(),
+        );
+        let secret_service = hmac_sha256(&secret_date, service.as_bytes());
+        let secret_signing = hmac_sha256(&secret_service, b"tc3_request");
+        let signature = hex_lower(&hmac_sha256(
+            &secret_signing,
+            string_to_sign.as_bytes(),
+        ));
+        let authorization = format!(
+            "TC3-HMAC-SHA256 Credential={secret_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+        );
+        let response = client
+            .post("https://tmt.tencentcloudapi.com/")
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header("X-TC-Action", action)
+            .header("X-TC-Timestamp", timestamp.to_string())
+            .header("X-TC-Version", "2018-03-21")
+            .header("X-TC-Region", "ap-guangzhou")
+            .timeout(Duration::from_secs(20))
+            .body(payload_text)
+            .send()
+            .await
+            .context("请求腾讯云翻译失败")?;
+        let http_status = response.status();
+        let value: Value = response.json().await.context("解析腾讯云翻译响应失败")?;
+        let response_obj = value
+            .get("Response")
+            .ok_or_else(|| anyhow!("腾讯云翻译响应异常"))?;
+        if let Some(error) = response_obj.get("Error") {
+            let code = error.get("Code").and_then(Value::as_str).unwrap_or("");
+            let message = error.get("Message").and_then(Value::as_str).unwrap_or("");
+            bail!("腾讯云翻译错误 {code}：{message}");
+        }
+        if !http_status.is_success() {
+            bail!("腾讯云翻译返回 HTTP {http_status}");
+        }
+        let list = response_obj
+            .get("TargetTextList")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("腾讯云翻译响应缺少结果"))?;
+        if list.len() != chunk.len() {
+            bail!("腾讯云翻译结果数量不匹配");
+        }
+        for item in list {
+            output.push(item.as_str().unwrap_or("").to_string());
+        }
+    }
+    Ok(output)
+}
+
+async fn translate_xunfei_chunk(
+    client: &reqwest::Client,
+    cfg: &Config,
+    core: &str,
+) -> Result<String> {
+    let app_id = cfg.translate_xunfei_app_id.trim();
+    let api_key = cfg.translate_xunfei_api_key.trim();
+    let api_secret = cfg.translate_xunfei_api_secret.trim();
+    if app_id.is_empty() || api_key.is_empty() || api_secret.is_empty() {
+        bail!("未填写讯飞翻译 AppID / APIKey / APISecret");
+    }
+    let body = json!({
+        "common": { "app_id": app_id },
+        "business": { "from": "en", "to": "cn" },
+        "data": { "text": STANDARD.encode(core.as_bytes()) }
+    });
+    let body_text = serde_json::to_string(&body)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    let date = utc_rfc1123(now);
+    let digest = format!(
+        "SHA-256={}",
+        STANDARD.encode(sha256_bytes(body_text.as_bytes()))
+    );
+    let host = "itrans.xfyun.cn";
+    let signature_origin = format!(
+        "host: {host}\ndate: {date}\nPOST /v2/its HTTP/1.1\ndigest: {digest}"
+    );
+    let signature = STANDARD.encode(hmac_sha256(
+        api_secret.as_bytes(),
+        signature_origin.as_bytes(),
+    ));
+    let authorization = format!(
+        "api_key=\"{api_key}\", algorithm=\"hmac-sha256\", headers=\"host date request-line digest\", signature=\"{signature}\""
+    );
+    let response = client
+        .post("https://itrans.xfyun.cn/v2/its")
+        .header(reqwest::header::HOST, host)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json,version=1.0")
+        .header(reqwest::header::DATE, date)
+        .header("Digest", digest)
+        .header("Authorization", authorization)
+        .timeout(Duration::from_secs(20))
+        .body(body_text)
+        .send()
+        .await
+        .context("请求讯飞翻译失败")?;
+    let http_status = response.status();
+    let value: Value = response.json().await.context("解析讯飞翻译响应失败")?;
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if !http_status.is_success() || code != 0 {
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        bail!("讯飞翻译错误 {code}：{message}");
+    }
+    value
+        .pointer("/data/result/trans_result/dst")
+        .and_then(Value::as_str)
+        .map(|text| text.to_string())
+        .ok_or_else(|| anyhow!("讯飞翻译响应缺少结果"))
+}
+
+async fn translate_xunfei(
+    client: &reqwest::Client,
+    cfg: &Config,
+    texts: &[String],
+) -> Result<Vec<String>> {
+    struct ChunkJob {
+        text_index: usize,
+        chunk_index: usize,
+        leading: String,
+        core: String,
+        trailing: String,
+    }
+    let mut jobs: Vec<ChunkJob> = Vec::new();
+    let mut counts: Vec<usize> = Vec::with_capacity(texts.len());
+    for (text_index, text) in texts.iter().enumerate() {
+        let mut count = 0usize;
+        for chunk in split_text_chunks(text, 700) {
+            let (leading, core, trailing) = split_ws(&chunk);
+            jobs.push(ChunkJob {
+                text_index,
+                chunk_index: count,
+                leading: leading.to_string(),
+                core: core.to_string(),
+                trailing: trailing.to_string(),
+            });
+            count += 1;
+        }
+        counts.push(count);
+    }
+    let mut outputs: Vec<Vec<Option<String>>> =
+        counts.iter().map(|count| vec![None; *count]).collect();
+    let results: Vec<(usize, usize, String)> = futures::stream::iter(jobs)
+        .map(|job| async move {
+            let translated = if job.core.is_empty() {
+                String::new()
+            } else {
+                translate_xunfei_chunk(client, cfg, &job.core).await?
+            };
+            Ok::<_, anyhow::Error>((
+                job.text_index,
+                job.chunk_index,
+                format!("{}{}{}", job.leading, translated, job.trailing),
+            ))
+        })
+        .buffer_unordered(3)
+        .try_collect()
+        .await?;
+    for (text_index, chunk_index, value) in results {
+        outputs[text_index][chunk_index] = Some(value);
+    }
+    Ok(outputs
+        .into_iter()
+        .map(|chunks| chunks.into_iter().flatten().collect())
+        .collect())
+}
+
+/// 按设置尝试官方免费额度接口（百度 / 腾讯云 / 讯飞），未配置或失败返回 None 回退其它免费接口。
+async fn translate_official(
+    client: &reqwest::Client,
+    cfg: &Config,
+    texts: &[String],
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let provider = cfg.translate_official.trim().to_ascii_lowercase();
+    let result = match provider.as_str() {
+        "baidu" => Some((
+            "百度翻译",
+            translate_baidu(client, cfg, texts).await,
+        )),
+        "tencent" => Some((
+            "腾讯云翻译",
+            translate_tencent(client, cfg, texts).await,
+        )),
+        "xunfei" => Some((
+            "讯飞翻译",
+            translate_xunfei(client, cfg, texts).await,
+        )),
+        _ => None,
+    };
+    match result {
+        Some((_, Ok(translated))) => Some(translated),
+        Some((name, Err(_error))) => {
+            #[cfg(debug_assertions)]
+            eprintln!("[translate] {name}失败：{_error}");
+            errors.push(format!("{name}失败"));
+            None
+        }
+        None => None,
+    }
+}
+
+async fn translate_mymemory_chunk(
+    client: &reqwest::Client,
+    core: &str,
+    email: &str,
+) -> Result<String> {
+    let mut url = reqwest::Url::parse("https://api.mymemory.translated.net/get")?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("q", core)
+            .append_pair("langpair", "en|zh-CN");
+        let email = email.trim();
+        if !email.is_empty() && email.contains('@') {
+            pairs.append_pair("de", email);
+        }
+    }
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .context("请求 MyMemory 翻译失败")?;
+    let http_status = response.status();
+    let value: Value = response
+        .json()
+        .await
+        .context("解析 MyMemory 翻译失败")?;
+    let status = value
+        .get("responseStatus")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let translated = value
+        .pointer("/responseData/translatedText")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let quota_finished = value
+        .get("quotaFinished")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let warning = translated.to_ascii_uppercase().contains("MYMEMORY WARNING");
+    // 额度用完时 MyMemory 返回 HTTP 429 + 额度提示，单独标记以便给出可读提示
+    if http_status.as_u16() == 429 || quota_finished || warning {
+        bail!(MYMEMORY_QUOTA_ERROR);
+    }
+    if !http_status.is_success() || status != 200 || translated.is_empty() {
+        bail!("MyMemory 翻译失败");
+    }
+    Ok(translated.to_string())
+}
+
+/// 把一批文本切成 MyMemory 小段后并发翻译（最多 4 路），避免逐块串行等待。
+async fn translate_mymemory(
+    client: &reqwest::Client,
+    email: &str,
+    texts: &[String],
+) -> Result<Vec<String>> {
+    struct ChunkJob {
+        text_index: usize,
+        chunk_index: usize,
+        leading: String,
+        core: String,
+        trailing: String,
+    }
+    let mut jobs: Vec<ChunkJob> = Vec::new();
+    let mut counts: Vec<usize> = Vec::with_capacity(texts.len());
+    for (text_index, text) in texts.iter().enumerate() {
+        let mut count = 0usize;
+        for chunk in split_text_chunks(text, 420) {
+            let (leading, core, trailing) = split_ws(&chunk);
+            jobs.push(ChunkJob {
+                text_index,
+                chunk_index: count,
+                leading: leading.to_string(),
+                core: core.to_string(),
+                trailing: trailing.to_string(),
+            });
+            count += 1;
+        }
+        counts.push(count);
+    }
+    let mut outputs: Vec<Vec<Option<String>>> =
+        counts.iter().map(|count| vec![None; *count]).collect();
+    let email = email.trim().to_string();
+    let results: Vec<(usize, usize, String)> = futures::stream::iter(jobs)
+        .map(|job| {
+            let email = email.clone();
+            async move {
+                let translated = if job.core.is_empty() {
+                    String::new()
+                } else {
+                    translate_mymemory_chunk(client, &job.core, &email).await?
+                };
+                Ok::<_, anyhow::Error>((
+                    job.text_index,
+                    job.chunk_index,
+                    format!("{}{}{}", job.leading, translated, job.trailing),
+                ))
+            }
+        })
+        .buffer_unordered(4)
+        .try_collect()
+        .await?;
+    for (text_index, chunk_index, value) in results {
+        outputs[text_index][chunk_index] = Some(value);
+    }
+    Ok(outputs
+        .into_iter()
+        .map(|chunks| chunks.into_iter().flatten().collect())
+        .collect())
 }
 
 fn chat_url(base: &str) -> String {
@@ -1099,6 +1707,69 @@ pub async fn test_llm(
     }
 }
 
+/// 免费翻译链路：关闭代理时 Google 在国内直连不可达，直接优先走可直连的 MyMemory，
+/// 避免每批都先等一次 Google 超时；开启代理时仍优先 Google（整批请求更快）。
+async fn translate_free(
+    client: &reqwest::Client,
+    cfg: &Config,
+    texts: &[String],
+    errors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    if let Some(result) = translate_official(client, cfg, texts, errors).await {
+        return Some(result);
+    }
+    let google_first = crate::http::proxy_configured() && !google_in_cooldown();
+    if google_first {
+        match translate_google(client, texts).await {
+            Ok(result) => {
+                clear_google_down();
+                return Some(result);
+            }
+            Err(_error) => {
+                mark_google_down();
+                #[cfg(debug_assertions)]
+                eprintln!("[translate] Google 免费接口失败：{_error}");
+                errors.push("Google 免费接口不可用".to_string());
+            }
+        }
+    }
+    if mymemory_in_cooldown() {
+        errors.push("MyMemory 免费额度已用完".to_string());
+    } else {
+        match translate_mymemory(client, &cfg.translate_mymemory_email, texts).await {
+            Ok(result) => {
+                clear_mymemory_cooldown();
+                return Some(result);
+            }
+            Err(error) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[translate] MyMemory 翻译失败：{error}");
+                if error.to_string() == MYMEMORY_QUOTA_ERROR {
+                    mark_mymemory_quota();
+                    errors.push("MyMemory 免费额度已用完".to_string());
+                } else {
+                    errors.push("MyMemory 免费接口不可用".to_string());
+                }
+            }
+        }
+    }
+    if !google_first && !google_in_cooldown() {
+        match translate_google(client, texts).await {
+            Ok(result) => {
+                clear_google_down();
+                return Some(result);
+            }
+            Err(_error) => {
+                mark_google_down();
+                #[cfg(debug_assertions)]
+                eprintln!("[translate] Google 免费接口失败：{_error}");
+                errors.push("Google 免费接口不可用".to_string());
+            }
+        }
+    }
+    None
+}
+
 async fn translate_batch(
     client: &reqwest::Client,
     cfg: &Config,
@@ -1111,41 +1782,49 @@ async fn translate_batch(
         if !prefer_free {
             match translate_llm(client, target, texts).await {
                 Ok(result) => return Ok(result),
-                Err(error) => {
+                Err(_error) => {
                     #[cfg(debug_assertions)]
-                    eprintln!("[translate] LLM 翻译失败，回退免费接口：{error}");
-                    errors.push(format!("LLM：{error}"));
+                    eprintln!("[translate] LLM 翻译失败，回退免费接口：{_error}");
+                    errors.push("大模型翻译失败".to_string());
                 }
             }
         }
     }
-    match translate_google(client, texts).await {
-        Ok(result) => return Ok(result),
-        Err(error) => {
-            #[cfg(debug_assertions)]
-            eprintln!("[translate] 免费翻译接口失败：{error}");
-            errors.push(format!("免费接口：{error}"));
-        }
+    if let Some(result) = translate_free(client, cfg, texts, &mut errors).await {
+        return Ok(result);
     }
     if let Some(target) = &target {
         if prefer_free {
             match translate_llm(client, target, texts).await {
                 Ok(result) => return Ok(result),
-                Err(error) => {
+                Err(_error) => {
                     #[cfg(debug_assertions)]
-                    eprintln!("[translate] LLM 翻译失败：{error}");
-                    errors.push(format!("LLM：{error}"));
+                    eprintln!("[translate] LLM 翻译失败：{_error}");
+                    errors.push("大模型翻译失败".to_string());
                 }
             }
         }
     }
-    match translate_mymemory(client, texts).await {
-        Ok(result) => Ok(result),
-        Err(error) => {
-            errors.push(format!("MyMemory：{error}"));
-            Err(anyhow!("翻译服务暂不可用：{}", errors.join("；")))
+    if errors.iter().any(|item| item.contains("额度已用完")) {
+        if errors.iter().any(|item| item.contains("大模型")) {
+            return Err(anyhow!("大模型与免费翻译均不可用，请检查 AI 配置或开启代理后重试"));
         }
+        if cfg.translate_mymemory_email.trim().is_empty() {
+            return Err(anyhow!(
+                "免费翻译额度已用完，可在「设置 → AI 功能」填写 MyMemory 邮箱提升额度，或开启代理 / 配置大模型"
+            ));
+        }
+        return Err(anyhow!(
+            "免费翻译额度已用完，请开启代理后重试，或在「设置 → AI 功能」中配置大模型"
+        ));
     }
+    if errors.is_empty() {
+        return Err(anyhow!("翻译服务暂不可用"));
+    }
+    Err(anyhow!(
+        "翻译服务暂不可用（{}），可尝试开启代理或配置大模型",
+        errors.join("、")
+    ))
 }
 
 async fn translate_pieces<F>(
@@ -1224,15 +1903,33 @@ fn translation_backend(cfg: &Config) -> String {
     } else {
         "llm-first"
     };
+    let official = match cfg.translate_official.trim().to_ascii_lowercase().as_str() {
+        "baidu" => format!(
+            "baidu:{}:{}",
+            cfg.translate_baidu_app_id.trim(),
+            cfg.translate_baidu_secret.trim()
+        ),
+        "tencent" => format!(
+            "tencent:{}:{}",
+            cfg.translate_tencent_secret_id.trim(),
+            cfg.translate_tencent_secret_key.trim()
+        ),
+        "xunfei" => format!(
+            "xunfei:{}:{}",
+            cfg.translate_xunfei_app_id.trim(),
+            cfg.translate_xunfei_api_key.trim()
+        ),
+        _ => "auto".to_string(),
+    };
     match llm_target(cfg) {
         Some(target) => format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|official:{official}",
             cfg.ai_provider.trim(),
             target.base.to_ascii_lowercase(),
             target.model,
             priority
         ),
-        None => format!("free|{priority}"),
+        None => format!("free|{priority}|official:{official}"),
     }
 }
 
@@ -1352,9 +2049,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_model_ids, content_key, is_chat_model_id, is_local_url, llm_target, models_url,
-        parse_google_response, split_html, split_markdown, split_text_chunks, split_ws,
-        strip_code_fence, translation_backend, Piece,
+        collect_model_ids, content_key, hex_lower, hmac_sha256, is_chat_model_id, is_local_url,
+        llm_target, models_url, parse_google_response, split_html, split_markdown,
+        split_text_chunks, split_ws, strip_code_fence, translation_backend, utc_rfc1123, utc_ymd,
+        Piece,
     };
     use crate::config::{AiProviderConfig, Config};
     use serde_json::json;
@@ -1531,6 +2229,21 @@ mod tests {
         assert_ne!(
             key_a,
             content_key("markdown", &translation_backend(&free_first), "hello")
+        );
+    }
+
+    #[test]
+    fn official_translation_signing_helpers_match_reference_vectors() {
+        // UTC 日期 / RFC1123 时间戳（TLS 证书与讯飞签名都会用到）
+        assert_eq!(utc_ymd(0), "1970-01-01");
+        assert_eq!(utc_ymd(1_700_000_000), "2023-11-14");
+        assert_eq!(utc_rfc1123(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(utc_rfc1123(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT");
+        // RFC 4231 Test Case 2
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex_lower(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
 }

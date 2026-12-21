@@ -2396,6 +2396,15 @@ async fn ensure_pack_loader(
                 if progress.is_cancelled() {
                     Err(error)
                 } else {
+                    // Cleanroom 分支跳过了 ensure_vanilla，退回原版前必须把原版补上；
+                    // 否则实例继承一个不存在的版本，自包含合并与启动都会失败
+                    ensure_vanilla(app, client, cfg, game_version, progress.clone())
+                        .await
+                        .map_err(|vanilla| {
+                            anyhow!(
+                                "Cleanroom 安装失败（{error}），原版 {game_version} 也未能安装：{vanilla}"
+                            )
+                        })?;
                     Ok((
                         game_version.to_string(),
                         None,

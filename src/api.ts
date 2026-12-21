@@ -353,6 +353,17 @@ export interface Config {
   translate_model: string;
   /// 翻译优先级：model 优先大模型 / free 优先免费接口
   translate_priority: string;
+  /// 可选：MyMemory 邮箱，填写后免费额度从约 5000 提升到 50000 字符/天
+  translate_mymemory_email: string;
+  /// 可选：官方免费额度翻译接口："" / baidu / tencent / xunfei
+  translate_official: string;
+  translate_baidu_app_id: string;
+  translate_baidu_secret: string;
+  translate_tencent_secret_id: string;
+  translate_tencent_secret_key: string;
+  translate_xunfei_app_id: string;
+  translate_xunfei_api_key: string;
+  translate_xunfei_api_secret: string;
   /// 当前选中的 AI 服务商 id
   ai_provider: string;
   /// AI 服务商配置列表

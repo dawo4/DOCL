@@ -381,21 +381,13 @@ fn prune_cache(dir: &Path, keep: &Path, max_bytes: u64) {
     }
 }
 
-/// 下载图片并返回 data URL。命中缓存时不再发起网络请求。
-pub async fn fetch_image(raw_url: &str) -> Result<String> {
-    let mut current = validate_image_url(raw_url)?;
-    let dir = cache_dir();
-    let path = dir.join(url_key(raw_url));
-    if let Some(data_url) = read_cached_image(&path) {
-        return Ok(data_url);
-    }
-    let _permit = fetch_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| anyhow!("图片下载队列不可用"))?;
-    let client = image_client();
+/// 从单个地址下载图片（手动跟随重定向并逐跳校验），返回原始字节。
+async fn download_image_bytes(
+    client: &reqwest::Client,
+    mut current: reqwest::Url,
+) -> Result<Vec<u8>> {
     let mut redirects = 0usize;
-    let bytes = loop {
+    loop {
         ensure_public_host(&current).await?;
         let response = client
             .get(current.clone())
@@ -454,12 +446,52 @@ pub async fn fetch_image(raw_url: &str) -> Result<String> {
         if bytes.is_empty() {
             bail!("图片内容为空");
         }
-        break bytes;
-    };
-    let mime = sniff_image_mime(&bytes).ok_or_else(|| anyhow!("不支持的图片格式"))?;
-    let _ = config::write_atomic(&path, &bytes);
-    prune_cache(&dir, &path, MAX_CACHE_BYTES);
-    Ok(encode_data_url(mime, &bytes))
+        return Ok(bytes);
+    }
+}
+
+/// 下载图片并返回 data URL。命中缓存时不再发起网络请求。
+pub async fn fetch_image(raw_url: &str) -> Result<String> {
+    validate_image_url(raw_url)?;
+    let dir = cache_dir();
+    let path = dir.join(url_key(raw_url));
+    if let Some(data_url) = read_cached_image(&path) {
+        return Ok(data_url);
+    }
+    let _permit = fetch_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("图片下载队列不可用"))?;
+    let client = image_client();
+    // 官方图片 CDN 失败时按下载层候选顺序尝试镜像（如 Modrinth / ForgeCDN）
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in crate::sources::candidates(raw_url, true) {
+        if !candidates.iter().any(|item| item == &candidate) {
+            candidates.push(candidate);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(raw_url.to_string());
+    }
+    let mut last_error: Option<anyhow::Error> = None;
+    for candidate in candidates {
+        let Ok(url) = validate_image_url(&candidate) else {
+            continue;
+        };
+        match download_image_bytes(&client, url).await {
+            Ok(bytes) => match sniff_image_mime(&bytes) {
+                Some(mime) => {
+                    let _ = config::write_atomic(&path, &bytes);
+                    prune_cache(&dir, &path, MAX_CACHE_BYTES);
+                    return Ok(encode_data_url(mime, &bytes));
+                }
+                // 镜像偶尔会把错误页当成 200 返回，继续尝试下一个候选
+                None => last_error = Some(anyhow!("不支持的图片格式")),
+            },
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("图片下载失败")))
 }
 
 #[cfg(test)]

@@ -172,6 +172,19 @@ pub fn category(url: &str) -> Category {
         || lower.contains("maven.quiltmc.org")
         || lower.contains("api.adoptium.net")
         || lower.contains("github.com/adoptium")
+        || lower.contains("github.com")
+        || lower.contains("githubusercontent.com")
+        // Cleanroom 安装包与依赖库
+        || lower.contains("repo.cleanroommc.com")
+        || lower.contains("nexus.jsdu.cn")
+        // Cleanroom 清单中的 Maven Central 依赖
+        || lower.contains("repo.maven.apache.org")
+        || lower.contains("repo1.maven.org")
+        || lower.contains("maven.aliyun.com")
+        // FTB 整合包文件 CDN
+        || lower.contains("files.feed-the-beast.com")
+        || lower.contains("cdn.feed-the-beast.com")
+        || lower.contains("dist.modpacks.ch")
     {
         return Category::Files;
     }
@@ -215,8 +228,10 @@ fn candidates_with(mode: Mode, url: &str, use_mirror: bool) -> Vec<String> {
             mirrors.push(cernet);
         }
     }
-    let rewritten = mirror::rewrite(url);
-    if rewritten != official {
+    for rewritten in mirror::mirrors(url) {
+        if rewritten == official {
+            continue;
+        }
         mirrors.push(rewritten.clone());
         // BMCLAPI 有两个域名：一个偶发 5xx / 超时时，另一个往往还能通
         if let Some(alternate) = bmclapi_alternate(&rewritten) {
@@ -328,6 +343,48 @@ mod tests {
         assert_eq!(
             list[0],
             "https://mirrors.cernet.edu.cn/bmclapi/net/minecraftforge/forge/x.jar"
+        );
+    }
+
+    /// 新增下载源：GitHub、Cleanroom 仓库、Maven Central、FTB CDN 都要有国内镜像候选
+    #[test]
+    fn new_download_hosts_get_mirrors() {
+        let github = candidates_with(
+            Mode::Auto,
+            "https://github.com/CleanroomMC/Cleanroom/releases/download/0.6.13-alpha/cleanroom-0.6.13-alpha-installer.jar",
+            true,
+        );
+        assert!(github[0].starts_with("https://gh-proxy.com/"));
+        assert!(github
+            .iter()
+            .any(|item| item.starts_with("https://github.com/CleanroomMC/")));
+
+        let cleanroom = candidates_with(
+            Mode::Auto,
+            "https://repo.cleanroommc.com/releases/com/cleanroommc/cleanmix/0.7.2/cleanmix-0.7.2.jar",
+            true,
+        );
+        assert_eq!(
+            cleanroom[0],
+            "https://nexus.jsdu.cn/repository/com/cleanroommc/cleanmix/0.7.2/cleanmix-0.7.2.jar"
+        );
+        assert!(cleanroom[1].starts_with("https://repo.cleanroommc.com/"));
+
+        let maven = candidates_with(
+            Mode::Auto,
+            "https://repo.maven.apache.org/maven2/org/ow2/asm/asm/9.8/asm-9.8.jar",
+            true,
+        );
+        assert!(maven[0].starts_with("https://maven.aliyun.com/repository/public/"));
+        assert!(maven[1].starts_with("https://repo.maven.apache.org/"));
+
+        assert_eq!(
+            category("https://files.feed-the-beast.com/blob/aa/x.jar"),
+            Category::Files
+        );
+        assert_eq!(
+            category("https://github.com/CleanroomMC/Cleanroom/releases.atom"),
+            Category::Files
         );
     }
 }

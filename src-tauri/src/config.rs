@@ -209,6 +209,29 @@ pub struct Config {
     /// 翻译优先级：model（优先 LLM）/ free（优先免费接口）
     #[serde(default = "default_translate_priority")]
     pub translate_priority: String,
+    /// 可选：MyMemory 免费接口联系邮箱，填写后匿名额度约 5000 字符/天提升到 50000 字符/天
+    #[serde(default)]
+    pub translate_mymemory_email: String,
+    /// 可选：官方免费额度翻译接口：""（不启用）/ baidu / tencent / xunfei
+    #[serde(default)]
+    pub translate_official: String,
+    /// 百度翻译开放平台 AppID / 密钥
+    #[serde(default)]
+    pub translate_baidu_app_id: String,
+    #[serde(default)]
+    pub translate_baidu_secret: String,
+    /// 腾讯云机器翻译 SecretId / SecretKey
+    #[serde(default)]
+    pub translate_tencent_secret_id: String,
+    #[serde(default)]
+    pub translate_tencent_secret_key: String,
+    /// 讯飞机器翻译 AppID / APIKey / APISecret
+    #[serde(default)]
+    pub translate_xunfei_app_id: String,
+    #[serde(default)]
+    pub translate_xunfei_api_key: String,
+    #[serde(default)]
+    pub translate_xunfei_api_secret: String,
     /// 当前选中的 AI 服务商 id
     #[serde(default)]
     pub ai_provider: String,
@@ -315,6 +338,15 @@ impl Default for Config {
             translate_api_key: String::new(),
             translate_model: String::new(),
             translate_priority: "model".into(),
+            translate_mymemory_email: String::new(),
+            translate_official: String::new(),
+            translate_baidu_app_id: String::new(),
+            translate_baidu_secret: String::new(),
+            translate_tencent_secret_id: String::new(),
+            translate_tencent_secret_key: String::new(),
+            translate_xunfei_app_id: String::new(),
+            translate_xunfei_api_key: String::new(),
+            translate_xunfei_api_secret: String::new(),
             ai_provider: String::new(),
             ai_providers: Vec::new(),
             remember_window: true,
@@ -477,16 +509,24 @@ fn unprotect_secret(value: &str) -> String {
     }
 }
 
-fn encrypt_secrets(cfg: &mut Config) -> Result<()> {
+pub(crate) fn encrypt_secrets(cfg: &mut Config) -> Result<()> {
     cfg.translate_api_key = protect_secret(&cfg.translate_api_key)?;
+    cfg.translate_baidu_secret = protect_secret(&cfg.translate_baidu_secret)?;
+    cfg.translate_tencent_secret_key = protect_secret(&cfg.translate_tencent_secret_key)?;
+    cfg.translate_xunfei_api_key = protect_secret(&cfg.translate_xunfei_api_key)?;
+    cfg.translate_xunfei_api_secret = protect_secret(&cfg.translate_xunfei_api_secret)?;
     for provider in &mut cfg.ai_providers {
         provider.api_key = protect_secret(&provider.api_key)?;
     }
     Ok(())
 }
 
-fn decrypt_secrets(cfg: &mut Config) {
+pub(crate) fn decrypt_secrets(cfg: &mut Config) {
     cfg.translate_api_key = unprotect_secret(&cfg.translate_api_key);
+    cfg.translate_baidu_secret = unprotect_secret(&cfg.translate_baidu_secret);
+    cfg.translate_tencent_secret_key = unprotect_secret(&cfg.translate_tencent_secret_key);
+    cfg.translate_xunfei_api_key = unprotect_secret(&cfg.translate_xunfei_api_key);
+    cfg.translate_xunfei_api_secret = unprotect_secret(&cfg.translate_xunfei_api_secret);
     for provider in &mut cfg.ai_providers {
         provider.api_key = unprotect_secret(&provider.api_key);
     }
@@ -770,6 +810,10 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.translate_api_key = "legacy-key".into();
+        cfg.translate_baidu_secret = "baidu-secret".into();
+        cfg.translate_tencent_secret_key = "tencent-secret".into();
+        cfg.translate_xunfei_api_key = "xunfei-key".into();
+        cfg.translate_xunfei_api_secret = "xunfei-secret".into();
         cfg.ai_providers = vec![AiProviderConfig {
             id: "deepseek".into(),
             api_key: "sk-provider".into(),
@@ -780,11 +824,19 @@ mod tests {
         {
             assert!(cfg.translate_api_key.starts_with(SECRET_PREFIX));
             assert!(cfg.ai_providers[0].api_key.starts_with(SECRET_PREFIX));
+            assert!(cfg.translate_baidu_secret.starts_with(SECRET_PREFIX));
+            assert!(cfg.translate_tencent_secret_key.starts_with(SECRET_PREFIX));
+            assert!(cfg.translate_xunfei_api_key.starts_with(SECRET_PREFIX));
+            assert!(cfg.translate_xunfei_api_secret.starts_with(SECRET_PREFIX));
             assert!(!cfg.translate_api_key.contains("legacy-key"));
             assert!(!cfg.ai_providers[0].api_key.contains("sk-provider"));
         }
         decrypt_secrets(&mut cfg);
         assert_eq!(cfg.translate_api_key, "legacy-key");
+        assert_eq!(cfg.translate_baidu_secret, "baidu-secret");
+        assert_eq!(cfg.translate_tencent_secret_key, "tencent-secret");
+        assert_eq!(cfg.translate_xunfei_api_key, "xunfei-key");
+        assert_eq!(cfg.translate_xunfei_api_secret, "xunfei-secret");
         assert_eq!(cfg.ai_providers[0].api_key, "sk-provider");
     }
 

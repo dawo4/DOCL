@@ -1,7 +1,10 @@
 //! FTB 模组整合包源：搜索、版本列表与一键导入。
 //!
-//! FTB 公开接口：<https://api.modpacks.ch/public>。
-//! 原生包数量不多（约 90 个），首次搜索时并发拉取详情并缓存到数据目录，
+//! FTB 公开接口已迁移到 <https://api.feed-the-beast.com/v1/modpacks/public>，
+//! 旧域名 api.modpacks.ch 返回的版本列表已停留在旧版本且拿不到更新日志与文件，
+//! 因此统一使用新接口（返回的下载地址包含 files.feed-the-beast.com 与
+//! edge.forgecdn.net，后者还会走 MCIM 镜像）。
+//! 原生包数量不多（约 100 个），首次搜索时并发拉取详情并缓存到数据目录，
 //! 之后按关键词 / 版本 / 加载器在本地筛选与分页，避免把搜索抖动传给源站。
 
 use crate::config::{self, Config};
@@ -22,7 +25,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 
-const BASE: &str = "https://api.modpacks.ch/public";
+const BASE: &str = "https://api.feed-the-beast.com/v1/modpacks/public";
 const PAGE_SIZE: usize = 20;
 const CACHE_FILE: &str = "ftb-packs.json";
 const CACHE_TTL_SECS: u64 = 6 * 3600;

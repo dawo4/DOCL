@@ -123,6 +123,15 @@ const form = reactive<Config>({
   translate_api_key: "",
   translate_model: "",
   translate_priority: "model",
+  translate_mymemory_email: "",
+  translate_official: "",
+  translate_baidu_app_id: "",
+  translate_baidu_secret: "",
+  translate_tencent_secret_id: "",
+  translate_tencent_secret_key: "",
+  translate_xunfei_app_id: "",
+  translate_xunfei_api_key: "",
+  translate_xunfei_api_secret: "",
   ai_provider: "",
   ai_providers: [],
   remember_window: true,
@@ -207,6 +216,15 @@ const autoSaveKeys: (keyof Config)[] = [
   "translate_api_key",
   "translate_model",
   "translate_priority",
+  "translate_mymemory_email",
+  "translate_official",
+  "translate_baidu_app_id",
+  "translate_baidu_secret",
+  "translate_tencent_secret_id",
+  "translate_tencent_secret_key",
+  "translate_xunfei_app_id",
+  "translate_xunfei_api_key",
+  "translate_xunfei_api_secret",
   "ai_provider",
   "ai_providers",
   "remember_window",
@@ -328,6 +346,13 @@ const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
 const translatePriorityOptions = [
   { value: "model", label: "优先大模型（失败回退免费）" },
   { value: "free", label: "优先免费接口（失败再用大模型）" },
+];
+
+const officialTranslateOptions = [
+  { value: "", label: "不使用（只走 Google / MyMemory）" },
+  { value: "baidu", label: "百度翻译开放平台" },
+  { value: "tencent", label: "腾讯云机器翻译" },
+  { value: "xunfei", label: "讯飞机器翻译" },
 ];
 
 /* ---------- AI 服务商与模型配置 ---------- */
@@ -3103,6 +3128,97 @@ async function removeJava(path: string, source: string) {
             </div>
           </div>
           <WoodSelect v-model="form.translate_priority" :options="translatePriorityOptions" />
+        </div>
+      </div>
+
+      <div class="ai-official">
+        <div class="ai-official__head">
+          <div class="ai-official__text">
+            <strong>官方免费额度翻译接口</strong>
+            <span class="muted small">
+              配置后优先于 Google / MyMemory 使用，额度更稳定；凭证只保存在本机配置中。未配置或调用失败会自动回退其它免费接口。
+            </span>
+          </div>
+          <div class="ai-official__select">
+            <WoodSelect v-model="form.translate_official" :options="officialTranslateOptions" />
+          </div>
+        </div>
+        <div v-if="form.translate_official === 'baidu'" class="ai-official__fields">
+          <label class="ai-official__field">
+            <span>AppID</span>
+            <WoodInput v-model="form.translate_baidu_app_id" mono placeholder="百度翻译 AppID" />
+          </label>
+          <label class="ai-official__field">
+            <span>密钥</span>
+            <WoodInput
+              v-model="form.translate_baidu_secret"
+              type="password"
+              mono
+              placeholder="百度翻译密钥"
+            />
+          </label>
+          <p class="muted small ai-official__hint">
+            在百度翻译开放平台申请「通用文本翻译」：个人开发者有免费字符额度（认证后更高），QPS 受限或调用失败会自动回退其它免费接口。
+          </p>
+        </div>
+        <div v-else-if="form.translate_official === 'tencent'" class="ai-official__fields">
+          <label class="ai-official__field">
+            <span>SecretId</span>
+            <WoodInput
+              v-model="form.translate_tencent_secret_id"
+              mono
+              placeholder="腾讯云 SecretId"
+            />
+          </label>
+          <label class="ai-official__field">
+            <span>SecretKey</span>
+            <WoodInput
+              v-model="form.translate_tencent_secret_key"
+              type="password"
+              mono
+              placeholder="腾讯云 SecretKey"
+            />
+          </label>
+          <p class="muted small ai-official__hint">
+            在腾讯云控制台开通「机器翻译 TMT」，使用 API 密钥管理里的 SecretId / SecretKey；免费额度以腾讯云当前活动为准。
+          </p>
+        </div>
+        <div v-else-if="form.translate_official === 'xunfei'" class="ai-official__fields">
+          <label class="ai-official__field">
+            <span>AppID</span>
+            <WoodInput v-model="form.translate_xunfei_app_id" mono placeholder="讯飞 AppID" />
+          </label>
+          <label class="ai-official__field">
+            <span>APIKey</span>
+            <WoodInput v-model="form.translate_xunfei_api_key" mono placeholder="讯飞 APIKey" />
+          </label>
+          <label class="ai-official__field">
+            <span>APISecret</span>
+            <WoodInput
+              v-model="form.translate_xunfei_api_secret"
+              type="password"
+              mono
+              placeholder="讯飞 APISecret"
+            />
+          </label>
+          <p class="muted small ai-official__hint">
+            在讯飞开放平台开通「机器翻译」后，在控制台获取 AppID、APIKey 与 APISecret；单次请求文本有限长，会自动分段翻译。
+          </p>
+        </div>
+      </div>
+
+      <div class="ai-free-bar">
+        <div class="ai-free-bar__text">
+          <strong>免费翻译额度</strong>
+          <span class="muted small">
+            未开启代理时走可直连的 MyMemory：匿名约 5000 字符/天；填写邮箱可提升到 50000 字符/天（可选，仅传给 MyMemory）。开启系统代理时优先使用 Google 免费接口。
+          </span>
+        </div>
+        <div class="ai-free-bar__input">
+          <WoodInput
+            v-model="form.translate_mymemory_email"
+            placeholder="MyMemory 邮箱（可选）"
+          />
         </div>
       </div>
 
@@ -5968,6 +6084,99 @@ async function removeJava(path: string, source: string) {
   width: 100%;
 }
 
+.ai-official {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ai-official__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.ai-official__text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ai-official__text strong {
+  font-size: var(--text-sm);
+}
+
+.ai-official__text span {
+  line-height: 1.45;
+}
+
+.ai-official__select {
+  flex: 0 0 230px;
+  min-width: 0;
+}
+
+.ai-official__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.ai-official__field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ai-official__field > span {
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+
+.ai-official__hint {
+  grid-column: 1 / -1;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.ai-free-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ai-free-bar__text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ai-free-bar__text strong {
+  font-size: var(--text-sm);
+}
+
+.ai-free-bar__text span {
+  line-height: 1.45;
+}
+
+.ai-free-bar__input {
+  flex: 0 0 220px;
+  min-width: 0;
+}
+
 .ai-workspace {
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
@@ -6519,6 +6728,28 @@ async function removeJava(path: string, source: string) {
 @media (max-width: 720px) {
   .ai-overview {
     grid-template-columns: 1fr;
+  }
+
+  .ai-official__head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ai-official__select {
+    flex: none;
+  }
+
+  .ai-official__fields {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-free-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ai-free-bar__input {
+    flex: none;
   }
 
   .ai-meta-strip {
