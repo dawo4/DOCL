@@ -25,6 +25,7 @@ mod java;
 mod lan;
 mod lang;
 mod launcher_layout;
+mod launcherimport;
 mod launch;
 mod linkdl;
 mod littleskin;
@@ -72,7 +73,6 @@ pub struct AppState {
     /// 正在跑的任务：job id → 进度对象，允许同时存在多个下载任务
     pub progress: Mutex<HashMap<String, Arc<download::ProgressState>>>,
     pub manifest: Mutex<Option<models::VersionManifest>>,
-    pub child_pid: Mutex<Option<u32>>,
     pub accounts: Mutex<Vec<auth::Account>>,
     /// 第三方登录时等待用户选择角色的临时会话
     pub authlib_pending: Mutex<Option<authlib::PendingLogin>>,
@@ -134,13 +134,15 @@ pub fn run() {
     // 记录启动次数：关于页的赞助提示按次数温和出现，不影响任何功能
     support::record_launch();
 
+    // 背景图与毛玻璃互斥：启动时提前算好是否需要恢复毛玻璃
+    let startup_vibrancy = cfg.window_vibrancy && !cfg.low_memory && !cfg.has_background();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let window = app.get_webview_window("main");
-            // 按配置恢复毛玻璃；失败静默跳过，设置页开关可以重试
-            if cfg.window_vibrancy && !cfg.low_memory {
+            // 按配置恢复毛玻璃；背景图与毛玻璃互斥，失败静默跳过，设置页开关可以重试
+            if startup_vibrancy {
                 if let Some(window) = &window {
                     if let Err(e) = vibrancy::enable(window) {
                         eprintln!("vibrancy: {e}");
@@ -187,7 +189,6 @@ pub fn run() {
             client: http::client(),
             progress: Mutex::new(HashMap::new()),
             manifest: Mutex::new(None),
-            child_pid: Mutex::new(None),
             accounts: Mutex::new(accounts),
             authlib_pending: Mutex::new(None),
         })
@@ -206,6 +207,9 @@ pub fn run() {
             commands::app_portable,
             commands::pcl_import_preview,
             commands::pcl_import_apply,
+            commands::launcher_import_default,
+            commands::launcher_import_preview,
+            commands::launcher_import_apply,
             commands::hmcl_import_preview,
             commands::hmcl_import_apply,
             commands::update_check,
@@ -240,7 +244,9 @@ pub fn run() {
             commands::support_dismiss,
             commands::support_confirm,
             commands::sponsors_list,
+            commands::crash_rule_ignored,
             commands::feedback_prepare,
+            commands::diagnostic_export,
             commands::reinstall_loader,
             commands::update_loader,
             commands::update_game_version,
@@ -249,6 +255,8 @@ pub fn run() {
             commands::instance_info,
             commands::instance_metas,
             commands::instance_save_meta,
+            commands::instance_rename,
+            commands::instance_clone,
             commands::instance_set_icon,
             commands::instance_set_icon_image,
             commands::instance_icon_image,
@@ -261,6 +269,9 @@ pub fn run() {
             commands::instance_config_tree,
             commands::instance_read_text,
             commands::instance_write_text,
+            commands::instance_config_backups,
+            commands::instance_restore_config_backup,
+            commands::instance_delete_config_backup,
             commands::instance_import_files,
             commands::schematics_list,
             commands::schematics_mkdir,
@@ -408,6 +419,7 @@ pub fn run() {
             commands::room_mod_check,
             commands::server_versions,
             commands::server_status,
+            commands::public_ip_lookup,
             commands::server_start,
             commands::server_pack_import,
             commands::server_pack_remove,
@@ -419,6 +431,7 @@ pub fn run() {
             commands::server_backup_delete,
             commands::server_restore_backup,
             commands::server_mod_check,
+            commands::server_mod_sync,
             commands::server_plugins,
             commands::server_plugin_toggle,
             commands::server_plugin_remove,

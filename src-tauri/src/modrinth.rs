@@ -381,6 +381,98 @@ pub async fn hash_match(client: &reqwest::Client, hash: &str) -> Option<HashMatc
     Some(match_from_version(version))
 }
 
+/// 按文件名反查 Modrinth 版本：损坏的 jar 哈希已变，按文件名回退匹配。
+/// 用去掉版本号与加载器词的名称搜索，再在候选项目的版本里找同名主文件。
+pub async fn filename_match(
+    client: &reqwest::Client,
+    file_name: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+) -> Option<HashMatch> {
+    let target = file_name.trim().to_ascii_lowercase();
+    if !target.ends_with(".jar") || target.len() <= 4 {
+        return None;
+    }
+    let stem = target.trim_end_matches(".jar");
+    let tokens: Vec<&str> = stem
+        .split(|ch: char| matches!(ch, '-' | '_' | ' ' | '.' | '+'))
+        .filter(|token| {
+            !token.is_empty()
+                && !token.chars().any(|ch| ch.is_ascii_digit())
+                && !matches!(
+                    *token,
+                    "forge" | "fabric" | "neoforge" | "quilt" | "mc" | "mod" | "release" | "beta"
+                )
+        })
+        .collect();
+    let query = if tokens.is_empty() {
+        stem.to_string()
+    } else {
+        tokens.join(" ")
+    };
+    let found = search(client, "mod", &query, game_version, loader, None, 0, 5, 0)
+        .await
+        .ok()?;
+    for item in found.items {
+        // 搜索结果按相关度排序，仍要求项目名 / slug 至少命中一个文件名关键词，避免同名文件来自无关项目
+        let title = item.name.to_lowercase();
+        let slug = item.slug.to_lowercase();
+        let relevant = tokens.is_empty()
+            || tokens
+                .iter()
+                .any(|token| title.contains(token) || slug.contains(token));
+        if !relevant {
+            continue;
+        }
+        let path = format!("/project/{}/version", clean(&item.id));
+        let Ok(versions) = get_api::<Vec<MrVersion>>(client, &path).await else {
+            continue;
+        };
+        for version in versions {
+            // 同名文件还必须是当前游戏版本与加载器可用的版本，不能拿不兼容的旧版本顶替
+            let loader_ok = loader
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|tag| {
+                    version
+                        .loaders
+                        .iter()
+                        .any(|item| item.trim().eq_ignore_ascii_case(tag))
+                })
+                .unwrap_or(true);
+            let game_ok = game_version
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|game| {
+                    version.game_versions.is_empty()
+                        || version
+                            .game_versions
+                            .iter()
+                            .any(|item| item.trim().eq_ignore_ascii_case(game))
+                })
+                .unwrap_or(true);
+            if !loader_ok || !game_ok {
+                continue;
+            }
+            let Some(file) = version.files.iter().find(|file| {
+                file.filename.eq_ignore_ascii_case(&target) && !file.url.trim().is_empty()
+            }) else {
+                continue;
+            };
+            return Some(HashMatch {
+                project_id: version.project_id.clone(),
+                version_id: version.id.clone(),
+                version_number: version.version_number.clone(),
+                date_published: version.date_published.clone(),
+                download_url: file.url.clone(),
+                file_name: file.filename.clone(),
+                sha1: file.hashes.sha1.to_ascii_lowercase(),
+            });
+        }
+    }
+    None
+}
+
 fn json_array(items: &[String]) -> String {
     let list: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
     format!("[{}]", list.join(","))

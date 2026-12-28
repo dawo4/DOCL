@@ -1,6 +1,6 @@
 {
-  "version": "1.8.1",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.1/DOCL_1.8.1_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.1/DOCL_1.8.1_portable.zip",
-  "notes": "模组 / 资源 / 整合包详情页全面增强：新增简介正文、更新日志、图库灯箱、作者角色、标签、相关链接与 MC 百科，正文图片支持代理与懒加载，外链统一由系统浏览器打开；新增「AI 功能」设置页，详情页简介与更新日志可自动汉化并支持中文 / 原文切换，可配置大模型、免费接口、MyMemory 邮箱或百度 / 腾讯云 / 讯飞官方免费额度接口，支持一键获取模型与连接测试。下载新增 FTB 整合包来源（迁移到 FTB 新接口）、模组加载器筛选与页码分页；新增磁盘占用统计、Mod 勾选更新、服务端插件一键更新、控制台历史与高亮、旧版 .schematic 染色变体。修复整合包多地址备用下载、Cleanroom 整合包识别与安装失败、详情空字段解析、图片加载与跳转、搜索分页竞态、便携版磁盘占用重复统计等问题，为 Cleanroom / FTB 等新增下载源补齐国内镜像，并加固 API 密钥 DPAPI 加密存储、配置原子写入、CSP 与图片代理 DNS 重绑定防护。"
+  "version": "1.8.2",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.2/DOCL_1.8.2_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.2/DOCL_1.8.2_portable.zip",
+  "notes": "启动台右侧升级为可自定义的组件栏：支持新闻、下载、账号、便签、陶瓦联机、最近服务器、游玩统计、收藏夹、最近实例、运行环境与日志组件，内联编辑可拖拽排序、调整尺寸（含动态「占满整栏」）、开关与恢复默认；新增启动台简洁模式与半透明毛玻璃启动卡片。实例管理新增重命名目录、复制实例与配置文件保存前自动备份，设置页支持从 CurseForge App 与 Prism / MultiMC 接管；联机新增 Quilt 服务端、局域网多地址与公网地址查询、服务端 Mod 勾选同步、控制台筛选与复制；Mod 检查支持一键禁用重复 / 冲突文件。新增页面按需加载、损坏 Mod 重新下载与 Embeddium / Indium 自动修复、反馈诊断包导出，全面更新 Minecraft 风格主题与内置底图并新增圣诞主题；修复显卡驱动崩溃误报，新增缺失 Mod 内容规则，同时加固配置原子写入、启动会话互斥与日志脱敏。"
 }

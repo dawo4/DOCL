@@ -3,12 +3,15 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { openFolder } from "../api";
 import AppIcon from "../components/AppIcon.vue";
 import IconButton from "../components/IconButton.vue";
-import NewsPanel from "../components/NewsPanel.vue";
+import HomeWidgets from "../components/home/HomeWidgets.vue";
+import WoodButton from "../components/WoodButton.vue";
+import { beginEdit, cancelEdit, homeWidgetsEdit, resetDraft, saveEdit } from "../homeWidgetsEdit";
 import PlayerAvatar from "../components/PlayerAvatar.vue";
 import SkinHead from "../components/SkinHead.vue";
 import {
   launchVersion,
   openInstance,
+  saveConfig,
   selectedAccount,
   selectedVersion,
   selectVersion,
@@ -22,6 +25,20 @@ const account = selectedAccount;
 
 const pickerOpen = ref(false);
 const pickerRoot = ref<HTMLElement | null>(null);
+
+/// 启动台简洁模式：隐藏顶部栏、动态流和次要信息，只保留启动所需内容
+const simple = computed(() => !!store.config?.home_simple);
+const simpleBusy = ref(false);
+
+async function toggleSimple() {
+  if (!store.config || simpleBusy.value) return;
+  simpleBusy.value = true;
+  try {
+    await saveConfig({ home_simple: !simple.value });
+  } finally {
+    simpleBusy.value = false;
+  }
+}
 
 const isInstalling = computed(
   () => !!store.installingId && store.installingId === version.value?.id
@@ -48,12 +65,6 @@ const javaLabel = computed(() => {
 const allocatedGb = computed(() => {
   const mb = store.config?.memory_mb ?? 0;
   return mb ? (mb / 1024).toFixed(1) : "—";
-});
-
-const statusLabel = computed(() => {
-  if (store.gameRunning) return "游戏运行中";
-  if (store.installingId) return `正在安装 ${store.installingId}`;
-  return version.value ? "已就绪" : "未安装版本";
 });
 
 const accountType = computed(() => {
@@ -88,23 +99,61 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 </script>
 
 <template>
-  <div class="home">
+  <div class="home" :class="{ 'home--simple': simple }">
     <div class="home__inner">
-      <div class="home__top">
+      <div v-if="!simple" class="home__top">
         <div class="home__heading">
           <span class="home__title">启动台</span>
           <span class="home__sub">
             {{ version ? `${version.id} · ${kindLabel(version.kind)}` : "还没有可用版本" }}
           </span>
         </div>
-        <span class="home__state" :class="{ 'home__state--busy': store.gameRunning }">
-          <span class="home__dot" />
-          {{ statusLabel }}
-        </span>
+        <div class="home__side-head">
+          <template v-if="!homeWidgetsEdit.editing">
+            <span class="section-title">组件栏</span>
+            <IconButton icon="settings" label="编辑组件栏" :size="28" @click="beginEdit" />
+          </template>
+          <template v-else>
+            <span class="section-title">编辑组件栏</span>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="homeWidgetsEdit.saving"
+              @click="cancelEdit"
+            >
+              取消
+            </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="homeWidgetsEdit.saving"
+              @click="resetDraft"
+            >
+              恢复默认
+            </WoodButton>
+            <WoodButton
+              variant="primary"
+              size="sm"
+              :disabled="homeWidgetsEdit.saving"
+              @click="saveEdit"
+            >
+              {{ homeWidgetsEdit.saving ? "保存中…" : "完成" }}
+            </WoodButton>
+          </template>
+        </div>
       </div>
 
       <div class="home__grid">
         <section class="cover" aria-label="当前版本">
+          <IconButton
+            class="cover__mode"
+            :icon="simple ? 'maximize' : 'minimize'"
+            :label="simple ? '切换为完整模式' : '切换为简洁模式'"
+            variant="soft"
+            :size="32"
+            :disabled="simpleBusy || !store.config"
+            @click="toggleSimple"
+          />
           <div class="cover__art">
             <div class="cover__figure">
               <SkinHead
@@ -119,10 +168,10 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
             <strong class="cover__name">
               {{ version ? versionLabel : "空白存档" }}
             </strong>
-            <span class="cover__id mono">
+            <span v-if="!simple" class="cover__id mono">
               {{ version ? version.id : "去下载页装一个版本" }}
             </span>
-            <span class="cover__facts mono">
+            <span v-if="!simple" class="cover__facts mono">
               {{ allocatedGb }} GB 内存 · {{ javaLabel }} · {{ store.installed.length }} 个版本
             </span>
           </div>
@@ -193,7 +242,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
             />
           </div>
 
-          <div class="cover__foot">
+          <div v-if="!simple" class="cover__foot">
             <button class="account" @click="store.page = 'accounts'">
               <PlayerAvatar :account="account" :size="26" :radius="7" />
               <span class="account__text">
@@ -210,8 +259,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
           </div>
         </section>
 
-        <section class="feed" aria-label="动态">
-          <NewsPanel />
+        <section v-if="!simple" class="feed" aria-label="组件栏">
+          <HomeWidgets />
         </section>
       </div>
     </div>
@@ -241,9 +290,18 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 
 .home__top {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-6);
+  flex-shrink: 0;
+}
+
+.home__side-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-3);
   flex-shrink: 0;
 }
 
@@ -271,32 +329,6 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   white-space: nowrap;
 }
 
-.home__state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  font-size: var(--text-sm);
-  color: var(--ink-soft);
-  background: rgba(255, 255, 255, 0.03);
-  flex-shrink: 0;
-}
-
-.home__dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 0;
-  background: var(--moss-bright);
-  box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.55);
-}
-
-.home__state--busy .home__dot {
-  background: var(--amber);
-  box-shadow: 0 0 8px rgba(201, 162, 106, 0.6);
-}
-
 .home__grid {
   display: grid;
   grid-template-columns: 362px minmax(0, 1fr);
@@ -307,21 +339,50 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 
 /* ---------- 左栏：当前版本 ---------- */
 .cover {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   min-height: 0;
   padding: var(--space-6);
-  /* 启动台主卡：和按键同源的 2px 浮雕外框 */
-  border: 2px solid var(--frame);
-  border-top-color: color-mix(in srgb, var(--frame) 66%, #fff);
-  border-left-color: color-mix(in srgb, var(--frame) 66%, #fff);
-  border-right-color: color-mix(in srgb, var(--frame) 74%, #000);
-  border-bottom-color: color-mix(in srgb, var(--frame) 74%, #000);
+  /* 半透明毛玻璃主卡：沿用主题的玻璃色、模糊与透明度 */
+  border: 1px solid color-mix(in srgb, var(--frame) 42%, rgba(var(--glass-rgb), 0.55));
   border-radius: var(--radius);
-  background: linear-gradient(180deg, var(--panel-2), var(--panel));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--panel) 46%, #fff);
+  background: linear-gradient(
+    155deg,
+    rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) + 0.12)),
+    rgba(var(--glass-rgb), var(--glass-alpha, 0.62)) 55%,
+    rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) - 0.04))
+  );
+  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.25);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.12),
+    0 18px 42px rgba(36, 24, 12, 0.24);
   overflow: hidden;
+  /* 卡片内控件沿用同一组玻璃参数，随磨砂透明度一起变化 */
+  --cover-control-bg: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.72));
+  --cover-control-hover: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.92));
+  --cover-control-border: color-mix(in srgb, var(--line) 70%, rgba(var(--glass-rgb), 0.45));
+}
+
+/* 卡片里的 soft 图标按钮（版本设置、简洁模式切换）也跟随玻璃透明度 */
+.cover :deep(.icon-btn--soft) {
+  --face: var(--cover-control-bg);
+  background: var(--face);
+}
+
+.cover :deep(.icon-btn--soft:hover:not(:disabled)) {
+  --face: var(--cover-control-hover);
+  background: var(--face);
+}
+
+.cover__mode {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
 }
 
 .cover__art {
@@ -452,9 +513,9 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   width: 100%;
   height: 38px;
   padding: 0 11px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--cover-control-border);
   border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--cover-control-bg);
   color: var(--ink-soft);
   cursor: pointer;
   transition:
@@ -464,7 +525,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 
 .vpick__trigger:hover {
   border-color: var(--line-strong);
-  background: rgba(255, 255, 255, 0.055);
+  background: var(--cover-control-hover);
 }
 
 .vpick__text {
@@ -626,33 +687,51 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   flex-shrink: 0;
 }
 
-/* ---------- 右栏：动态 ---------- */
+/* ---------- 右栏：组件栏 ---------- */
 .feed {
   display: flex;
   min-height: 0;
   overflow: hidden;
 }
 
-.feed :deep(.news) {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  margin: 0;
-  padding: 14px 16px;
-  border: 2px solid var(--frame);
-  border-top-color: color-mix(in srgb, var(--frame) 66%, #fff);
-  border-left-color: color-mix(in srgb, var(--frame) 66%, #fff);
-  border-right-color: color-mix(in srgb, var(--frame) 74%, #000);
-  border-bottom-color: color-mix(in srgb, var(--frame) 74%, #000);
-  border-radius: var(--radius);
-  background: var(--panel);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--panel) 46%, #fff);
-  overflow: hidden;
+/* ---------- 简洁模式 ---------- */
+.home--simple .home__inner {
+  max-width: 520px;
 }
 
-.feed :deep(.news__body) {
+.home--simple .home__grid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.home--simple .cover {
+  width: 100%;
+  max-width: 440px;
+}
+
+.home--simple .cover__art {
+  flex: 0 0 168px;
+  height: 168px;
   min-height: 0;
+}
+
+.home--simple .cover__meta {
+  align-items: center;
+  text-align: center;
+}
+
+/* 低内存模式不启用毛玻璃，主卡与内部控件一起回退为实心配色，保证文字可读 */
+:global(.low-memory) .cover {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  --cover-control-bg: var(--panel-2);
+  --cover-control-hover: var(--hover);
+  --cover-control-border: var(--line);
+}
+
+:global(:root[data-contrast="high"]) .cover {
+  border-color: var(--line-strong);
+  --cover-control-border: var(--line-strong);
 }
 
 /* ---------- 响应式 ---------- */
@@ -663,6 +742,74 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 
   .home__grid {
     grid-template-columns: 320px minmax(0, 1fr);
+  }
+}
+
+/* 窄窗口：左卡与组件栏上下排列，整页滚动，避免右侧被压成细条 */
+@media (max-width: 760px) {
+  .home {
+    padding: 14px 14px 16px;
+    overflow-y: auto;
+  }
+
+  .home__inner {
+    height: auto;
+    min-height: 100%;
+    gap: var(--space-4);
+  }
+
+  .home__top {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  .home__heading {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .home__grid {
+    grid-template-columns: minmax(0, 1fr);
+    flex: none;
+    gap: var(--space-4);
+  }
+
+  .cover {
+    width: 100%;
+    max-width: 460px;
+    margin: 0 auto;
+  }
+
+  .feed {
+    overflow: visible;
+  }
+
+  .home--simple .home__inner {
+    height: 100%;
+  }
+
+  .home--simple .home__grid {
+    flex: 1;
+  }
+}
+
+@media (max-width: 520px) {
+  .home {
+    padding: 12px 10px 14px;
+  }
+
+  .home__title {
+    font-size: var(--text-lg);
+  }
+
+  .cover {
+    padding: var(--space-5);
+  }
+
+  .cover__art {
+    flex-basis: 132px;
+    height: 132px;
   }
 }
 </style>

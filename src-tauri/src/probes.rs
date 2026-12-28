@@ -37,6 +37,12 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
         "https://bmclapi2.bangbang93.com/mc/game/version_manifest_v2.json",
     ),
     (
+        "bmclapi_alt",
+        "BMCLAPI 备用域名",
+        "mojang",
+        "https://bmclapi.bangbang93.com/mc/game/version_manifest_v2.json",
+    ),
+    (
         "forge_maven",
         "Forge Maven 官方",
         "mojang",
@@ -53,6 +59,36 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
         "CERNET 镜像",
         "mojang",
         "https://mirrors.cernet.edu.cn/bmclapi/net/minecraftforge/forge/maven-metadata.xml",
+    ),
+    (
+        "aliyun_maven",
+        "阿里云 Maven（Maven Central 镜像）",
+        "mirror",
+        "https://maven.aliyun.com/repository/public/org/ow2/asm/asm/9.8/asm-9.8.jar",
+    ),
+    (
+        "cleanroom_nexus",
+        "Cleanroom 镜像（jsdu Nexus）",
+        "mirror",
+        "https://nexus.jsdu.cn/repository/com/cleanroommc/cleanmix/0.7.2/cleanmix-0.7.2.jar",
+    ),
+    (
+        "github_ghproxy",
+        "GitHub 加速 · gh-proxy",
+        "mirror",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/dawo4/DOCL/main/update.json",
+    ),
+    (
+        "github_ghfast",
+        "GitHub 加速 · ghfast",
+        "mirror",
+        "https://ghfast.top/https://raw.githubusercontent.com/dawo4/DOCL/main/update.json",
+    ),
+    (
+        "github_ghproxy_net",
+        "GitHub 加速 · ghproxy.net",
+        "mirror",
+        "https://ghproxy.net/https://raw.githubusercontent.com/dawo4/DOCL/main/update.json",
     ),
     (
         "mcim_curseforge",

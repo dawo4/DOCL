@@ -1,21 +1,21 @@
 /* DOCL 设计系统：纸张、胡桃木、苔藓绿 */
 :root {
-  --paper: #f4ebdd;
-  --paper-2: #ece0cb;
-  --panel: #fffdf6;
-  --panel-2: #f9f0df;
-  --walnut: #6f4224;
-  --walnut-deep: #462812;
+  --paper: #f3e7d2;
+  --paper-2: #e9d8bb;
+  --panel: #fffaf0;
+  --panel-2: #f8ecd8;
+  --walnut: #6b4423;
+  --walnut-deep: #452a12;
   --walnut-light: #c08a55;
-  --moss: #5e7b49;
-  --moss-bright: #88a867;
-  --moss-soft: #e8eedf;
+  --moss: #5f8a4a;
+  --moss-bright: #86b366;
+  --moss-soft: #e7efdc;
   --amber: #d9a05b;
   --ink: #2b2118;
   --ink-soft: #665646;
   --muted: #96836d;
-  --line: #e4d5bb;
-  --line-strong: #cfba9b;
+  --line: #e2d0b2;
+  --line-strong: #ccb48f;
   --danger: #a34e36;
   --danger-soft: #f4e3dc;
 
@@ -30,9 +30,9 @@
   /* 大容器的外框色：浅色主题偏深灰、深色主题偏浅灰，和官方启动器的卡片描边一致 */
   --frame: color-mix(in srgb, var(--line-strong) 46%, var(--ink) 54%);
   --frame-soft: color-mix(in srgb, var(--frame) 62%, transparent);
-  --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 1px 2px rgba(80, 58, 32, 0.045);
-  --shadow-2: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 10px 22px rgba(80, 58, 32, 0.075);
-  --shadow-3: 0 1px 0 rgba(255, 255, 255, 0.75) inset, 0 16px 34px rgba(70, 48, 26, 0.1);
+  --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 1px 2px rgb(80 58 32 / calc(0.045 * var(--shadow-k, 1)));
+  --shadow-2: 0 1px 0 rgba(255, 255, 255, 0.7) inset, 0 10px 22px rgb(80 58 32 / calc(0.075 * var(--shadow-k, 1)));
+  --shadow-3: 0 1px 0 rgba(255, 255, 255, 0.75) inset, 0 16px 34px rgb(70 48 26 / calc(0.1 * var(--shadow-k, 1)));
 
   /* ---------- 层级：页面底 / 卡片 / 浮层 ---------- */
   /* 背景 */
@@ -41,9 +41,9 @@
   --surface-pop: var(--panel);
   /* 阴影：卡片只靠描边分层，浮层才投影 */
   --shadow-card: inset 0 0 0 1px color-mix(in srgb, var(--panel) 46%, #fff);
-  --shadow-pop: 0 14px 30px rgba(50, 34, 18, 0.24);
+  --shadow-pop: 0 14px 30px rgb(50 34 18 / calc(0.24 * var(--shadow-k, 1)));
   /* 小提示气泡：反色底，阴影比浮层轻 */
-  --shadow-tip: 0 6px 18px color-mix(in srgb, var(--ink) 26%, transparent);
+  --shadow-tip: 0 6px 18px color-mix(in srgb, var(--ink) calc(26% * var(--shadow-k, 1)), transparent);
   /* 浮雕描边：四边颜色不同，统一从这里取值 */
   --edge-card: 2px solid var(--frame);
   --edge-card-t: color-mix(in srgb, var(--frame) 66%, #fff);
@@ -76,19 +76,19 @@
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 
   --ambient-a: 217, 160, 91;
-  --ambient-b: 94, 123, 73;
-  --accent-rgb: 111, 66, 36;
-  --bar-a: #f8efdf;
-  --bar-b: #f0e3cd;
-  --hero-a: #fffdf6;
-  --hero-b: #faf1e0;
-  --hero-c: #f2e4cb;
-  --hover: #f8efdf;
-  --glass-rgb: 255, 253, 246;
-  --btn-a: #8a5731;
-  --btn-b: #6f4224;
-  --btn-c: #5c341b;
-  --btn-border: #4f2c15;
+  --ambient-b: 95, 138, 74;
+  --accent-rgb: 107, 68, 35;
+  --bar-a: #f7ecd8;
+  --bar-b: #eedfc5;
+  --hero-a: #fffaf0;
+  --hero-b: #f8ecd8;
+  --hero-c: #eedec4;
+  --hover: #f7ecd8;
+  --glass-rgb: 255, 250, 240;
+  --btn-a: #855531;
+  --btn-b: #6b4423;
+  --btn-c: #58361b;
+  --btn-border: #4a2c14;
   --btn-fg: #fff8ea;
 
   /* 时长阶梯：0 即时反馈，1 微交互，2 状态切换，3 容器进场 */
@@ -158,8 +158,13 @@ body,
 body {
   /* 纯色纸张底：去掉四周的柔光渐变，避免无底图时出现彩色光晕 */
   background: var(--paper)
-    repeating-linear-gradient(0deg, rgba(var(--accent-rgb), 0.022) 0 1px, transparent 1px 4px);
+    repeating-linear-gradient(0deg, rgba(var(--accent-rgb), var(--grain-alpha, 0.022)) 0 1px, transparent 1px 4px);
   user-select: none;
+  /* 界面缩放：作用在 body 上，Teleport 到 body 的弹窗与下拉一起缩放 */
+  transform: scale(var(--ui-scale, 1));
+  transform-origin: top left;
+  width: calc(100% / var(--ui-scale, 1));
+  height: calc(100% / var(--ui-scale, 1));
 }
 
 /* Windows Acrylic 毛玻璃：窗口背景让位给系统，桌面实时透出并自带模糊 */
@@ -784,300 +789,300 @@ a {
   }
 }
 
-/* 主题：青瓷 */
+/* 主题：苔石 */
 :root[data-theme="celadon"] {
-  --paper: #eef1e8;
-  --paper-2: #e2e8db;
-  --panel: #fbfcf7;
-  --panel-2: #f2f5ea;
-  --walnut: #3f6b57;
-  --walnut-deep: #294939;
-  --walnut-light: #8fb3a1;
-  --moss: #7a9b6d;
-  --moss-bright: #9dbb86;
-  --moss-soft: #e6efe4;
-  --amber: #c98f4e;
-  --ink: #22302a;
-  --ink-soft: #52645a;
-  --muted: #81938a;
-  --line: #d5ded2;
-  --line-strong: #bfcbbc;
+  --paper: #eceee9;
+  --paper-2: #dfe3db;
+  --panel: #fafbf7;
+  --panel-2: #f1f3ec;
+  --walnut: #56664f;
+  --walnut-deep: #3c4938;
+  --walnut-light: #9aa897;
+  --moss: #7c9a5a;
+  --moss-bright: #9cb877;
+  --moss-soft: #e7eddf;
+  --amber: #c2a26a;
+  --ink: #26302a;
+  --ink-soft: #57635a;
+  --muted: #8a958b;
+  --line: #d7dcd3;
+  --line-strong: #bfc7bb;
   --danger: #a34e36;
   --danger-soft: #f2e2db;
-  --ambient-a: 201, 143, 78;
-  --ambient-b: 122, 155, 109;
-  --accent-rgb: 63, 107, 87;
-  --bar-a: #e9efe3;
-  --bar-b: #e0e8da;
-  --hero-a: #fbfcf7;
-  --hero-b: #f0f4e9;
-  --hero-c: #e4ecdd;
-  --hover: #eef3e9;
-  --glass-rgb: 251, 252, 247;
-  --btn-a: #4f8068;
-  --btn-b: #3f6b57;
-  --btn-c: #325544;
-  --btn-border: #284636;
+  --ambient-a: 154, 168, 151;
+  --ambient-b: 124, 154, 90;
+  --accent-rgb: 86, 102, 79;
+  --bar-a: #e8ece5;
+  --bar-b: #dfe4db;
+  --hero-a: #fafbf7;
+  --hero-b: #eff2eb;
+  --hero-c: #e3e8de;
+  --hover: #edf1e9;
+  --glass-rgb: 250, 251, 247;
+  --btn-a: #6f8762;
+  --btn-b: #5a7150;
+  --btn-c: #475a40;
+  --btn-border: #394a34;
   --btn-fg: #f7fbf2;
 }
 
-/* 主题：赤陶 */
+/* 主题：红砂岩 */
 :root[data-theme="terracotta"] {
-  --paper: #f6e9dc;
-  --paper-2: #eed9c6;
-  --panel: #fffaf3;
-  --panel-2: #f9ede0;
-  --walnut: #9b4f3a;
-  --walnut-deep: #6d3323;
-  --walnut-light: #cf8a6b;
-  --moss: #7d8455;
-  --moss-bright: #9aa36c;
-  --moss-soft: #edf0e1;
-  --amber: #d9a05b;
-  --ink: #2f241d;
-  --ink-soft: #665247;
-  --muted: #98836f;
-  --line: #e6d3bf;
-  --line-strong: #d2b89d;
+  --paper: #f5e6cf;
+  --paper-2: #ecd5b6;
+  --panel: #fffaf0;
+  --panel-2: #f8e9d2;
+  --walnut: #a64b2a;
+  --walnut-deep: #6f2c16;
+  --walnut-light: #d98b5c;
+  --moss: #c27b45;
+  --moss-bright: #d39a63;
+  --moss-soft: #f4e5d4;
+  --amber: #e0a45c;
+  --ink: #2f1f16;
+  --ink-soft: #6b4c38;
+  --muted: #9a7b62;
+  --line: #e5ceb0;
+  --line-strong: #cfae86;
   --danger: #a33f2b;
   --danger-soft: #f4e0d8;
-  --ambient-a: 210, 140, 100;
-  --ambient-b: 125, 132, 85;
-  --accent-rgb: 155, 79, 58;
-  --bar-a: #f3e2cf;
-  --bar-b: #edd6c1;
-  --hero-a: #fffaf3;
-  --hero-b: #f8e9d8;
-  --hero-c: #efd9c2;
-  --hover: #f7e7d6;
-  --glass-rgb: 255, 250, 243;
-  --btn-a: #b25f44;
-  --btn-b: #9b4f3a;
-  --btn-c: #843f2c;
-  --btn-border: #6d3323;
+  --ambient-a: 200, 120, 80;
+  --ambient-b: 184, 118, 63;
+  --accent-rgb: 166, 75, 42;
+  --bar-a: #f2dec2;
+  --bar-b: #ebd2b2;
+  --hero-a: #fffaf0;
+  --hero-b: #f7e6cc;
+  --hero-c: #eed3b2;
+  --hover: #f6e3c8;
+  --glass-rgb: 255, 250, 240;
+  --btn-a: #bd5e3a;
+  --btn-b: #a64b2a;
+  --btn-c: #8a3a1f;
+  --btn-border: #6f2c16;
   --btn-fg: #fff7ef;
 }
 
-/* 主题：月白 */
+/* 主题：雪原 */
 :root[data-theme="moon"] {
-  --paper: #eef1f6;
-  --paper-2: #e2e7ef;
-  --panel: #fbfcfe;
-  --panel-2: #f2f5fa;
-  --walnut: #4b5d78;
-  --walnut-deep: #33425a;
-  --walnut-light: #9db0c9;
-  --moss: #5f8892;
-  --moss-bright: #86abb4;
-  --moss-soft: #e5eff1;
+  --paper: #f1f6fb;
+  --paper-2: #e3edf6;
+  --panel: #fbfdff;
+  --panel-2: #f2f8fd;
+  --walnut: #3f5f78;
+  --walnut-deep: #293f54;
+  --walnut-light: #9cc0d8;
+  --moss: #5d93ad;
+  --moss-bright: #86b9cf;
+  --moss-soft: #e4f1f7;
   --amber: #c9a26a;
-  --ink: #242a33;
-  --ink-soft: #566170;
-  --muted: #8994a3;
-  --line: #d8dee8;
-  --line-strong: #c2cbd9;
+  --ink: #1f2c38;
+  --ink-soft: #4e6274;
+  --muted: #8498aa;
+  --line: #d6e3ee;
+  --line-strong: #bcd0e0;
   --danger: #a34e36;
   --danger-soft: #f2e3dd;
-  --ambient-a: 140, 160, 190;
-  --ambient-b: 95, 136, 146;
-  --accent-rgb: 75, 93, 120;
-  --bar-a: #e8edf5;
-  --bar-b: #dfe6f0;
-  --hero-a: #fbfcfe;
-  --hero-b: #eef2f8;
-  --hero-c: #e2e9f2;
-  --hover: #edf2f8;
-  --glass-rgb: 251, 252, 254;
-  --btn-a: #5a6f8d;
-  --btn-b: #4b5d78;
-  --btn-c: #3d4d65;
-  --btn-border: #33425a;
-  --btn-fg: #f7f9fc;
+  --ambient-a: 150, 190, 220;
+  --ambient-b: 93, 147, 173;
+  --accent-rgb: 63, 95, 120;
+  --bar-a: #e8f1f8;
+  --bar-b: #ddeaf4;
+  --hero-a: #fbfdff;
+  --hero-b: #eef6fc;
+  --hero-c: #e1eef8;
+  --hover: #ebf4fb;
+  --glass-rgb: 251, 253, 255;
+  --btn-a: #4f728d;
+  --btn-b: #3f5f78;
+  --btn-c: #324c61;
+  --btn-border: #293f54;
+  --btn-fg: #f7fbff;
 }
 
-/* 主题：樱花 */
+/* 主题：樱花林 */
 :root[data-theme="sakura"] {
-  --paper: #fdf1f2;
-  --paper-2: #f7e2e6;
-  --panel: #fffbfb;
-  --panel-2: #fdf2f4;
-  --walnut: #b0566e;
-  --walnut-deep: #7c3348;
-  --walnut-light: #d99aab;
-  --moss: #b8687f;
-  --moss-bright: #d18fa0;
-  --moss-soft: #f8e6ea;
+  --paper: #fdf1f3;
+  --paper-2: #f8dfe6;
+  --panel: #fffbfc;
+  --panel-2: #fdf1f5;
+  --walnut: #8f3f58;
+  --walnut-deep: #5c2638;
+  --walnut-light: #e39bb0;
+  --moss: #e27a9b;
+  --moss-bright: #f0a8bd;
+  --moss-soft: #fbe7ee;
   --amber: #d99a6a;
-  --ink: #33222a;
-  --ink-soft: #6e5560;
-  --muted: #a28e96;
-  --line: #eed9de;
-  --line-strong: #dfc1c9;
+  --ink: #352029;
+  --ink-soft: #6e4f5c;
+  --muted: #a28a95;
+  --line: #eed6de;
+  --line-strong: #dfbcc8;
   --danger: #a34e36;
   --danger-soft: #f4e3dc;
-  --ambient-a: 216, 140, 160;
-  --ambient-b: 184, 104, 127;
-  --accent-rgb: 176, 86, 110;
-  --bar-a: #fbe7ea;
-  --bar-b: #f7dde2;
-  --hero-a: #fffbfb;
-  --hero-b: #fdf3f4;
-  --hero-c: #f9e8eb;
-  --hover: #fdf0f2;
-  --glass-rgb: 255, 251, 251;
-  --btn-a: #c26b83;
-  --btn-b: #b0566e;
-  --btn-c: #95455b;
-  --btn-border: #7c3348;
-  --btn-fg: #fff7f8;
+  --ambient-a: 227, 155, 176;
+  --ambient-b: 226, 122, 155;
+  --accent-rgb: 143, 63, 88;
+  --bar-a: #fbe5eb;
+  --bar-b: #f7d8e1;
+  --hero-a: #fffbfc;
+  --hero-b: #fdf1f5;
+  --hero-c: #f9e1e8;
+  --hover: #fdebf0;
+  --glass-rgb: 255, 251, 252;
+  --btn-a: #a84e6a;
+  --btn-b: #8f3f58;
+  --btn-c: #763247;
+  --btn-border: #5c2638;
+  --btn-fg: #fff7f9;
 }
 
-/* 主题：深海 */
+/* 主题：珊瑚海域 */
 :root[data-theme="ocean"] {
-  --paper: #eaf2f6;
-  --paper-2: #dbe8ef;
-  --panel: #f9fcfe;
-  --panel-2: #eef6fa;
-  --walnut: #2f6076;
-  --walnut-deep: #1d4254;
-  --walnut-light: #7fa9bd;
-  --moss: #3e8c8c;
-  --moss-bright: #6fb3b3;
-  --moss-soft: #e2f0f0;
-  --amber: #c9924f;
-  --ink: #1a2a32;
-  --ink-soft: #4b6270;
-  --muted: #7d94a2;
-  --line: #d3e2ea;
-  --line-strong: #b9cedb;
-  --danger: #a34e36;
-  --danger-soft: #f2e2db;
-  --ambient-a: 110, 160, 190;
-  --ambient-b: 62, 140, 140;
-  --accent-rgb: 47, 96, 118;
-  --bar-a: #e4eff5;
-  --bar-b: #d9e9f1;
-  --hero-a: #f9fcfe;
-  --hero-b: #eef7fb;
-  --hero-c: #e2eff6;
-  --hover: #e9f3f8;
-  --glass-rgb: 249, 252, 254;
-  --btn-a: #3d7590;
-  --btn-b: #2f6076;
-  --btn-c: #244c5e;
-  --btn-border: #1d4254;
-  --btn-fg: #f5fafc;
+  --paper: #e7f4f5;
+  --paper-2: #d4e9ec;
+  --panel: #f8fdfd;
+  --panel-2: #ecf7f8;
+  --walnut: #1f6f78;
+  --walnut-deep: #124a52;
+  --walnut-light: #76b8bd;
+  --moss: #3e9c9c;
+  --moss-bright: #6fc0c0;
+  --moss-soft: #e0f2f1;
+  --amber: #e07a6a;
+  --ink: #17303a;
+  --ink-soft: #476675;
+  --muted: #7a97a5;
+  --line: #cfe3e8;
+  --line-strong: #b1ced6;
+  --danger: #b34e3e;
+  --danger-soft: #f3e1dc;
+  --ambient-a: 110, 180, 190;
+  --ambient-b: 224, 122, 106;
+  --accent-rgb: 31, 111, 120;
+  --bar-a: #e0f1f3;
+  --bar-b: #d3e9ec;
+  --hero-a: #f8fdfd;
+  --hero-b: #ebf7f8;
+  --hero-c: #ddf0f2;
+  --hover: #e4f4f5;
+  --glass-rgb: 248, 253, 253;
+  --btn-a: #2b858c;
+  --btn-b: #1f6f78;
+  --btn-c: #165860;
+  --btn-border: #124a52;
+  --btn-fg: #f5fcfc;
 }
 
-/* 主题：香芋 */
+/* 主题：紫水晶 */
 :root[data-theme="lavender"] {
-  --paper: #f3eff8;
-  --paper-2: #e8e1f2;
+  --paper: #f3edfb;
+  --paper-2: #e7dcf6;
   --panel: #fdfbff;
-  --panel-2: #f6f1fb;
-  --walnut: #6d5590;
-  --walnut-deep: #4b3869;
-  --walnut-light: #b49ccb;
-  --moss: #8f7bb5;
-  --moss-bright: #b3a1cf;
-  --moss-soft: #f0eaf9;
+  --panel-2: #f5effc;
+  --walnut: #6b4aa0;
+  --walnut-deep: #452b70;
+  --walnut-light: #b28bd6;
+  --moss: #9a6fc7;
+  --moss-bright: #bd9ae0;
+  --moss-soft: #f0e7fa;
   --amber: #c9925f;
-  --ink: #2b2437;
-  --ink-soft: #5d526e;
-  --muted: #9489a6;
-  --line: #e3d9f0;
-  --line-strong: #cebfe2;
+  --ink: #2a2038;
+  --ink-soft: #5b4c70;
+  --muted: #9183a5;
+  --line: #e2d6f2;
+  --line-strong: #cbb8e4;
   --danger: #a34e36;
   --danger-soft: #f3e2dc;
-  --ambient-a: 180, 150, 210;
-  --ambient-b: 143, 123, 181;
-  --accent-rgb: 109, 85, 144;
-  --bar-a: #eee7f6;
-  --bar-b: #e7def2;
+  --ambient-a: 178, 139, 214;
+  --ambient-b: 154, 111, 199;
+  --accent-rgb: 107, 74, 160;
+  --bar-a: #ece4f8;
+  --bar-b: #e3d8f4;
   --hero-a: #fdfbff;
-  --hero-b: #f7f2fc;
-  --hero-c: #efe7f8;
-  --hover: #f4effb;
+  --hero-b: #f6f0fd;
+  --hero-c: #ece3f9;
+  --hover: #f3ecfc;
   --glass-rgb: 253, 251, 255;
-  --btn-a: #8168a6;
-  --btn-b: #6d5590;
-  --btn-c: #594478;
-  --btn-border: #4b3869;
+  --btn-a: #7f5db5;
+  --btn-b: #6b4aa0;
+  --btn-c: #573a86;
+  --btn-border: #452b70;
   --btn-fg: #faf7ff;
 }
 
-/* 主题：石墨 */
+/* 主题：深暗古城（幽匿青） */
 :root[data-theme="graphite"] {
-  --paper: #1b1d20;
-  --paper-2: #232629;
-  --panel: #26292d;
-  --panel-2: #2d3136;
-  --walnut: #9fb4c7;
-  --walnut-deep: #eef1f4;
-  --walnut-light: #7f95a8;
-  --moss: #8aa88a;
-  --moss-bright: #a8c4a8;
-  --moss-soft: #2b352c;
+  --paper: #14191d;
+  --paper-2: #1b2126;
+  --panel: #1f252b;
+  --panel-2: #252d34;
+  --walnut: #9ec9c4;
+  --walnut-deep: #e6f2f0;
+  --walnut-light: #74a8a3;
+  --moss: #3fb7b0;
+  --moss-bright: #6fd6cc;
+  --moss-soft: #18302f;
   --amber: #c9a26a;
-  --ink: #eceff2;
-  --ink-soft: #c0c7cf;
-  --muted: #8d959e;
-  --line: #33373c;
-  --line-strong: #444a51;
+  --ink: #e8eef1;
+  --ink-soft: #bfc9ce;
+  --muted: #8a969d;
+  --line: #2a333a;
+  --line-strong: #3b474f;
   --danger: #c96f57;
   --danger-soft: #3b2620;
-  --ambient-a: 130, 150, 170;
-  --ambient-b: 138, 168, 138;
-  --accent-rgb: 159, 180, 199;
-  --bar-a: #26292d;
-  --bar-b: #202326;
-  --hero-a: #282c30;
-  --hero-b: #24272b;
-  --hero-c: #202327;
-  --hover: #2f3338;
-  --glass-rgb: 38, 41, 45;
-  --btn-a: #6b7f92;
-  --btn-b: #566b7d;
-  --btn-c: #465866;
-  --btn-border: #3a4a57;
-  --btn-fg: #f2f6f9;
+  --ambient-a: 90, 130, 135;
+  --ambient-b: 63, 183, 176;
+  --accent-rgb: 63, 183, 176;
+  --bar-a: #1f252b;
+  --bar-b: #191f24;
+  --hero-a: #21282e;
+  --hero-b: #1c2329;
+  --hero-c: #171d22;
+  --hover: #283138;
+  --glass-rgb: 31, 37, 43;
+  --btn-a: #2f9e98;
+  --btn-b: #268a84;
+  --btn-c: #1e716c;
+  --btn-border: #155955;
+  --btn-fg: #f2fffd;
 }
 
-/* 主题：硬朗（深色、直角、实线边框） */
+/* 主题：苦力怕（深色、直角、实线边框） */
 :root[data-theme="forge"] {
-  --paper: #0d1217;
-  --paper-2: #121920;
-  --panel: #161e25;
-  --panel-2: #1c252d;
-  --walnut: #8fa4b6;
-  --walnut-deep: #eef3f7;
-  --walnut-light: #7b91a4;
-  --moss: #6fae67;
-  --moss-bright: #8ecb82;
-  --moss-soft: #1d2a21;
-  --amber: #c9a26a;
-  --ink: #e7edf3;
-  --ink-soft: #aebbc6;
-  --muted: #7b8893;
-  --line: #2a343c;
-  --line-strong: #3e4b56;
+  --paper: #0d130f;
+  --paper-2: #121b14;
+  --panel: #17211a;
+  --panel-2: #1d2a21;
+  --walnut: #b8d6b0;
+  --walnut-deep: #f0f7ec;
+  --walnut-light: #8bb584;
+  --moss: #5ec24a;
+  --moss-bright: #8be36f;
+  --moss-soft: #1d301a;
+  --amber: #d9b45a;
+  --ink: #e9f2e6;
+  --ink-soft: #b4c6b0;
+  --muted: #7e927a;
+  --line: #263328;
+  --line-strong: #38493b;
   --danger: #d9695a;
   --danger-soft: #372320;
-  --ambient-a: 143, 163, 181;
-  --ambient-b: 111, 174, 103;
-  --accent-rgb: 111, 174, 103;
-  --bar-a: #161e25;
-  --bar-b: #111820;
-  --hero-a: #182128;
-  --hero-b: #141c23;
-  --hero-c: #10171c;
-  --hover: #1f2830;
-  --glass-rgb: 22, 30, 37;
-  --btn-a: #5fae5a;
-  --btn-b: #4a904e;
-  --btn-c: #3b7742;
-  --btn-border: #2d5a31;
-  --btn-fg: #f2fbf0;
+  --ambient-a: 140, 175, 140;
+  --ambient-b: 94, 194, 74;
+  --accent-rgb: 94, 194, 74;
+  --bar-a: #17211a;
+  --bar-b: #111913;
+  --hero-a: #1a241c;
+  --hero-b: #151e17;
+  --hero-c: #101711;
+  --hover: #202e23;
+  --glass-rgb: 23, 33, 26;
+  --btn-a: #5ec24a;
+  --btn-b: #49a33a;
+  --btn-c: #38822d;
+  --btn-border: #2a6422;
+  --btn-fg: #f3fbf0;
 }
 
 :root[data-theme="forge"] .card {
@@ -1086,81 +1091,81 @@ a {
     0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
-/* 主题：墨染（高对比黑白 + 朱红） */
+/* 主题：红石（石质纸面 + 红石红） */
 :root[data-theme="ink"] {
-  --paper: #f2f1ec;
-  --paper-2: #e7e5dd;
-  --panel: #fbfaf7;
-  --panel-2: #f3f1ea;
-  --walnut: #2c2c2c;
-  --walnut-deep: #141414;
-  --walnut-light: #6b6b6b;
-  --moss: #5d6b5a;
-  --moss-bright: #7d8c78;
-  --moss-soft: #e9ece6;
-  --amber: #b23a2e;
-  --ink: #1c1c1a;
-  --ink-soft: #4c4c48;
-  --muted: #8a8a82;
-  --line: #dcdad2;
-  --line-strong: #c9c6bc;
+  --paper: #f1ede5;
+  --paper-2: #e6e0d4;
+  --panel: #fbf9f4;
+  --panel-2: #f3efe6;
+  --walnut: #a32b20;
+  --walnut-deep: #6f1a14;
+  --walnut-light: #d46a5c;
+  --moss: #6b6a60;
+  --moss-bright: #8d8b80;
+  --moss-soft: #e9e5dc;
+  --amber: #d94a3a;
+  --ink: #241b18;
+  --ink-soft: #5a4a43;
+  --muted: #8e7d74;
+  --line: #dcd3c5;
+  --line-strong: #c6b9a7;
   --danger: #a83a2a;
-  --danger-soft: #f3e3df;
-  --ambient-a: 178, 58, 46;
-  --ambient-b: 93, 107, 90;
-  --accent-rgb: 44, 44, 44;
-  --bar-a: #f0eee8;
-  --bar-b: #e8e5dc;
-  --hero-a: #fbfaf7;
-  --hero-b: #f0eee7;
-  --hero-c: #e4e1d6;
-  --hover: #f0eee8;
-  --glass-rgb: 251, 250, 247;
-  --btn-a: #3a3a38;
-  --btn-b: #2c2c2c;
-  --btn-c: #1c1c1a;
-  --btn-border: #141414;
-  --btn-fg: #f7f6f2;
+  --danger-soft: #f3e0da;
+  --ambient-a: 210, 70, 55;
+  --ambient-b: 107, 106, 96;
+  --accent-rgb: 163, 43, 32;
+  --bar-a: #eee8de;
+  --bar-b: #e6ded1;
+  --hero-a: #fbf9f4;
+  --hero-b: #f1ece2;
+  --hero-c: #e6dfd2;
+  --hover: #efe9df;
+  --glass-rgb: 251, 249, 244;
+  --btn-a: #b83a2d;
+  --btn-b: #a32b20;
+  --btn-c: #861f17;
+  --btn-border: #6f1a14;
+  --btn-fg: #fff6f3;
 }
 
-/* 主题：霓虹（深色赛博，青 / 洋红） */
+/* 主题：末地虚空（黑曜石紫 + 末影珍珠青） */
 :root[data-theme="neon"] {
   --paper: #0b0a14;
   --paper-2: #121022;
-  --panel: #161327;
-  --panel-2: #1c1833;
-  --walnut: #22d3ee;
-  --walnut-deep: #0e7490;
-  --walnut-light: #67e8f9;
-  --moss: #f472b6;
-  --moss-bright: #f9a8d4;
-  --moss-soft: #2a1a2e;
-  --amber: #fbbf24;
-  --ink: #e6e9f5;
-  --ink-soft: #a6adc8;
-  --muted: #7b7f9c;
-  --line: #2a2740;
-  --line-strong: #3a3556;
+  --panel: #17142a;
+  --panel-2: #1e1a36;
+  --walnut: #b79cf7;
+  --walnut-deep: #8b6be0;
+  --walnut-light: #d3c2ff;
+  --moss: #3ec6b8;
+  --moss-bright: #6fe0d4;
+  --moss-soft: #162e2e;
+  --amber: #e3d68a;
+  --ink: #ece9f7;
+  --ink-soft: #b0aac9;
+  --muted: #817b9b;
+  --line: #2a2542;
+  --line-strong: #3d3560;
   --danger: #f87171;
   --danger-soft: #3a1a1f;
-  --ambient-a: 34, 211, 238;
-  --ambient-b: 244, 114, 182;
-  --accent-rgb: 34, 211, 238;
+  --ambient-a: 183, 156, 247;
+  --ambient-b: 62, 198, 184;
+  --accent-rgb: 183, 156, 247;
   --bar-a: #121021;
   --bar-b: #0e0c1a;
   --hero-a: #1a1730;
   --hero-b: #141126;
   --hero-c: #0f0d1d;
   --hover: #221e3c;
-  --glass-rgb: 22, 19, 39;
-  --btn-a: #67e8f9;
-  --btn-b: #22d3ee;
-  --btn-c: #0891b2;
-  --btn-border: #0e7490;
-  --btn-fg: #04141a;
+  --glass-rgb: 23, 20, 42;
+  --btn-a: #8b6be0;
+  --btn-b: #7355c7;
+  --btn-c: #5b42a3;
+  --btn-border: #473380;
+  --btn-fg: #f7f4ff;
 }
 
-/* 主题：官方（Mojang 启动器的炭灰 + 草绿） */
+/* 主题：草方块（Mojang 启动器的炭灰 + 草绿 + 泥土） */
 :root[data-theme="launcher"] {
   --paper: #1d1d1d;
   --paper-2: #242424;
@@ -1172,7 +1177,7 @@ a {
   --moss: #4f9c34;
   --moss-bright: #6cc349;
   --moss-soft: #23301f;
-  --amber: #e0b64a;
+  --amber: #c98a4f;
   --ink: #f0f0f0;
   --ink-soft: #c9c9c9;
   --muted: #9a9a9a;
@@ -1181,7 +1186,7 @@ a {
   --danger: #d9534f;
   --danger-soft: #3a2323;
   --ambient-a: 108, 195, 73;
-  --ambient-b: 60, 133, 39;
+  --ambient-b: 201, 138, 79;
   --accent-rgb: 108, 195, 73;
   --bar-a: #2b2b2b;
   --bar-b: #232323;
@@ -1203,6 +1208,43 @@ a {
 :root[data-theme="forge"],
 :root[data-theme="neon"] {
   color-scheme: dark;
+}
+
+/* 主题：圣诞（雪白 + 圣诞红 + 松枝绿 + 金饰） */
+:root[data-theme="christmas"] {
+  --paper: #fff5f2;
+  --paper-2: #f6e4df;
+  --panel: #fffbf9;
+  --panel-2: #fdf0ec;
+  --walnut: #b3262e;
+  --walnut-deep: #7a171d;
+  --walnut-light: #e07a7f;
+  --moss: #2f7d4a;
+  --moss-bright: #4fa56a;
+  --moss-soft: #e3f1e7;
+  --amber: #d4a23c;
+  --ink: #2d1b1b;
+  --ink-soft: #6a4a47;
+  --muted: #9a7c78;
+  --line: #ecd6d0;
+  --line-strong: #d9b8b0;
+  --danger: #b3262e;
+  --danger-soft: #f7e0dd;
+  --ambient-a: 212, 162, 60;
+  --ambient-b: 47, 125, 74;
+  --accent-rgb: 179, 38, 46;
+  --bar-a: #fbe9e5;
+  --bar-b: #f6dcd6;
+  --hero-a: #fffbf9;
+  --hero-b: #fdf0ec;
+  --hero-c: #f9e2dd;
+  --hover: #fbeae6;
+  --glass-rgb: 255, 251, 249;
+  --btn-a: #c9343c;
+  --btn-b: #b3262e;
+  --btn-c: #941c23;
+  --btn-border: #7a171d;
+  --btn-fg: #fff8f6;
 }
 
 /* 背景图 + 磨砂玻璃 */
@@ -1229,169 +1271,55 @@ a {
   inset: 0;
   background-size: cover;
   background-position: center;
+  background-repeat: no-repeat;
 }
 
 .wallpaper--forest .wallpaper__builtin {
-  background-image: radial-gradient(
-      circle at 78% 20%,
-      rgba(255, 244, 214, 0.95) 0 3.2%,
-      rgba(255, 244, 214, 0.32) 3.3% 8%,
-      transparent 9%
-    ),
-    linear-gradient(180deg, #b7ccb0 0%, #d6e1c8 34%, #9cb187 35%, #7d9a6b 52%, #5d7a4e 53%, #45603c 100%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0 68px,
-      rgba(32, 52, 28, 0.18) 68px 76px,
-      transparent 76px 132px
-    );
+  background-image: url("../assets/backgrounds/forest.jpg");
 }
 
 .wallpaper--dune .wallpaper__builtin {
-  background-image: radial-gradient(
-      circle at 22% 18%,
-      rgba(255, 245, 220, 0.9) 0 2.6%,
-      rgba(255, 245, 220, 0.28) 2.7% 7%,
-      transparent 8%
-    ),
-    radial-gradient(ellipse 90% 55% at 12% 108%, #c28157 0 58%, transparent 59%),
-    radial-gradient(ellipse 105% 62% at 92% 116%, #a8623f 0 60%, transparent 61%),
-    linear-gradient(180deg, #f7dfc0 0%, #ecc9a7 48%, #d9a97f 100%);
+  background-image: url("../assets/backgrounds/dune.jpg");
 }
 
 .wallpaper--sakura .wallpaper__builtin {
-  background-image: radial-gradient(
-      circle at 76% 18%,
-      rgba(255, 250, 236, 0.95) 0 3%,
-      rgba(255, 250, 236, 0.3) 3.1% 8%,
-      transparent 9%
-    ),
-    radial-gradient(140px 90px at 16% 26%, rgba(255, 255, 255, 0.6), transparent 70%),
-    radial-gradient(180px 110px at 62% 8%, rgba(255, 255, 255, 0.45), transparent 72%),
-    radial-gradient(120px 80px at 88% 52%, rgba(255, 236, 242, 0.5), transparent 70%),
-    linear-gradient(180deg, #fdeef2 0%, #f8d7e1 42%, #efb9cb 72%, #e6a3ba 100%);
+  background-image: url("../assets/backgrounds/sakura.jpg");
 }
 
 .wallpaper--ocean .wallpaper__builtin {
-  background-image: radial-gradient(
-      circle at 24% 16%,
-      rgba(255, 250, 232, 0.9) 0 2.6%,
-      rgba(255, 250, 232, 0.25) 2.7% 7%,
-      transparent 8%
-    ),
-    radial-gradient(ellipse 90% 40% at 20% 100%, rgba(24, 74, 92, 0.55), transparent 70%),
-    radial-gradient(ellipse 110% 34% at 80% 108%, rgba(18, 58, 74, 0.5), transparent 70%),
-    repeating-linear-gradient(
-      172deg,
-      transparent 0 46px,
-      rgba(255, 255, 255, 0.08) 48px 50px,
-      transparent 52px 96px
-    ),
-    linear-gradient(180deg, #dff1f7 0%, #a9d3e2 38%, #5f9cb2 64%, #2f6076 100%);
+  background-image: url("../assets/backgrounds/ocean.jpg");
 }
 
 .wallpaper--aurora .wallpaper__builtin {
-  background-image: radial-gradient(
-      1.5px 1.5px at 14% 18%, rgba(255, 255, 255, 0.8) 50%, transparent 51%
-    ),
-    radial-gradient(1.2px 1.2px at 32% 30%, rgba(255, 255, 255, 0.6) 50%, transparent 51%),
-    radial-gradient(1.4px 1.4px at 48% 12%, rgba(255, 255, 255, 0.75) 50%, transparent 51%),
-    radial-gradient(1.1px 1.1px at 68% 26%, rgba(255, 255, 255, 0.55) 50%, transparent 51%),
-    radial-gradient(1.3px 1.3px at 86% 34%, rgba(255, 255, 255, 0.7) 50%, transparent 51%),
-    radial-gradient(ellipse 70% 28% at 30% 26%, rgba(120, 234, 190, 0.42), transparent 70%),
-    radial-gradient(ellipse 55% 22% at 70% 40%, rgba(150, 130, 240, 0.4), transparent 70%),
-    linear-gradient(180deg, #101a2c 0%, #172a42 46%, #101a2a 100%);
+  background-image: url("../assets/backgrounds/aurora.jpg");
 }
 
 .wallpaper--parchment .wallpaper__builtin {
-  background-image: radial-gradient(
-      ellipse 55% 38% at 18% 16%,
-      rgba(120, 94, 62, 0.16),
-      transparent 70%
-    ),
-    radial-gradient(ellipse 48% 32% at 80% 82%, rgba(96, 72, 44, 0.18), transparent 72%),
-    repeating-linear-gradient(
-      4deg,
-      rgba(120, 96, 66, 0.05) 0 2px,
-      transparent 2px 7px
-    ),
-    repeating-linear-gradient(
-      88deg,
-      rgba(255, 255, 255, 0.18) 0 3px,
-      transparent 3px 11px
-    ),
-    linear-gradient(180deg, #f3ebd9 0%, #e9dcc3 55%, #dbc8a8 100%);
+  background-image: url("../assets/backgrounds/parchment.jpg");
 }
 
 .wallpaper--porcelain .wallpaper__builtin {
-  background-image: radial-gradient(
-      ellipse 52% 34% at 24% 22%,
-      rgba(63, 107, 135, 0.2),
-      transparent 72%
-    ),
-    radial-gradient(ellipse 42% 28% at 76% 64%, rgba(63, 107, 135, 0.16), transparent 72%),
-    radial-gradient(circle at 50% 46%, rgba(255, 255, 255, 0.4) 0 12%, transparent 13%),
-    repeating-radial-gradient(
-      circle at 50% 50%,
-      rgba(214, 230, 238, 0.45) 0 18px,
-      transparent 18px 46px
-    ),
-    linear-gradient(180deg, #f6faf8 0%, #e6f0ec 48%, #d2e2dc 100%);
+  background-image: url("../assets/backgrounds/porcelain.jpg");
 }
 
 .wallpaper--cloud .wallpaper__builtin {
-  background-image: radial-gradient(
-      circle at 76% 16%,
-      rgba(255, 252, 240, 0.92) 0 3%,
-      rgba(255, 252, 240, 0.3) 3.1% 8%,
-      transparent 9%
-    ),
-    radial-gradient(ellipse 55% 26% at 22% 68%, rgba(255, 255, 255, 0.55), transparent 72%),
-    radial-gradient(ellipse 62% 24% at 78% 86%, rgba(255, 255, 255, 0.42), transparent 74%),
-    linear-gradient(180deg, #eaf1f7 0%, #d7e4ee 52%, #bfd1df 100%);
+  background-image: url("../assets/backgrounds/cloud.jpg");
 }
 
 .wallpaper--mist .wallpaper__builtin {
-  background-image: radial-gradient(
-      ellipse 70% 30% at 30% 28%,
-      rgba(180, 156, 203, 0.36),
-      transparent 72%
-    ),
-    radial-gradient(ellipse 60% 26% at 72% 74%, rgba(150, 120, 190, 0.32), transparent 74%),
-    radial-gradient(ellipse 40% 18% at 52% 96%, rgba(255, 255, 255, 0.35), transparent 70%),
-    linear-gradient(180deg, #f5f0fa 0%, #e7def3 55%, #d5c7e6 100%);
+  background-image: url("../assets/backgrounds/mist.jpg");
 }
 
 .wallpaper--grid .wallpaper__builtin {
-  background-image: radial-gradient(ellipse 60% 30% at 50% 0%, rgba(159, 180, 199, 0.22), transparent 70%),
-    repeating-linear-gradient(
-      0deg,
-      rgba(159, 180, 199, 0.14) 0 1px,
-      transparent 1px 48px
-    ),
-    repeating-linear-gradient(
-      90deg,
-      rgba(159, 180, 199, 0.14) 0 1px,
-      transparent 1px 48px
-    ),
-    linear-gradient(180deg, #14171a 0%, #1b1f24 55%, #121518 100%);
+  background-image: url("../assets/backgrounds/grid.jpg");
 }
 
 .wallpaper--neon .wallpaper__builtin {
-  background-image: radial-gradient(
-      ellipse 42% 26% at 18% 22%,
-      rgba(34, 211, 238, 0.35),
-      transparent 70%
-    ),
-    radial-gradient(ellipse 38% 24% at 82% 34%, rgba(244, 114, 182, 0.32), transparent 70%),
-    radial-gradient(ellipse 52% 20% at 52% 96%, rgba(120, 80, 220, 0.3), transparent 72%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0 74px,
-      rgba(34, 211, 238, 0.08) 74px 75px,
-      transparent 75px 150px
-    ),
-    linear-gradient(180deg, #0a0814 0%, #120f26 52%, #0a0816 100%);
+  background-image: url("../assets/backgrounds/neon.jpg");
+}
+
+.wallpaper--christmas .wallpaper__builtin {
+  background-image: url("../assets/backgrounds/christmas.jpg");
 }
 
 .wallpaper__dim {
@@ -1400,20 +1328,70 @@ a {
   background: rgba(14, 12, 10, var(--bg-dim, 0));
 }
 
-/* 界面字体（标题与正文一起切换） */
+/* 界面字体（标题与正文一起切换）；挂到根节点，Teleport 弹窗与下拉也能继承 */
+:root[data-font="yahei"],
 .app[data-font="yahei"] {
   --font-ui: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
   --font-display: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
 }
 
+:root[data-font="songti"],
 .app[data-font="songti"] {
   --font-ui: "SimSun", "Songti SC", "Noto Serif SC", serif;
   --font-display: "Songti SC", "SimSun", "Noto Serif SC", serif;
 }
 
+:root[data-font="kaiti"],
 .app[data-font="kaiti"] {
   --font-ui: "KaiTi", "STKaiti", "楷体", serif;
   --font-display: "KaiTi", "STKaiti", "楷体", serif;
+}
+
+/* 圆角风格：只覆盖常用容器与控件，保持整体像素风的一致性 */
+:root[data-radius="sharp"] {
+  --radius-sm: 0px;
+  --radius: 0px;
+  --radius-lg: 0px;
+}
+
+:root[data-radius="round"] {
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 10px;
+}
+
+:root[data-radius="sharp"] :where(.card, .modal, .toast, .btn, .icon-btn, .chip, .option-card, .theme-card, .bg-tile, .bg-chip, .input, .select, .field),
+:root[data-radius="sharp"] :where(.theme-card__preview, .bg-tile__thumb) {
+  border-radius: 0 !important;
+}
+
+:root[data-radius="round"] :where(.card, .modal, .toast) {
+  border-radius: var(--radius-lg) !important;
+}
+
+:root[data-radius="round"] :where(.btn, .icon-btn, .chip, .option-card, .theme-card, .bg-tile, .bg-chip, .input, .select, .field) {
+  border-radius: var(--radius) !important;
+}
+
+:root[data-radius="round"] :where(.theme-card__preview, .bg-tile__thumb) {
+  border-radius: var(--radius-sm) !important;
+}
+
+/* 高对比度模式：拉高次要文字、边框与焦点环的对比度。
+   自定义主题会把变量写成内联样式，这里必须加 !important 才能生效 */
+:root[data-contrast="high"] {
+  --muted: var(--ink-soft) !important;
+  --line: var(--line-strong) !important;
+  --frame: color-mix(in srgb, var(--ink) 68%, var(--line-strong)) !important;
+}
+
+:root[data-contrast="high"] :where(.card, .modal) {
+  border-width: 2px;
+}
+
+:root[data-contrast="high"] :focus-visible {
+  outline-width: 3px;
+  outline-color: var(--ink);
 }
 
 /* 界面密度：只改语义间距变量，页面 / 卡片 / 分组自动跟随 */
@@ -1458,7 +1436,7 @@ a {
   );
   backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.22);
   border-color: rgba(var(--glass-rgb), 0.5);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 14px 34px rgba(40, 28, 16, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 14px 34px rgb(40 28 16 / calc(0.12 * var(--shadow-k, 1)));
 }
 
 .app.glass .topbar {
@@ -1523,21 +1501,83 @@ a {
   transform: none !important;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-
-  /* 位移类动画直接取消，避免瞬移仍被感知 */
-  .reveal,
-  .modal,
-  .toast,
-  .page-enter-active,
-  .page-leave-active {
-    animation: none !important;
-  }
+/* 启动台组件栏：低内存模式回退为实心卡片与控件，避免去掉模糊后透底影响可读性 */
+.low-memory .home-widgets .card,
+.low-memory .home-widgets .home-widgets__palette {
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--panel) 46%, #fff);
 }
+
+.low-memory .home-widgets :is(.card, .home-widgets__palette) :where(
+    .dl__item,
+    .acc__item,
+    .fav__item,
+    .inst__item,
+    .rt__row,
+    .srv__item,
+    .pt__row,
+    .tc__value-row,
+    .lg__lines,
+    .note__input,
+    .palette-item
+  ) {
+  background: var(--panel);
+}
+
+.low-memory .home-widgets .widget-edit :where(.widget-edit__handle, .widget-edit__remove, .size-chip) {
+  background: var(--panel-2);
+  box-shadow: none;
+}
+
+.low-memory .home-widgets .widget-cell__content--locked {
+  opacity: 0.62;
+  filter: none;
+}
+
+/* 启动台组件栏：高对比度模式强化卡片边框、内部条目与编辑控件的可读性 */
+:root[data-contrast="high"] .home-widgets .card {
+  border-width: 2px;
+  border-color: var(--line-strong);
+}
+
+:root[data-contrast="high"] .home-widgets :is(.card, .home-widgets__palette) :where(
+    .dl__item,
+    .acc__item,
+    .fav__item,
+    .inst__item,
+    .rt__row,
+    .srv__item,
+    .pt__row,
+    .tc__value-row,
+    .lg__lines,
+    .note__input,
+    .palette-item
+  ) {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+}
+
+:root[data-contrast="high"] .home-widgets .home-widgets__palette {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+}
+
+:root[data-contrast="high"] .home-widgets .widget-edit :where(.widget-edit__handle, .widget-edit__remove, .size-chip) {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+:root[data-contrast="high"] .home-widgets .widget-edit .size-chip--active {
+  background: var(--moss-bright);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+:root[data-contrast="high"] .home-widgets .note__input:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+/* 系统「减少动态效果」由 App.vue 写入 html.no-anim 控制，
+   不再用无条件的媒体查询，否则用户选择「开启」动效档仍会被系统强制关闭 */

@@ -98,6 +98,41 @@ pub fn summary() -> PlayStats {
     read()
 }
 
+/// 实例重命名后合并游玩统计与最近会话记录（尽力而为，不影响改名结果）。
+pub fn rename_version(old_id: &str, new_id: &str) {
+    if old_id == new_id {
+        return;
+    }
+    let Ok(_guard) = lock().lock() else {
+        return;
+    };
+    let mut stats = read();
+    let mut changed = false;
+    if let Some(old) = stats.versions.remove(old_id) {
+        let entry = stats.versions.entry(new_id.to_string()).or_default();
+        entry.launches = entry.launches.saturating_add(old.launches);
+        entry.total_seconds = entry.total_seconds.saturating_add(old.total_seconds);
+        entry.first_played = match (entry.first_played, old.first_played) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (value, None) | (None, value) => value,
+        };
+        entry.last_played = match (entry.last_played, old.last_played) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (value, None) | (None, value) => value,
+        };
+        changed = true;
+    }
+    for session in stats.sessions.iter_mut() {
+        if session.version == old_id {
+            session.version = new_id.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write(&stats);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PlayStats;

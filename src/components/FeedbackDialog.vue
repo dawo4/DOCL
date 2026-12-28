@@ -2,6 +2,7 @@
 /// 用户确认后再复制并打开对应 GitHub 表单。
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, openExternal, type FeedbackPrepared } from "../api";
 import { notify, store, type FeedbackKind } from "../store";
 import AppIcon from "./AppIcon.vue";
@@ -33,18 +34,58 @@ const channel = computed(() => (prompt.value ? CHANNELS[prompt.value.kind] : nul
 const prepared = ref<FeedbackPrepared | null>(null);
 const loading = ref(false);
 const error = ref("");
+const includeLog = ref(true);
+const exporting = ref(false);
+const exportedPath = ref("");
+
+async function exportDiagnostic() {
+  if (exporting.value) return;
+  const target = prompt.value?.versionId ?? null;
+  const date = new Date().toISOString().slice(0, 10);
+  let path: string | null = null;
+  try {
+    path = await saveDialog({
+      title: "导出诊断包",
+      defaultPath: `DOCL-诊断包-${date}.zip`,
+      filters: [{ name: "诊断包 ZIP", extensions: ["zip"] }],
+    });
+  } catch (err) {
+    notify(`选择保存位置失败：${String(err)}`, "err");
+    return;
+  }
+  if (!path) return;
+  exporting.value = true;
+  try {
+    const result = await api.diagnosticExport(target, path, includeLog.value);
+    exportedPath.value = result.path;
+    notify("诊断包已导出，可拖入 GitHub Issue");
+  } catch (err) {
+    notify(`导出诊断包失败：${String(err)}`, "err");
+  } finally {
+    exporting.value = false;
+  }
+}
+
+/// 请求序号：快速切换反馈类型时只采用最后一次结果，避免旧响应覆盖新内容
+let loadSeq = 0;
 
 async function load() {
   const target = prompt.value;
   if (!target) return;
+  const seq = ++loadSeq;
   loading.value = true;
   error.value = "";
+  exportedPath.value = "";
+  prepared.value = null;
   try {
-    prepared.value = await api.feedbackPrepare(target.versionId, target.kind, target.logUrl);
+    const result = await api.feedbackPrepare(target.versionId, target.kind, target.logUrl);
+    if (seq !== loadSeq) return;
+    prepared.value = result;
   } catch (err) {
+    if (seq !== loadSeq) return;
     error.value = String(err);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -122,7 +163,25 @@ function searchExisting() {
       <div v-else-if="error" class="feedback__error">
         <strong>环境信息生成失败</strong>
         <span>{{ error }}</span>
-        <WoodButton variant="soft" size="sm" @click="load">重试</WoodButton>
+        <label class="feedback__log-option">
+          <input v-model="includeLog" type="checkbox" />
+          <span>诊断包附带最新日志尾部（最多 200 KB，已脱敏）</span>
+        </label>
+        <div class="feedback__actions">
+          <WoodButton variant="soft" size="sm" @click="load">重试</WoodButton>
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            :disabled="exporting"
+            @click="exportDiagnostic"
+          >
+            <AppIcon name="download" :size="14" />
+            {{ exporting ? "导出中…" : "导出诊断包" }}
+          </WoodButton>
+        </div>
+        <p v-if="exportedPath" class="feedback__exported mono small">
+          已导出：{{ exportedPath }}
+        </p>
       </div>
 
       <template v-else-if="prepared">
@@ -175,7 +234,23 @@ function searchExisting() {
             <AppIcon name="search" :size="14" />
             先搜索相似问题
           </WoodButton>
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            :disabled="exporting"
+            @click="exportDiagnostic"
+          >
+            <AppIcon name="download" :size="14" />
+            {{ exporting ? "导出中…" : "导出诊断包" }}
+          </WoodButton>
         </div>
+        <label class="feedback__log-option">
+          <input v-model="includeLog" type="checkbox" />
+          <span>诊断包附带最新日志尾部（最多 200 KB，已脱敏）</span>
+        </label>
+        <p v-if="exportedPath" class="feedback__exported mono small">
+          已导出：{{ exportedPath }}
+        </p>
 
         <p class="feedback__privacy">
           表单与日志链接都是公开的。预览里已隐藏用户目录，请不要再粘贴账号令牌、密码或真实姓名。
@@ -215,6 +290,25 @@ function searchExisting() {
   background: var(--panel);
   color: var(--ink-soft);
   font-size: var(--text-sm);
+}
+
+.feedback__log-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.feedback__log-option input {
+  accent-color: var(--moss);
+}
+
+.feedback__exported {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
 }
 
 .feedback__env {

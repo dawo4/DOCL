@@ -47,6 +47,64 @@ const buttonText = computed(() => {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b > 150 ? "#2b2118" : "#fff8ea";
 });
 
+/// 解析 #rgb / #rrggbb 为 RGB，供 WCAG 对比度检测使用
+function parseHex(value: string): [number, number, number] | null {
+  const clean = value.replace("#", "").trim();
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((ch) => ch + ch)
+          .join("")
+      : clean;
+  if (!/^[0-9a-f]{6}$/i.test(full)) return null;
+  const num = Number.parseInt(full, 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function relativeLuminance(value: string): number | null {
+  const rgb = parseHex(value);
+  if (!rgb) return null;
+  const [r, g, b] = rgb.map((channel) => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/// 任一颜色格式非法时返回 null，不能按黑色（亮度 0）误判
+function contrastRatio(a: string, b: string): number | null {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  if (la === null || lb === null) return null;
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+const contrastChecks = computed(() => {
+  const pairs = [
+    { label: "标题 / 卡片", a: draft.title, b: draft.panel, min: 3 },
+    { label: "正文 / 卡片", a: draft.text, b: draft.panel, min: 4.5 },
+    { label: "正文 / 页面", a: draft.text, b: draft.paper, min: 4.5 },
+    { label: "次要文字 / 卡片", a: draft.muted, b: draft.panel, min: 4.5 },
+  ];
+  return pairs.map(({ a, b, ...item }) => {
+    const ratio = contrastRatio(a, b);
+    if (ratio === null) {
+      return { ...item, ratio: null, ok: true, invalid: true };
+    }
+    return {
+      ...item,
+      ratio: Math.round(ratio * 10) / 10,
+      ok: ratio >= item.min,
+      invalid: false,
+    };
+  });
+});
+
+const lowContrast = computed(() =>
+  contrastChecks.value.filter((item) => !item.ok).map((item) => item.label)
+);
+
 function toggle(key: ColorKey) {
   openKey.value = openKey.value === key ? null : key;
 }
@@ -91,7 +149,7 @@ function save() {
 
       <label class="editor__name">
         <span class="editor__name-label">主题名称</span>
-        <WoodInput v-model="draft.name" placeholder="例如：深海夜航" />
+        <WoodInput v-model="draft.name" placeholder="例如：下界要塞" />
       </label>
 
       <div class="editor__slots">
@@ -113,6 +171,25 @@ function save() {
               @update:model-value="draft[slot.key] = $event"
             />
           </div>
+        </div>
+      </div>
+
+      <div class="editor__contrast" :class="{ 'editor__contrast--warn': lowContrast.length > 0 }">
+        <div class="editor__contrast-head">
+          <strong>对比度检测</strong>
+          <span v-if="lowContrast.length === 0">文字与底色对比度良好</span>
+          <span v-else>偏低：{{ lowContrast.join("、") }}</span>
+        </div>
+        <div class="editor__contrast-grid">
+          <span
+            v-for="item in contrastChecks"
+            :key="item.label"
+            class="editor__contrast-item"
+            :class="{ 'editor__contrast-item--bad': !item.ok }"
+          >
+            {{ item.label }}
+            {{ item.ratio === null ? "颜色格式无效" : `${item.ratio.toFixed(1)}:1` }}
+          </span>
         </div>
       </div>
 
@@ -211,6 +288,54 @@ function save() {
   color: var(--pv-accent);
   font-size: var(--text-xs);
   font-weight: 700;
+}
+
+.editor__contrast {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.editor__contrast--warn {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 12%, var(--paper-2));
+}
+
+.editor__contrast-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+}
+
+.editor__contrast-head strong {
+  color: var(--ink);
+}
+
+.editor__contrast-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+.editor__contrast-item {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel);
+  color: var(--moss);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.editor__contrast-item--bad {
+  border-color: var(--amber);
+  color: var(--danger);
 }
 
 .editor__name {

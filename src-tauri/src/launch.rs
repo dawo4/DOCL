@@ -9,8 +9,140 @@ use serde::Serialize;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
+
+/// 当前游戏会话的根进程 PID；0 表示没有运行中的游戏。
+/// 放在模块级而不是 AppState，方便等待线程在进程树全部退出后清空。
+static RUNNING_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn running_pid() -> Option<u32> {
+    let pid = RUNNING_PID.load(Ordering::SeqCst);
+    (pid != 0).then_some(pid)
+}
+
+/// 串行化启动流程，避免两次点击同时通过「未运行」检查后互相覆盖运行状态
+static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// 启动流程进行中（已拿到会话但还没写入 RUNNING_PID）。
+/// 让其它命令在启动窗口期也能感知到游戏会话，避免动到正在启动的实例文件。
+static LAUNCHING: AtomicBool = AtomicBool::new(false);
+
+/// 是否有正在启动或运行中的游戏会话
+pub fn session_active() -> bool {
+    LAUNCHING.load(Ordering::SeqCst) || running_pid().is_some()
+}
+
+/// 只在槽里仍记录该 PID 时清零：防止旧会话的等待线程误清后来启动的新会话
+fn clear_pid_if_owner(slot: &AtomicU32, pid: u32) -> bool {
+    slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// Windows Job 槽位同样按所属根 PID 匹配，清理与终止都不能跨会话操作
+#[cfg(windows)]
+fn clear_job_if_owner(slot: &mut Option<(u32, isize)>, pid: u32) -> bool {
+    if slot.is_some_and(|(owner, _)| owner == pid) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn job_handle_for(slot: Option<(u32, isize)>, pid: u32) -> Option<isize> {
+    slot.filter(|(owner, _)| *owner == pid).map(|(_, handle)| handle)
+}
+
+/// 启动会话 guard：持有期间标记 LAUNCHING 并独占启动锁，释放时清除启动中标记。
+#[derive(Debug)]
+struct SessionGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        LAUNCHING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 取得启动互斥并确认当前没有运行中的游戏；返回的 guard 持有期间会阻止其它启动。
+fn begin_session() -> Result<SessionGuard> {
+    let lock = LAUNCH_LOCK
+        .try_lock()
+        .map_err(|_| anyhow!("游戏正在启动或运行中，请稍候"))?;
+    if let Some(pid) = running_pid() {
+        bail!("游戏已在运行（PID {pid}）");
+    }
+    LAUNCHING.store(true, Ordering::SeqCst);
+    Ok(SessionGuard { _lock: lock })
+}
+
+/// 记录 Job 句柄及其所属根 PID，清理 / 终止时只处理匹配的会话
+#[cfg(windows)]
+static RUNNING_JOB: Mutex<Option<(u32, isize)>> = Mutex::new(None);
+
+/// Windows Job Object：把游戏进程及其后续子进程（例如 lwjgl3ify Relauncher
+/// 重新拉起的 JVM）放进同一个作业，用于判断整棵进程树何时真正退出。
+#[cfg(windows)]
+struct JobHandle(isize);
+
+#[cfg(windows)]
+impl JobHandle {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let process = child.as_raw_handle() as HANDLE;
+            if AssignProcessToJobObject(job, process) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as isize))
+        }
+    }
+
+    fn handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0 as usize as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle(),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.handle());
+        }
+    }
+}
 
 #[derive(Serialize, Clone)]
 pub struct LogLine {
@@ -1105,6 +1237,7 @@ pub fn spawn(
     account: &Account,
     server: Option<&ServerTarget>,
 ) -> Result<u32> {
+    let _launch_guard = begin_session()?;
     let merged = install::resolve_detail(cfg, version_id)?;
     let game_dir = crate::instance::game_dir(cfg, version_id);
     let mods_dir = game_dir.join("mods");
@@ -1183,6 +1316,15 @@ pub fn spawn(
     let stats_version = version_id.to_string();
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    RUNNING_PID.store(pid, Ordering::SeqCst);
+    #[cfg(windows)]
+    let job = JobHandle::attach(&child);
+    #[cfg(windows)]
+    if let Some(job) = &job {
+        if let Ok(mut slot) = RUNNING_JOB.lock() {
+            *slot = Some((pid, job.0));
+        }
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -1259,11 +1401,40 @@ pub fn spawn(
     std::thread::spawn(move || {
         let status = child.wait();
         let code = status.as_ref().ok().and_then(|s| s.code());
+        // lwjgl3ify Relauncher 等机制会拉起新的 JVM 后让原进程退出；
+        // 原进程退出不代表游戏结束，必须等同一 Job 里的子进程也全部退出。
+        #[cfg(windows)]
+        if let Some(job) = &job {
+            if job.active_processes().map(|count| count > 0).unwrap_or(false) {
+                if let Some(logger) = &logger {
+                    if let Ok(mut writer) = logger.lock() {
+                        let _ = writeln!(
+                            writer,
+                            "=== 原进程已退出，但仍有游戏子进程在运行（可能由 lwjgl3ify 等重启），继续等待 ==="
+                        );
+                        let _ = writer.flush();
+                    }
+                }
+                loop {
+                    match job.active_processes() {
+                        Some(0) | None => break,
+                        _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    }
+                }
+            }
+        }
         if let Some(logger) = &logger {
             if let Ok(mut writer) = logger.lock() {
                 let _ = writeln!(writer, "=== 游戏退出：代码 {code:?}（pid {pid}）===");
                 let _ = writer.flush();
             }
+        }
+        // 整棵进程树结束后再清空运行状态，避免后端仍认为有游戏占用文件；
+        // 只清自己这一场会话，防止旧等待线程误清后来启动的新会话
+        let _ = clear_pid_if_owner(&RUNNING_PID, pid);
+        #[cfg(windows)]
+        if let Ok(mut slot) = RUNNING_JOB.lock() {
+            clear_job_if_owner(&mut slot, pid);
         }
         // 先记录本次游玩时长，再通知前端刷新，否则版本页会读到旧数据
         let ended = std::time::SystemTime::now()
@@ -1277,12 +1448,33 @@ pub fn spawn(
         if code == Some(0) {
             crate::crash::save_mod_snapshot(&snapshot_version, &mods_dir);
         }
+        #[cfg(windows)]
+        drop(job);
     });
 
     Ok(pid)
 }
 
 pub fn kill(pid: u32) -> Result<()> {
+    // 优先结束整个 Job（覆盖 Relauncher 拉起的新 JVM），失败再退回 taskkill
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if let Ok(guard) = RUNNING_JOB.lock() {
+            // 只终止与请求 PID 匹配的会话，避免误杀新启动的游戏
+            if let Some(handle) = job_handle_for(*guard, pid) {
+                let ok = unsafe {
+                    TerminateJobObject(
+                        handle as usize as windows_sys::Win32::Foundation::HANDLE,
+                        1,
+                    )
+                };
+                if ok != 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let mut cmd = Command::new("taskkill");
     cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(Stdio::null())
@@ -1300,6 +1492,28 @@ pub fn kill(pid: u32) -> Result<()> {
 mod extra_classpath_tests {
     use super::*;
     use std::io::Write;
+
+    /// Windows Job Object 应能绑定游戏进程，并在进程退出后归零
+    #[cfg(windows)]
+    #[test]
+    fn job_object_tracks_child_process_lifetime() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = JobHandle::attach(&child).expect("应能创建并绑定 Job Object");
+        assert!(job.active_processes().map(|count| count >= 1).unwrap_or(false));
+        let _ = child.wait();
+        for _ in 0..50 {
+            if job.active_processes() == Some(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(job.active_processes(), Some(0));
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -1485,5 +1699,47 @@ mod tests {
                 "当前 ACP={acp}，emoji 应当被判定为不可表示"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    /// 启动互斥保护：前一次启动尚未释放时，第二次启动必须直接失败
+    #[test]
+    fn launch_lock_rejects_concurrent_session() {
+        let guard = begin_session().expect("空闲时应能开始会话");
+        // 拿到会话但 PID 还没写入的启动窗口期内，其它命令也要能感知会话占用
+        assert!(session_active(), "会话持有期间应标记为占用中");
+        let err = begin_session().expect_err("已有会话持有锁时不能重复启动");
+        assert!(err.to_string().contains("正在启动或运行中"), "{err}");
+        drop(guard);
+        assert!(!session_active(), "会话释放后应恢复空闲");
+        let again = begin_session().expect("释放后应能再次启动");
+        drop(again);
+    }
+
+    /// 旧会话的等待线程只清自己的 PID，不能把后来启动的新会话清掉
+    #[test]
+    fn stale_session_does_not_clear_new_running_pid() {
+        let slot = AtomicU32::new(200);
+        assert!(!clear_pid_if_owner(&slot, 100));
+        assert_eq!(slot.load(Ordering::SeqCst), 200);
+        assert!(clear_pid_if_owner(&slot, 200));
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+    }
+
+    /// Job 槽位同样按所属根 PID 匹配：旧会话不能清掉或终止新会话的 Job
+    #[cfg(windows)]
+    #[test]
+    fn stale_session_keeps_new_job_slot() {
+        let mut slot = Some((200, 0x1234));
+        assert!(!clear_job_if_owner(&mut slot, 100));
+        assert_eq!(slot, Some((200, 0x1234)));
+        assert_eq!(job_handle_for(slot, 100), None);
+        assert_eq!(job_handle_for(slot, 200), Some(0x1234));
+        assert!(clear_job_if_owner(&mut slot, 200));
+        assert_eq!(slot, None);
     }
 }

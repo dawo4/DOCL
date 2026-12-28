@@ -39,7 +39,6 @@ import {
   installWorld,
   isFavorite,
   notify,
-  openInstance,
   refreshFavorites,
   refreshVersions,
   store,
@@ -3751,8 +3750,8 @@ async function confirmImport() {
 
 .pack-modal__card {
   position: relative;
-  width: min(560px, calc(100vw - 56px));
-  max-height: calc(100vh - 72px);
+  width: min(560px, calc(100vw / var(--ui-scale, 1) - 56px));
+  max-height: calc(100vh / var(--ui-scale, 1) - 72px);
   overflow-y: auto;
   padding: 20px 22px;
   border-radius: 2px;
@@ -4369,13 +4368,13 @@ button.cf-side__author:hover {
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  max-width: min(92vw, 1280px);
-  max-height: 90vh;
+  max-width: min(1280px, calc(92vw / var(--ui-scale, 1)));
+  max-height: calc(90vh / var(--ui-scale, 1));
 }
 
 .cf-lightbox__image {
-  max-width: min(92vw, 1280px);
-  max-height: 78vh;
+  max-width: min(1280px, calc(92vw / var(--ui-scale, 1)));
+  max-height: calc(78vh / var(--ui-scale, 1));
   min-width: 180px;
   min-height: 120px;
   object-fit: contain;
@@ -4530,7 +4529,7 @@ button.cf-side__author:hover {
   z-index: 60;
   display: grid;
   gap: 8px;
-  width: min(320px, calc(100vw - 40px));
+  width: min(320px, calc(100vw / var(--ui-scale, 1) - 40px));
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--line-strong) 55%, transparent);
   border-radius: 3px;
@@ -4660,7 +4659,7 @@ button.cf-side__author:hover {
   }
 
   .cf-lightbox__image {
-    max-height: 68vh;
+    max-height: calc(68vh / var(--ui-scale, 1));
   }
 }
 </style>

@@ -26,10 +26,27 @@ pub struct VersionMismatch {
 }
 
 #[derive(Debug, Serialize)]
+pub struct DuplicateFile {
+    pub file: String,
+    /// 文件修改时间（Unix 秒），用于默认保留较新的一份
+    pub modified: u64,
+    /// jar 声明的显示名；没有时为空
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DuplicateGroup {
     pub id: String,
     pub files: Vec<String>,
     pub names: Vec<String>,
+    pub details: Vec<DuplicateFile>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictChoice {
+    /// 按钮文案，例如「禁用 OptiFine」
+    pub label: String,
+    pub file: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +63,8 @@ pub struct ModConflict {
     pub title: String,
     pub files: Vec<String>,
     pub hint: String,
+    /// 可直接点击禁用的候选文件
+    pub choices: Vec<ConflictChoice>,
 }
 
 #[derive(Debug, Serialize)]
@@ -426,6 +445,22 @@ fn files_matching(installed: &[InstalledModInfo], files: &[String], keyword: &st
     matched
 }
 
+fn conflict_label(installed: &[InstalledModInfo], file: &str) -> String {
+    installed
+        .iter()
+        .find(|item| item.file.eq_ignore_ascii_case(file))
+        .and_then(|item| item.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(file)
+                .file_stem()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| file.to_string())
+        })
+}
+
 fn known_conflicts(installed: &[InstalledModInfo], files: &[String]) -> Vec<ModConflict> {
     let mut conflicts = Vec::new();
     let optifine = files_matching(installed, files, "optifine");
@@ -459,12 +494,20 @@ fn known_conflicts(installed: &[InstalledModInfo], files: &[String]) -> Vec<ModC
             continue;
         }
         let mut files = optifine.clone();
-        files.extend(others);
+        files.extend(others.iter().cloned());
+        let mut choices = Vec::new();
+        for file in optifine.iter().chain(others.iter()) {
+            choices.push(ConflictChoice {
+                label: format!("禁用 {}", conflict_label(installed, file)),
+                file: file.clone(),
+            });
+        }
         conflicts.push(ModConflict {
             kind: "known-pair".into(),
             title: title.into(),
             files,
             hint: hint.into(),
+            choices,
         });
     }
     conflicts
@@ -479,20 +522,55 @@ pub fn check(cfg: &Config, version_id: &str) -> Result<ModCheckReport> {
     let dependencies = crate::moddeps::declared_dependencies(&mods_dir, &loader);
     let (missing, mismatched, unparsed) = evaluate(&installed, &dependencies);
 
+    let names_by_file: HashMap<String, String> = installed
+        .iter()
+        .filter_map(|item| {
+            item.name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| (item.file.to_ascii_lowercase(), name))
+        })
+        .collect();
     let duplicates: Vec<DuplicateGroup> = crate::moddeps::duplicate_mods(&mods_dir)
         .into_iter()
-        .map(|item| DuplicateGroup {
-            id: item.id,
-            files: item
+        .map(|item| {
+            let files: Vec<String> = item
                 .files
-                .into_iter()
+                .iter()
                 .map(|path| {
                     path.file_name()
                         .map(|name| name.to_string_lossy().to_string())
                         .unwrap_or_default()
                 })
-                .collect(),
-            names: item.names,
+                .collect();
+            let details = item
+                .files
+                .iter()
+                .zip(files.iter())
+                .map(|(path, file)| {
+                    let modified = std::fs::metadata(path)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    let name = names_by_file
+                        .get(&file.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_default();
+                    DuplicateFile {
+                        file: file.clone(),
+                        modified,
+                        name,
+                    }
+                })
+                .collect();
+            DuplicateGroup {
+                id: item.id,
+                files,
+                names: item.names,
+                details,
+            }
         })
         .collect();
 
@@ -503,6 +581,7 @@ pub fn check(cfg: &Config, version_id: &str) -> Result<ModCheckReport> {
             title: "当前实例是原版".into(),
             files: Vec::new(),
             hint: "原版不会加载 Mod，请先给实例安装 Forge / Fabric / NeoForge 等加载器。".into(),
+            choices: Vec::new(),
         });
     }
 

@@ -25,6 +25,17 @@ export function pageItems(page: number, totalPages: number): (number | "…")[] 
   return out;
 }
 
+/// 读取根节点上的界面缩放系数（--ui-scale）。
+/// body 通过 transform 缩放后，getBoundingClientRect 返回视觉坐标，
+/// fixed 弹层写 left/top 时需除以该系数才能落在正确位置。
+export function uiScale(): number {
+  if (typeof window === "undefined") return 1;
+  const raw = Number.parseFloat(
+    getComputedStyle(document.documentElement).getPropertyValue("--ui-scale")
+  );
+  return Number.isFinite(raw) && raw > 0 ? raw : 1;
+}
+
 /// 详情页外链与图片地址只接受 http(s)，避免把 javascript: / file: 交给系统浏览器或代理
 export function isHttpUrl(url?: string | null): boolean {
   if (!url) return false;

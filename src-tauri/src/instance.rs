@@ -3,13 +3,20 @@ use crate::install;
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn meta_path() -> PathBuf {
     config::data_dir().join("instances.json")
 }
+
+/// 串行化实例改名 / 复制：避免并发操作通过同一个存在性检查，回滚时互相删除半成品。
+static INSTANCE_MUTATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 每个版本独立的元数据与启动覆盖项，按版本 ID 存储。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -50,8 +57,8 @@ fn load_map() -> HashMap<String, InstanceMeta> {
 }
 
 fn save_map(map: &HashMap<String, InstanceMeta>) -> Result<()> {
-    std::fs::create_dir_all(config::data_dir())?;
-    std::fs::write(meta_path(), serde_json::to_vec_pretty(map)?)?;
+    // 用原子写入，避免写到一半崩溃留下半截 instances.json 导致全部实例设置丢失
+    config::write_atomic(&meta_path(), &serde_json::to_vec_pretty(map)?)?;
     Ok(())
 }
 
@@ -93,14 +100,618 @@ pub(crate) fn preserve_managed(incoming: &mut InstanceMeta, existing: &InstanceM
     }
 }
 
+/// 校验实例 ID（同时也是版本目录名）。
+/// 允许中文与常见标点，但拒绝路径分隔符、Windows 非法字符、控制字符与保留设备名。
+pub fn validate_instance_id(raw: &str) -> Result<String> {
+    let value = raw.trim().trim_end_matches(['.', ' ']);
+    if value.is_empty() {
+        bail!("实例 ID 不能为空");
+    }
+    if value == "." || value == ".." {
+        bail!("实例 ID 不能是 . 或 ..");
+    }
+    if value.chars().count() > 64 {
+        bail!("实例 ID 不能超过 64 个字符");
+    }
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        bail!("实例 ID 不能包含 \\ / : * ? \" < > | 或控制字符");
+    }
+    if value.ends_with('.') || value.ends_with(' ') {
+        bail!("实例 ID 不能以点或空格结尾");
+    }
+    let base = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && base[3..].chars().all(|ch| ch.is_ascii_digit()));
+    if reserved {
+        bail!("实例 ID 不能使用 Windows 保留名称：{value}");
+    }
+    Ok(value.to_string())
+}
+
+/// 校验已有实例 ID：必须是单一安全路径段，防止通过旧 ID 做目录穿越。
+pub(crate) fn validate_existing_id(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\'])
+        || value.chars().any(|ch| ch.is_control() || ch == ':' || ch == '*')
+        || Path::new(value).components().count() != 1
+    {
+        bail!("无效的实例 ID：{raw}");
+    }
+    Ok(value.to_string())
+}
+
+/// 重写版本清单里的 id / jar 字段，让目录改名后的清单仍指向自己。
+fn rewrite_version_json(bytes: &[u8], old_id: &str, new_id: &str) -> Result<Vec<u8>> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).context("解析版本清单失败")?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("版本清单格式不正确"))?;
+    object.insert("id".into(), serde_json::Value::String(new_id.to_string()));
+    if object.get("jar").and_then(serde_json::Value::as_str) == Some(old_id) {
+        object.insert("jar".into(), serde_json::Value::String(new_id.to_string()));
+    }
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+/// 找出仍继承目标版本的实例，用于改名前的引用保护。
+fn referencing_versions(cfg: &Config, target: &str) -> Vec<String> {
+    let mut out: Vec<String> = install::version_ids(cfg)
+        .into_iter()
+        .filter(|id| id != target)
+        .filter(|id| {
+            install::resolve_detail(cfg, id)
+                .map(|merged| merged.chain.iter().any(|part| part == target))
+                .unwrap_or(false)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// 复制目录时按顶层名字过滤（用于复制实例时跳过日志、崩溃报告等）。
+fn copy_dir_filtered(
+    src: &Path,
+    dest: &Path,
+    skip_top: &[&str],
+    include_saves: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if skip_top.iter().any(|item| lower == *item)
+            || (!include_saves && lower == "saves")
+        {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir_filtered(&path, &target, &[], true)?;
+        } else if kind.is_file() {
+            std::fs::copy(&path, &target)
+                .with_context(|| format!("复制文件失败：{}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn icon_files_for(version_id: &str) -> Vec<(PathBuf, String)> {
+    let stem = icon_stem(version_id);
+    let Ok(entries) = std::fs::read_dir(icon_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let file_stem = path.file_stem()?.to_string_lossy().to_string();
+            if file_stem != stem {
+                return None;
+            }
+            let ext = path
+                .extension()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            Some((path, ext))
+        })
+        .collect()
+}
+
+/// 在内存元数据表里迁移实例 key，并同步其它实例 owned_deps 中的旧引用。
+fn rename_meta_map(
+    map: &mut HashMap<String, InstanceMeta>,
+    cfg: &Config,
+    old_id: &str,
+    new_id: &str,
+) {
+    let old_key = meta_key(cfg, old_id);
+    let new_key = meta_key(cfg, new_id);
+    if let Some(mut meta) = map.remove(&old_key).or_else(|| map.remove(old_id)) {
+        if let Some(owned) = meta.owned_deps.as_mut() {
+            owned.retain(|id| id != old_id && id != new_id);
+        }
+        map.insert(new_key, meta);
+    }
+    let old_dir = cfg.game_root().join("versions").join(old_id);
+    let new_dir = cfg.game_root().join("versions").join(new_id);
+    let old_text = old_dir.to_string_lossy().to_string();
+    let new_text = new_dir.to_string_lossy().to_string();
+    for meta in map.values_mut() {
+        if let Some(owned) = meta.owned_deps.as_mut() {
+            for id in owned.iter_mut() {
+                if id == old_id {
+                    *id = new_id.to_string();
+                }
+            }
+        }
+        // 额外 classpath 可能指向旧实例目录，跟着改到新目录
+        if let Some(entries) = meta.extra_classpath.as_mut() {
+            for entry in entries.iter_mut() {
+                if let Some(rest) = entry.strip_prefix(&old_text) {
+                    if rest.is_empty()
+                        || rest.starts_with('\\')
+                        || rest.starts_with('/')
+                    {
+                        *entry = format!("{new_text}{rest}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 重命名后迁移按旧 ID 存在启动器数据目录里的本地数据（尽力而为，不阻断改名）。
+fn migrate_instance_local_data(
+    cfg: &Config,
+    old_id: &str,
+    new_id: &str,
+    old_mods_dir: &Path,
+    new_mods_dir: &Path,
+) {
+    let old_backup = config_backup_root(cfg, old_id);
+    let new_backup = config_backup_root(cfg, new_id);
+    if old_backup.is_dir() && old_backup != new_backup && !new_backup.exists() {
+        if let Some(parent) = new_backup.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(&old_backup, &new_backup);
+    }
+    crate::repair::rename_backups(cfg, old_id, new_id);
+    crate::crash::rename_mod_snapshot(old_id, new_id, old_mods_dir, new_mods_dir);
+    crate::stats::rename_version(old_id, new_id);
+}
+
+/// 找出与给定 ID 在服务端目录或图标文件名上有损映射冲突的其它实例。
+fn storage_conflict(cfg: &Config, version_id: &str, ignore: Option<&str>) -> Option<String> {
+    let server = crate::server::safe_id(version_id);
+    let icon = icon_stem(version_id);
+    let mut others: Vec<String> = install::version_ids(cfg).into_iter().collect();
+    others.sort();
+    others.into_iter().find(|other| {
+        Some(other.as_str()) != ignore
+            && other != version_id
+            && (crate::server::safe_id(other) == server || icon_stem(other) == icon)
+    })
+}
+
+fn shares_icon_stem(cfg: &Config, version_id: &str) -> bool {
+    let icon = icon_stem(version_id);
+    install::version_ids(cfg)
+        .into_iter()
+        .any(|other| other != version_id && icon_stem(&other) == icon)
+}
+
+fn shares_server_dir(cfg: &Config, version_id: &str) -> bool {
+    let server = crate::server::safe_id(version_id);
+    install::version_ids(cfg)
+        .into_iter()
+        .any(|other| other != version_id && crate::server::safe_id(&other) == server)
+}
+
+/// 重命名实例：迁移版本目录、清单 / jar 文件名、图标、服务端目录与元数据。
+/// 任一步失败按逆序回滚，避免留下半改名状态。
+pub fn rename_instance(cfg: &Config, old_id: &str, new_id_raw: &str) -> Result<InstanceInfo> {
+    let _mutate_guard = INSTANCE_MUTATE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let old_id = validate_existing_id(old_id)?;
+    let new_id = validate_instance_id(new_id_raw)?;
+    if new_id == old_id {
+        bail!("新实例 ID 不能与原实例相同");
+    }
+    // 新 ID 不能与其它实例在服务端目录 / 图标文件名上发生有损映射冲突
+    if let Some(other) = storage_conflict(cfg, &new_id, Some(&old_id)) {
+        bail!("新实例 ID 与「{other}」的服务端目录或图标文件名冲突，请换一个 ID");
+    }
+    let old_dir = install::resolve_version_dir(cfg, &old_id);
+    let old_json = old_dir.join(format!("{old_id}.json"));
+    if !old_json.is_file() {
+        bail!("实例不存在：{old_id}");
+    }
+    let new_dir = install::resolve_version_dir(cfg, &new_id);
+    if new_dir.exists() || install::is_installed(cfg, &new_id) {
+        bail!("目标实例 ID 已存在：{new_id}");
+    }
+    let referrers = referencing_versions(cfg, &old_id);
+    if !referrers.is_empty() {
+        bail!(
+            "以下版本仍继承该实例，无法重命名：{}",
+            referrers.join("、")
+        );
+    }
+    let old_json_bytes = std::fs::read(&old_json)
+        .with_context(|| format!("读取版本清单失败：{}", old_json.display()))?;
+    let new_json_bytes = rewrite_version_json(&old_json_bytes, &old_id, &new_id)?;
+
+    // 图标重命名计划：先检查目标冲突，再统一执行，失败时按记录回滚。
+    // 旧图标文件名若与其它实例共用（ID 有损映射冲突），改为复制，避免把别人的图标搬走。
+    let old_icon_files = icon_files_for(&old_id);
+    let new_icon_stem = icon_stem(&new_id);
+    let old_icon_stem = icon_stem(&old_id);
+    let icon_shared = shares_icon_stem(cfg, &old_id);
+    let mut icon_plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if old_icon_stem != new_icon_stem {
+        for (path, ext) in &old_icon_files {
+            let suffix = if ext.is_empty() {
+                new_icon_stem.clone()
+            } else {
+                format!("{new_icon_stem}.{ext}")
+            };
+            let target = icon_dir().join(suffix);
+            if target.exists() {
+                bail!("目标实例的图标文件已存在：{}", target.display());
+            }
+            icon_plan.push((path.clone(), target));
+        }
+    }
+
+    // 服务端目录改名计划：与其它实例共用同一映射目录时不搬走，避免影响对方的服务端数据
+    let old_server = crate::server::instance_server_dir(cfg, &old_id);
+    let new_server = crate::server::instance_server_dir(cfg, &new_id);
+    let rename_server =
+        old_server.is_dir() && old_server != new_server && !shares_server_dir(cfg, &old_id);
+    if rename_server && new_server.exists() {
+        bail!("目标实例的服务端目录已存在：{}", new_server.display());
+    }
+
+    let old_map = load_map();
+    let mut new_map = old_map.clone();
+    // 必须在 save_map 之前算出旧实例的 mods 目录：meta 迁移后 game_dir(old_id)
+    // 会退回全局隔离设置，与实例显式 isolated 不一致时快照会迁错位置
+    let old_isolated = get(cfg, &old_id).isolated.unwrap_or(cfg.version_isolation);
+    let old_mods_dir = if old_isolated {
+        old_dir.join("mods")
+    } else {
+        cfg.game_root().join("mods")
+    };
+    let new_mods_dir = if old_isolated {
+        new_dir.join("mods")
+    } else {
+        cfg.game_root().join("mods")
+    };
+    rename_meta_map(&mut new_map, cfg, &old_id, &new_id);
+
+    let has_jar = old_dir.join(format!("{old_id}.jar")).is_file();
+    let mut dir_moved = false;
+    let mut json_renamed = false;
+    let mut json_written = false;
+    let mut jar_renamed = false;
+    let mut icons_renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut icons_copied: Vec<PathBuf> = Vec::new();
+    let mut server_renamed = false;
+    let mut map_saved = false;
+
+    let outcome = (|| -> Result<()> {
+        std::fs::rename(&old_dir, &new_dir)
+            .with_context(|| format!("移动实例目录失败：{}", old_dir.display()))?;
+        dir_moved = true;
+
+        let new_json_path = new_dir.join(format!("{new_id}.json"));
+        std::fs::rename(new_dir.join(format!("{old_id}.json")), &new_json_path)
+            .context("重命名版本清单失败")?;
+        json_renamed = true;
+        crate::config::write_atomic(&new_json_path, &new_json_bytes)
+            .context("写入版本清单失败")?;
+        json_written = true;
+
+        if has_jar {
+            std::fs::rename(
+                new_dir.join(format!("{old_id}.jar")),
+                new_dir.join(format!("{new_id}.jar")),
+            )
+            .context("重命名版本 jar 失败")?;
+            jar_renamed = true;
+        }
+        for (from, to) in &icon_plan {
+            if icon_shared {
+                std::fs::copy(from, to).context("复制实例图标失败")?;
+                icons_copied.push(to.clone());
+            } else {
+                std::fs::rename(from, to).context("重命名实例图标失败")?;
+                icons_renamed.push((from.clone(), to.clone()));
+            }
+        }
+        if rename_server {
+            std::fs::rename(&old_server, &new_server).context("重命名服务端目录失败")?;
+            server_renamed = true;
+        }
+        save_map(&new_map).context("写入实例元数据失败")?;
+        map_saved = true;
+        Ok(())
+    })();
+
+    if let Err(error) = outcome {
+        if map_saved {
+            let _ = save_map(&old_map);
+        }
+        if server_renamed {
+            let _ = std::fs::rename(&new_server, &old_server);
+        }
+        for (from, to) in icons_renamed.iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+        for path in icons_copied.iter().rev() {
+            let _ = std::fs::remove_file(path);
+        }
+        if jar_renamed {
+            let _ = std::fs::rename(
+                new_dir.join(format!("{new_id}.jar")),
+                new_dir.join(format!("{old_id}.jar")),
+            );
+        }
+        if json_renamed {
+            let new_json_path = new_dir.join(format!("{new_id}.json"));
+            let old_json_path = new_dir.join(format!("{old_id}.json"));
+            // 先把新清单改回旧文件名保留文件本体，再把原始字节写回；
+            // 即使写回失败，旧文件名下也仍有一份清单，不会直接丢文件
+            if new_json_path.exists() {
+                let _ = std::fs::rename(&new_json_path, &old_json_path);
+            }
+            let _ = crate::config::write_atomic(&old_json_path, &old_json_bytes);
+        }
+        if dir_moved {
+            let _ = std::fs::rename(&new_dir, &old_dir);
+        }
+        return Err(error.context("重命名实例失败，已尝试回滚"));
+    }
+
+    migrate_instance_local_data(cfg, &old_id, &new_id, &old_mods_dir, &new_mods_dir);
+    // 图标字段保持原样；info() 会按新 ID 重新查找图标文件
+    info(cfg, &new_id)
+}
+
+/// 复制实例到新 ID：默认复制 mods / config 等内容，排除日志、崩溃报告、调试与 natives；
+/// 存档是否复制由 `include_saves` 决定。复制结果强制独立目录，避免与原实例互相影响。
+pub fn clone_instance(
+    cfg: &Config,
+    old_id: &str,
+    new_id_raw: &str,
+    include_saves: bool,
+) -> Result<InstanceInfo> {
+    let _mutate_guard = INSTANCE_MUTATE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let old_id = validate_existing_id(old_id)?;
+    let new_id = validate_instance_id(new_id_raw)?;
+    if new_id == old_id {
+        bail!("新实例 ID 不能与原实例相同");
+    }
+    // 与改名一致：新 ID 不能在服务端目录 / 图标文件名上与已有实例有损映射冲突
+    if let Some(other) = storage_conflict(cfg, &new_id, None) {
+        bail!("新实例 ID 与「{other}」的服务端目录或图标文件名冲突，请换一个 ID");
+    }
+    let old_dir = install::resolve_version_dir(cfg, &old_id);
+    let old_json = old_dir.join(format!("{old_id}.json"));
+    if !old_json.is_file() {
+        bail!("实例不存在：{old_id}");
+    }
+    let new_dir = install::resolve_version_dir(cfg, &new_id);
+    if new_dir.exists() || install::is_installed(cfg, &new_id) {
+        bail!("目标实例 ID 已存在：{new_id}");
+    }
+    let previous_meta = {
+        let map = load_map();
+        (
+            map.get(&meta_key(cfg, &new_id)).cloned(),
+            map.get(&new_id).cloned(),
+        )
+    };
+    let old_meta = get(cfg, &old_id);
+    let isolated = old_meta.isolated.unwrap_or(cfg.version_isolation);
+    let old_json_bytes = std::fs::read(&old_json)
+        .with_context(|| format!("读取版本清单失败：{}", old_json.display()))?;
+    let new_json_bytes = rewrite_version_json(&old_json_bytes, &old_id, &new_id)?;
+
+    let mut copied_icons: Vec<PathBuf> = Vec::new();
+    let outcome = (|| -> Result<()> {
+        std::fs::create_dir_all(&new_dir)?;
+        if isolated {
+            copy_dir_filtered(
+                &old_dir,
+                &new_dir,
+                &["logs", "crash-reports", "debug", "natives"],
+                include_saves,
+            )?;
+            let copied_json = new_dir.join(format!("{old_id}.json"));
+            if copied_json.exists() {
+                std::fs::remove_file(&copied_json)?;
+            }
+            crate::config::write_atomic(&new_dir.join(format!("{new_id}.json")), &new_json_bytes)?;
+            let copied_jar = new_dir.join(format!("{old_id}.jar"));
+            if copied_jar.is_file() {
+                std::fs::rename(copied_jar, new_dir.join(format!("{new_id}.jar")))?;
+            }
+        } else {
+            // 非隔离实例的内容在游戏根目录：复制共享内容到新实例目录，并标记为独立
+            crate::config::write_atomic(&new_dir.join(format!("{new_id}.json")), &new_json_bytes)?;
+            let old_jar = old_dir.join(format!("{old_id}.jar"));
+            if old_jar.is_file() {
+                std::fs::copy(&old_jar, new_dir.join(format!("{new_id}.jar")))?;
+            }
+            let root = cfg.game_root();
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "versions"
+                            | "libraries"
+                            | "assets"
+                            | "logs"
+                            | "crash-reports"
+                            | "debug"
+                            | "natives"
+                            | "docl-servers"
+                            | ".docl-pack.json"
+                    ) || (!include_saves && lower == "saves")
+                    {
+                        continue;
+                    }
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if kind.is_symlink() {
+                        continue;
+                    }
+                    let target = new_dir.join(entry.file_name());
+                    if kind.is_dir() {
+                        copy_dir_filtered(&entry.path(), &target, &[], true)?;
+                    } else if kind.is_file() {
+                        std::fs::copy(entry.path(), target)?;
+                    }
+                }
+            }
+        }
+
+        // 复制自定义图标；目标图标文件已被占用时放弃，避免覆盖其它实例的图标
+        let old_stem = icon_stem(&old_id);
+        let new_stem = icon_stem(&new_id);
+        if old_stem != new_stem {
+            let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for (path, ext) in icon_files_for(&old_id) {
+                let suffix = if ext.is_empty() {
+                    new_stem.clone()
+                } else {
+                    format!("{new_stem}.{ext}")
+                };
+                let dest = icon_dir().join(suffix);
+                if dest.exists() {
+                    bail!("目标实例图标已存在：{}", dest.display());
+                }
+                plan.push((path, dest));
+            }
+            for (from, to) in plan {
+                std::fs::create_dir_all(icon_dir())?;
+                std::fs::copy(&from, &to)?;
+                copied_icons.push(to);
+            }
+        }
+
+        let mut meta = old_meta.clone();
+        let base_name = old_meta
+            .display_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| old_id.to_string());
+        meta.display_name = Some(format!("{base_name} 副本"));
+        meta.isolated = Some(true);
+        // 副本是独立实例，不应再继承原实例“拥有”的父版本，否则删除副本可能误删父版本
+        meta.owned_deps = None;
+        let old_dir_text = old_dir.to_string_lossy().to_string();
+        let new_dir_text = new_dir.to_string_lossy().to_string();
+        if let Some(entries) = meta.extra_classpath.as_mut() {
+            for entry in entries.iter_mut() {
+                if let Some(rest) = entry.strip_prefix(&old_dir_text) {
+                    if rest.is_empty()
+                        || rest.starts_with('\\')
+                        || rest.starts_with('/')
+                    {
+                        *entry = format!("{new_dir_text}{rest}");
+                    }
+                }
+            }
+        }
+        save(cfg, &new_id, &meta)?;
+        Ok(())
+    })();
+
+    if let Err(error) = outcome {
+        let _ = std::fs::remove_dir_all(&new_dir);
+        // 只回滚本次写入的元数据：目标 ID 若原本就有元数据（例如残留记录），恢复原值而不是删掉
+        let mut map = load_map();
+        match previous_meta.0 {
+            Some(previous) => {
+                map.insert(meta_key(cfg, &new_id), previous);
+            }
+            None => {
+                map.remove(&meta_key(cfg, &new_id));
+            }
+        }
+        match previous_meta.1 {
+            Some(previous) => {
+                map.insert(new_id.clone(), previous);
+            }
+            None => {
+                map.remove(&new_id);
+            }
+        }
+        let _ = save_map(&map);
+        // 只清理本次复制出来的图标，不能按 new_id 整组删除，否则会误删原实例或其它实例共享的图标
+        for path in copied_icons {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error.context("复制实例失败，已清理半成品"));
+    }
+    info(cfg, &new_id)
+}
+
 pub fn remove(cfg: &Config, version_id: &str) -> Result<()> {
+    remove_meta_only(cfg, version_id)?;
+    // 图标文件名按有损映射的 ID 存放：还有其它实例共用同一文件名时不能删，否则会误删别人的图标
+    let icon = icon_stem(version_id);
+    let shared = install::version_ids(cfg)
+        .into_iter()
+        .any(|other| other != version_id && icon_stem(&other) == icon);
+    if !shared {
+        remove_icon_images(version_id);
+    }
+    let _ = std::fs::remove_dir_all(config_backup_root(cfg, version_id));
+    Ok(())
+}
+
+/// 只移除元数据条目，不动图标与备份；复制失败回滚时用，避免误删共享图标。
+fn remove_meta_only(cfg: &Config, version_id: &str) -> Result<()> {
     let mut map = load_map();
     let mut changed = map.remove(&meta_key(cfg, version_id)).is_some();
     changed |= map.remove(version_id).is_some();
     if changed {
         save_map(&map)?;
     }
-    remove_icon_images(version_id);
     Ok(())
 }
 
@@ -792,11 +1403,28 @@ fn expand_rgba(src: &[u8], channels: usize) -> Vec<u8> {
 
 /// 把 PNG 等比缩到最长边 max 以内，编码后转成 data URL；失败时返回 None。
 fn png_thumb_data_url(path: &Path, max: u32) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let bytes = std::fs::read(path).ok()?;
+    png_thumb_bytes(&bytes, max)
+}
+
+fn png_thumb_bytes(bytes: &[u8], max: u32) -> Option<String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     // 16 位图标不剥成 8 位的话，下面按每像素 4 字节展开会整张错位
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    // 先限制尺寸再分配解码缓冲，避免超大图标直接吃光内存
+    let (raw_width, raw_height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if raw_width == 0
+        || raw_height == 0
+        || raw_width > 8192
+        || raw_height > 8192
+        || (raw_width as u64) * (raw_height as u64) > 16_777_216
+    {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let (width, height) = (info.width, info.height);
@@ -939,6 +1567,16 @@ pub struct ConfigText {
     pub encoding: String,
     pub size: u64,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigBackup {
+    pub name: String,
+    pub size: u64,
+    pub created: u64,
+}
+
+/// 每个配置文件最多保留 10 份历史版本
+const CONFIG_BACKUP_LIMIT: usize = 10;
 
 fn config_root(cfg: &Config, version_id: &str) -> Result<PathBuf> {
     let dir = game_dir(cfg, version_id).join("config");
@@ -1148,6 +1786,246 @@ pub fn read_config_text(cfg: &Config, version_id: &str, rel: &str) -> Result<Con
     })
 }
 
+/// 校验相对 config 目录的路径并返回规范化的相对 PathBuf，拒绝绝对路径与 `..`。
+fn config_rel_path(_cfg: &Config, _version_id: &str, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    if rel.trim().is_empty() || rel_path.is_absolute() {
+        bail!("无效的文件路径");
+    }
+    let mut out = PathBuf::new();
+    for part in rel_path.components() {
+        match part {
+            std::path::Component::Normal(value) => out.push(value),
+            _ => bail!("无效的文件路径"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        bail!("无效的文件路径");
+    }
+    Ok(out)
+}
+
+/// 备份目录键：实例 ID + 游戏目录短哈希 + ID 哈希，避免多游戏目录下同名版本
+/// 以及 `a.b` / `a_b` 这类被 icon_stem 归一化成同一前缀的实例串扰。
+fn config_backup_root(cfg: &Config, version_id: &str) -> PathBuf {
+    let dir_text = cfg.game_root().to_string_lossy().to_ascii_lowercase();
+    let hash = format!("{:x}", Sha1::digest(dir_text.as_bytes()));
+    let id_hash = format!("{:x}", Sha1::digest(version_id.as_bytes()));
+    config::data_dir()
+        .join("backups")
+        .join("config")
+        .join(format!(
+            "{}-{}-{}",
+            icon_stem(version_id),
+            &hash[..8],
+            &id_hash[..8]
+        ))
+}
+
+fn config_backup_dir(cfg: &Config, version_id: &str, rel_path: &Path) -> PathBuf {
+    config_backup_root(cfg, version_id).join(rel_path)
+}
+
+fn config_backup_sort_key(name: &str) -> (u128, u32) {
+    let stem = name.strip_suffix(".bak").unwrap_or(name);
+    match stem.split_once('-') {
+        Some((stamp, counter)) => (
+            stamp.parse::<u128>().unwrap_or(0),
+            counter.parse::<u32>().unwrap_or(0),
+        ),
+        None => (stem.parse::<u128>().unwrap_or(0), 0),
+    }
+}
+
+fn cleanup_empty_dirs(start: &Path, stop: &Path) {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if dir == stop || !dir.starts_with(stop) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_ok() {
+            current = dir.parent();
+        } else {
+            break;
+        }
+    }
+}
+
+fn prune_config_backups(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().to_string();
+            name.ends_with(".bak").then_some((name, path))
+        })
+        .collect();
+    if files.len() <= CONFIG_BACKUP_LIMIT {
+        return;
+    }
+    // 按「毫秒时间戳 + 同毫秒序号」排序，保留最新的 10 份
+    files.sort_by_key(|(name, _)| config_backup_sort_key(name));
+    let remove_count = files.len() - CONFIG_BACKUP_LIMIT;
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 写入前把原文件字节备份到数据目录，保留原编码。
+fn create_config_backup(
+    cfg: &Config,
+    version_id: &str,
+    rel_path: &Path,
+    source: &Path,
+) -> Result<()> {
+    let dir = config_backup_dir(cfg, version_id, rel_path);
+    std::fs::create_dir_all(&dir).context("创建配置备份目录失败")?;
+    let bytes = match std::fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            cleanup_empty_dirs(&dir, &config_backup_root(cfg, version_id));
+            return Err(error).with_context(|| format!("读取配置备份源失败：{}", source.display()));
+        }
+    };
+    // 同一毫秒内并发保存会算出相同的 stamp，用进程内序号保证备份文件名唯一
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or(0);
+    let mut counter = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed) as usize;
+    let mut name = format!("{stamp}-{counter}.bak");
+    while dir.join(&name).exists() {
+        counter += 1;
+        name = format!("{stamp}-{counter}.bak");
+    }
+    if let Err(error) = config::write_atomic(&dir.join(&name), &bytes) {
+        cleanup_empty_dirs(&dir, &config_backup_root(cfg, version_id));
+        return Err(error).context("写入配置备份失败");
+    }
+    prune_config_backups(&dir);
+    Ok(())
+}
+
+fn safe_config_backup_name(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || !value.ends_with(".bak")
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        bail!("无效的备份文件名");
+    }
+    Ok(value.to_string())
+}
+
+/// 列出某个配置文件的历史备份，最新的在前。
+pub fn config_backups(cfg: &Config, version_id: &str, rel: &str) -> Result<Vec<ConfigBackup>> {
+    let version_id = validate_existing_id(version_id)?;
+    let rel_path = config_rel_path(cfg, &version_id, rel)?;
+    let dir = config_backup_dir(cfg, &version_id, &rel_path);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<(String, ConfigBackup)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if !name.ends_with(".bak") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            let created = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            Some((
+                name.clone(),
+                ConfigBackup {
+                    name,
+                    size: meta.len(),
+                    created,
+                },
+            ))
+        })
+        .collect();
+    out.sort_by_key(|(name, _)| config_backup_sort_key(name));
+    out.reverse();
+    Ok(out.into_iter().map(|(_, backup)| backup).collect())
+}
+
+/// 还原配置备份：还原前先把当前文件再备份一份，写回时保持备份里的原始字节 / 编码。
+pub fn config_restore_backup(
+    cfg: &Config,
+    version_id: &str,
+    rel: &str,
+    backup: &str,
+) -> Result<ConfigText> {
+    let version_id = validate_existing_id(version_id)?;
+    let rel_path = config_rel_path(cfg, &version_id, rel)?;
+    let backup_name = safe_config_backup_name(backup)?;
+    let backup_path = config_backup_dir(cfg, &version_id, &rel_path).join(&backup_name);
+    if !backup_path.is_file() {
+        bail!("备份文件不存在：{backup_name}");
+    }
+    let root = config_root(cfg, &version_id)?;
+    let root_canon = std::fs::canonicalize(&root).context("config 目录不可访问")?;
+    let target = root_canon.join(&rel_path);
+    if target.exists() {
+        let real = config_file(cfg, &version_id, rel)?;
+        create_config_backup(cfg, &version_id, &rel_path, &real)?;
+        let bytes = std::fs::read(&backup_path).context("读取配置备份失败")?;
+        config::write_atomic(&real, &bytes).context("还原配置备份失败")?;
+    } else {
+        let parent = target.parent().ok_or_else(|| anyhow!("无效的文件路径"))?;
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).context("创建配置目录失败")?;
+        }
+        let parent_canon = std::fs::canonicalize(parent).context("文件所在目录不可访问")?;
+        if !parent_canon.starts_with(&root_canon) {
+            bail!("文件不在 config 目录内");
+        }
+        let bytes = std::fs::read(&backup_path).context("读取配置备份失败")?;
+        config::write_atomic(&target, &bytes).context("还原配置备份失败")?;
+    }
+    read_config_text(cfg, &version_id, rel)
+}
+
+/// 删除单个配置历史备份。
+pub fn config_delete_backup(
+    cfg: &Config,
+    version_id: &str,
+    rel: &str,
+    backup: &str,
+) -> Result<()> {
+    let version_id = validate_existing_id(version_id)?;
+    let rel_path = config_rel_path(cfg, &version_id, rel)?;
+    let backup_name = safe_config_backup_name(backup)?;
+    let dir = config_backup_dir(cfg, &version_id, &rel_path);
+    let path = dir.join(&backup_name);
+    if !path.is_file() {
+        bail!("备份文件不存在：{backup_name}");
+    }
+    std::fs::remove_file(&path).with_context(|| format!("删除备份失败：{backup_name}"))?;
+    cleanup_empty_dirs(&dir, &config_backup_root(cfg, &version_id));
+    Ok(())
+}
+
 pub fn write_config_text(
     cfg: &Config,
     version_id: &str,
@@ -1159,6 +2037,7 @@ pub fn write_config_text(
         bail!("内容超过 2 MB，无法在启动器内保存");
     }
     let path = config_file(cfg, version_id, rel)?;
+    let rel_path = config_rel_path(cfg, version_id, rel)?;
     let bytes = if encoding.eq_ignore_ascii_case("gbk") {
         let encoded = encode_ansi(content).ok_or_else(|| anyhow!("按 GBK 编码保存失败"))?;
         // 往返校验：GBK 表示不了的字符会被静默替换成 '?'，这里宁可报错也不悄悄改坏配置
@@ -1169,7 +2048,11 @@ pub fn write_config_text(
     } else {
         content.as_bytes().to_vec()
     };
-    std::fs::write(&path, bytes).with_context(|| format!("写入失败：{}", path.display()))?;
+    if path.exists() {
+        create_config_backup(cfg, version_id, &rel_path, &path)?;
+    }
+    config::write_atomic(&path, &bytes)
+        .with_context(|| format!("写入失败：{}", path.display()))?;
     Ok(())
 }
 
@@ -1218,6 +2101,36 @@ pub fn delete_file(cfg: &Config, version_id: &str, kind: &str, name: &str) -> Re
 }
 
 /// 按需生成缩略图：截图返回缩放后的 data URL，存档返回世界图标。
+/// 从资源包 zip 里读取根目录 `pack.png` 生成缩略图，不把整个压缩包解压出来。
+fn resourcepack_zip_thumb(path: &Path, max: u32) -> Option<String> {
+    const MAX_PACK_PNG: u64 = 4 * 1024 * 1024;
+    let mut archive = crate::ziputil::open(path).ok()?;
+    let mut entry_name = "pack.png".to_string();
+    if archive.by_name("pack.png").is_err() {
+        let mut found: Option<String> = None;
+        for index in 0..archive.len() {
+            if let Ok(item) = archive.by_index(index) {
+                if item.name().eq_ignore_ascii_case("pack.png") {
+                    found = Some(item.name().to_string());
+                    break;
+                }
+            }
+        }
+        entry_name = found?;
+    }
+    let entry = archive.by_name(&entry_name).ok()?;
+    if entry.size() > MAX_PACK_PNG {
+        return None;
+    }
+    // 声明大小可能被伪造，按上限截断读取并核对实际长度
+    let mut bytes = Vec::with_capacity(entry.size().min(MAX_PACK_PNG) as usize);
+    entry.take(MAX_PACK_PNG + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_PACK_PNG {
+        return None;
+    }
+    png_thumb_bytes(&bytes, max)
+}
+
 pub fn thumb(cfg: &Config, version_id: &str, kind: &str, name: &str) -> Result<Option<String>> {
     let name = safe_name(name)?;
     let dir = content_dir(cfg, version_id, kind)?;
@@ -1229,6 +2142,19 @@ pub fn thumb(cfg: &Config, version_id: &str, kind: &str, name: &str) -> Result<O
         "screenshots" => png_thumb_data_url(&path, 480),
         "saves" => png_thumb_data_url(&path.join("icon.png"), 128)
             .or_else(|| png_thumb_data_url(&path.join("level.png"), 128)),
+        "resourcepacks" => {
+            if path.is_dir() {
+                png_thumb_data_url(&path.join("pack.png"), 256)
+            } else if path
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+            {
+                resourcepack_zip_thumb(&path, 256)
+            } else {
+                None
+            }
+        }
         _ => None,
     })
 }
@@ -1448,6 +2374,7 @@ mod tests {
         assert_eq!(read_config_text(&cfg, id, "jei.toml").unwrap().content, edited);
 
         let _ = std::fs::remove_dir_all(&cfg.game_dir);
+        let _ = std::fs::remove_dir_all(config_backup_root(&cfg, id));
     }
 
     #[cfg(windows)]
@@ -1469,6 +2396,7 @@ mod tests {
         assert!(again.content.contains("改过的注释"));
 
         let _ = std::fs::remove_dir_all(&cfg.game_dir);
+        let _ = std::fs::remove_dir_all(config_backup_root(&cfg, id));
     }
 
     #[test]
@@ -1581,5 +2509,386 @@ mod tests {
         preserve_managed(&mut incoming, &existing);
         assert_eq!(incoming.owned_deps, existing.owned_deps);
         assert_eq!(incoming.isolated, Some(true));
+    }
+
+    #[test]
+    fn resourcepack_thumb_reads_pack_png_from_dir_and_zip() {
+        use std::io::Write as _;
+        fn tiny_png() -> Vec<u8> {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                writer
+                    .write_image_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+                    .unwrap();
+            }
+            bytes
+        }
+        let id = "rp-thumb";
+        let cfg = test_config(id);
+        let root = Path::new(&cfg.game_dir).join("versions").join(id);
+        let packs = root.join("resourcepacks");
+        std::fs::create_dir_all(packs.join("MyPack")).unwrap();
+        std::fs::write(packs.join("MyPack").join("pack.png"), tiny_png()).unwrap();
+        let zip_path = packs.join("ZipPack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("pack.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&tiny_png()).unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(thumb(&cfg, id, "resourcepacks", "MyPack")
+            .unwrap()
+            .unwrap_or_default()
+            .starts_with("data:image/png;base64,"));
+        assert!(thumb(&cfg, id, "resourcepacks", "ZipPack.zip")
+            .unwrap()
+            .unwrap_or_default()
+            .starts_with("data:image/png;base64,"));
+        assert!(thumb(&cfg, id, "resourcepacks", "Missing").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+    }
+
+    #[test]
+    fn validates_instance_ids() {
+        assert_eq!(validate_instance_id("  MyPack 1.20.1. ").unwrap(), "MyPack 1.20.1");
+        assert_eq!(validate_instance_id("中文实例").unwrap(), "中文实例");
+        assert!(validate_instance_id("").is_err());
+        assert!(validate_instance_id(".").is_err());
+        assert!(validate_instance_id("..").is_err());
+        assert!(validate_instance_id("a/b").is_err());
+        assert!(validate_instance_id("a:b").is_err());
+        assert!(validate_instance_id("CON").is_err());
+        assert!(validate_instance_id("com1").is_err());
+        assert!(validate_instance_id(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn validates_existing_ids_against_traversal() {
+        assert_eq!(validate_existing_id("1.20.1-Forge").unwrap(), "1.20.1-Forge");
+        assert_eq!(validate_existing_id("中文实例").unwrap(), "中文实例");
+        assert!(validate_existing_id("").is_err());
+        assert!(validate_existing_id(".").is_err());
+        assert!(validate_existing_id("..").is_err());
+        assert!(validate_existing_id("../other").is_err());
+        assert!(validate_existing_id("a/b").is_err());
+        assert!(validate_existing_id("a\\b").is_err());
+        assert!(validate_existing_id("a:b").is_err());
+    }
+
+    #[test]
+    fn rewrites_version_json_id_and_jar() {
+        let bytes = br#"{"id":"old","jar":"old","type":"release","mainClass":"a.B"}"#;
+        let rewritten = rewrite_version_json(bytes, "old", "new").unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(value["id"], "new");
+        assert_eq!(value["jar"], "new");
+        // jar 指向其他版本时保持不变
+        let other = br#"{"id":"old","jar":"parent","type":"release"}"#;
+        let value: serde_json::Value =
+            serde_json::from_slice(&rewrite_version_json(other, "old", "new").unwrap()).unwrap();
+        assert_eq!(value["id"], "new");
+        assert_eq!(value["jar"], "parent");
+    }
+
+    #[test]
+    fn copies_instance_dir_with_exclusions() {
+        let root = std::env::temp_dir().join(format!("docl-clone-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        for dir in ["mods", "config", "logs", "crash-reports", "debug", "natives", "saves/w"] {
+            std::fs::create_dir_all(src.join(dir)).unwrap();
+        }
+        std::fs::write(src.join("mods/a.jar"), b"mod").unwrap();
+        std::fs::write(src.join("config/a.toml"), b"cfg").unwrap();
+        std::fs::write(src.join("logs/latest.log"), b"log").unwrap();
+        std::fs::write(src.join("crash-reports/crash.txt"), b"crash").unwrap();
+        std::fs::write(src.join("debug/d.txt"), b"debug").unwrap();
+        std::fs::write(src.join("natives/n.dll"), b"native").unwrap();
+        std::fs::write(src.join("saves/w/level.dat"), b"world").unwrap();
+
+        let dest = root.join("dest");
+        copy_dir_filtered(
+            &src,
+            &dest,
+            &["logs", "crash-reports", "debug", "natives"],
+            false,
+        )
+        .unwrap();
+        assert!(dest.join("mods/a.jar").is_file());
+        assert!(dest.join("config/a.toml").is_file());
+        assert!(!dest.join("logs").exists());
+        assert!(!dest.join("crash-reports").exists());
+        assert!(!dest.join("debug").exists());
+        assert!(!dest.join("natives").exists());
+        assert!(!dest.join("saves").exists());
+
+        let with_saves = root.join("with-saves");
+        copy_dir_filtered(
+            &src,
+            &with_saves,
+            &["logs", "crash-reports", "debug", "natives"],
+            true,
+        )
+        .unwrap();
+        assert!(with_saves.join("saves/w/level.dat").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_versions_inheriting_target() {
+        let root = std::env::temp_dir().join(format!("docl-ref-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = Config {
+            game_dir: root.to_string_lossy().to_string(),
+            version_isolation: true,
+            ..Default::default()
+        };
+        for (id, parent) in [("parent", None), ("child", Some("parent")), ("other", None)] {
+            let dir = root.join("versions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut value = serde_json::json!({"id": id, "type": "release"});
+            if let Some(parent) = parent {
+                value["inheritsFrom"] = serde_json::Value::String(parent.to_string());
+            }
+            std::fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(referencing_versions(&cfg, "parent"), vec!["child".to_string()]);
+        assert!(referencing_versions(&cfg, "other").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_backup_roundtrip_and_restore() {
+        let id = format!("cfg-backup-{}", std::process::id());
+        let cfg = test_config(&id);
+        let root = Path::new(&cfg.game_dir).join("versions").join(&id);
+        std::fs::write(root.join("config").join("jei.toml"), "first").unwrap();
+        write_config_text(&cfg, &id, "jei.toml", "second", "utf-8").unwrap();
+        let backups = config_backups(&cfg, &id, "jei.toml").unwrap();
+        assert_eq!(backups.len(), 1);
+        let backup_path = config_backup_dir(&cfg, &id, &config_rel_path(&cfg, &id, "jei.toml").unwrap())
+            .join(&backups[0].name);
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), "first");
+
+        // 还原会先把当前内容（second）也备份一份
+        let restored = config_restore_backup(&cfg, &id, "jei.toml", &backups[0].name).unwrap();
+        assert_eq!(restored.content, "first");
+        assert_eq!(
+            std::fs::read_to_string(root.join("config").join("jei.toml")).unwrap(),
+            "first"
+        );
+        assert_eq!(config_backups(&cfg, &id, "jei.toml").unwrap().len(), 2);
+
+        let latest = config_backups(&cfg, &id, "jei.toml").unwrap();
+        config_delete_backup(&cfg, &id, "jei.toml", &latest[0].name).unwrap();
+        assert_eq!(config_backups(&cfg, &id, "jei.toml").unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+        let _ = std::fs::remove_dir_all(config_backup_root(&cfg, &id));
+    }
+
+    #[test]
+    fn prunes_config_backups_and_rejects_bad_names() {
+        assert!(safe_config_backup_name("123.bak").is_ok());
+        assert!(safe_config_backup_name("../x.bak").is_err());
+        assert!(safe_config_backup_name("a/b.bak").is_err());
+        assert!(safe_config_backup_name("note.txt").is_err());
+
+        let dir = std::env::temp_dir().join(format!("docl-backup-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..12 {
+            std::fs::write(dir.join(format!("{index:013}.bak")), b"x").unwrap();
+        }
+        prune_config_backups(&dir);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), CONFIG_BACKUP_LIMIT);
+        assert!(!names.contains(&format!("{:013}.bak", 0)));
+        assert!(names.contains(&format!("{:013}.bak", 11)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_meta_migrates_keys_and_dependencies() {
+        let cfg = Config {
+            game_dir: r"D:\games\.minecraft".to_string(),
+            ..Default::default()
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            meta_key(&cfg, "old"),
+            InstanceMeta {
+                display_name: Some("旧实例".into()),
+                owned_deps: Some(vec!["old".into(), "1.20.1".into()]),
+                ..Default::default()
+            },
+        );
+        map.insert(
+            meta_key(&cfg, "other"),
+            InstanceMeta {
+                owned_deps: Some(vec!["old".into(), "keep".into()]),
+                ..Default::default()
+            },
+        );
+        rename_meta_map(&mut map, &cfg, "old", "new");
+        assert!(!map.contains_key(&meta_key(&cfg, "old")));
+        let renamed = map.get(&meta_key(&cfg, "new")).unwrap();
+        assert_eq!(renamed.display_name.as_deref(), Some("旧实例"));
+        assert_eq!(renamed.owned_deps, Some(vec!["1.20.1".to_string()]));
+        let other = map.get(&meta_key(&cfg, "other")).unwrap();
+        assert_eq!(other.owned_deps, Some(vec!["new".to_string(), "keep".to_string()]));
+    }
+
+    /// 服务端目录 / 图标文件名的有损映射冲突要能被识别，避免改名时搬走别的实例数据
+    #[test]
+    fn storage_conflict_detects_lossy_mapping() {
+        let suffix = format!("{}-{}", std::process::id(), {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        let spaced = format!("a b-{suffix}");
+        let underscored = format!("a_b-{suffix}");
+        let cfg = Config {
+            game_dir: std::env::temp_dir()
+                .join(format!("docl-storage-conflict-{suffix}"))
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(cfg.game_root().join("versions").join(&spaced)).unwrap();
+        std::fs::create_dir_all(cfg.game_root().join("versions").join(&underscored)).unwrap();
+        assert_eq!(
+            storage_conflict(&cfg, &spaced, None),
+            Some(underscored.clone())
+        );
+        // 改名为同一存储名的另一个 ID 时，忽略旧 ID 自身不算冲突
+        assert_eq!(storage_conflict(&cfg, &spaced, Some(&underscored)), None);
+        assert_eq!(
+            storage_conflict(&cfg, &underscored, None),
+            Some(spaced.clone())
+        );
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+    }
+
+    /// 复制实例的新 ID 不能与已有实例在服务端目录 / 图标文件名上有损映射冲突
+    #[test]
+    fn clone_rejects_lossy_storage_conflict() {
+        let suffix = format!("{}-{}", std::process::id(), {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        let old_id = format!("clone-src-{suffix}");
+        let new_id = format!("a b-{suffix}");
+        let conflict_id = format!("a_b-{suffix}");
+        let cfg = test_config(&old_id);
+        let versions = Path::new(&cfg.game_dir).join("versions");
+        std::fs::create_dir_all(versions.join(&conflict_id)).unwrap();
+        let err = clone_instance(&cfg, &old_id, &new_id, false)
+            .expect_err("与已有实例有损映射冲突时应拒绝复制");
+        assert!(err.to_string().contains("冲突"), "{err}");
+        assert!(!versions.join(&new_id).exists());
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+    }
+
+    /// 删除实例时，若还有其它实例共用同一有损映射的图标文件名，不能删掉图标
+    #[test]
+    fn remove_keeps_shared_icon_when_stem_collides() {
+        let suffix = format!("{}-{}", std::process::id(), {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        let spaced = format!("c d-{suffix}");
+        let underscored = format!("c_d-{suffix}");
+        let cfg = Config {
+            game_dir: std::env::temp_dir()
+                .join(format!("docl-shared-icon-{suffix}"))
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        };
+        let spaced_dir = cfg.game_root().join("versions").join(&spaced);
+        let other_dir = cfg.game_root().join("versions").join(&underscored);
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(icon_dir()).unwrap();
+        let icon = icon_dir().join(format!("{}.png", icon_stem(&spaced)));
+        assert_eq!(icon, icon_dir().join(format!("{}.png", icon_stem(&underscored))));
+        std::fs::write(&icon, b"icon").unwrap();
+        // 模拟删除实例目录后清理元数据与图标：另一个实例仍共用该图标文件
+        let _ = std::fs::remove_dir_all(&spaced_dir);
+        remove(&cfg, &spaced).unwrap();
+        assert!(icon.exists(), "共用图标文件不能被误删");
+        let _ = std::fs::remove_file(&icon);
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+        let _ = remove_meta_only(&cfg, &spaced);
+        let _ = remove_meta_only(&cfg, &underscored);
+    }
+
+    /// 复制实例遇到目标图标已存在时要报错回滚，且回滚不能删掉原有冲突图标或源图标
+    #[test]
+    fn clone_icon_conflict_rolls_back_without_deleting_existing_icons() {
+        let suffix = format!("{}-{:x}", std::process::id(), {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        let old_id = format!("docl-clone-src-{suffix}");
+        let new_id = format!("docl-clone-dst-{suffix}");
+        let cfg = test_config(&old_id);
+        let root = Path::new(&cfg.game_dir).join("versions");
+        let old_dir = root.join(&old_id);
+        let version_json = serde_json::json!({"id": old_id, "type": "release"});
+        std::fs::write(
+            old_dir.join(format!("{old_id}.json")),
+            serde_json::to_vec(&version_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(old_dir.join("marker.txt"), b"src").unwrap();
+
+        // 源实例有图标；目标 ID 预置同名图标，模拟与其它实例共享图标目录时的冲突
+        std::fs::create_dir_all(icon_dir()).unwrap();
+        let old_icon = icon_dir().join(format!("{}.png", icon_stem(&old_id)));
+        let new_icon = icon_dir().join(format!("{}.png", icon_stem(&new_id)));
+        std::fs::write(&old_icon, b"old-icon").unwrap();
+        std::fs::write(&new_icon, b"existing-icon").unwrap();
+        let _ = std::fs::remove_dir_all(root.join(&new_id));
+        let _ = remove_meta_only(&cfg, &new_id);
+
+        let err = clone_instance(&cfg, &old_id, &new_id, false)
+            .expect_err("目标图标已存在时复制应失败");
+        let message = format!("{err:#}");
+        assert!(message.contains("目标实例图标已存在"), "{message}");
+        // 半成品目录与元数据都应回滚
+        assert!(!root.join(&new_id).exists());
+        assert!(get(&cfg, &new_id).display_name.is_none());
+        // 关键的回归点：预置的目标图标与源图标都不能被回滚删掉
+        assert_eq!(std::fs::read(&new_icon).unwrap(), b"existing-icon");
+        assert_eq!(std::fs::read(&old_icon).unwrap(), b"old-icon");
+
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+        let _ = std::fs::remove_file(&old_icon);
+        let _ = std::fs::remove_file(&new_icon);
+        let _ = remove_meta_only(&cfg, &new_id);
     }
 }

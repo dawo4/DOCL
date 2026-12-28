@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Clock, Group, Material, Mesh, PerspectiveCamera, Scene, Texture, WebGLRenderer } from "three";
-import { store } from "../store";
+import { motionAllowed, store } from "../store";
 import { canvasFromSource, createDefaultSkin, seedFromString } from "../skin";
 
 /// 运行时按需加载 three，避免它进入首屏包
@@ -150,7 +150,7 @@ function animate() {
   if (!renderer || !scene || !camera || !clock || !group) return;
   const delta = clock.getDelta();
   const time = clock.getElapsedTime();
-  const animated = store.config?.animations !== false;
+  const animated = motionAllowed();
   if (animated) {
     group.rotation.y += delta * 0.32;
     group.position.y = Math.sin(time * 1.35) * 0.85;

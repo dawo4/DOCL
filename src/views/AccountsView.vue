@@ -883,7 +883,8 @@ onMounted(() => {
   grid-template-columns: 300px minmax(0, 1fr);
   /* 固定为视口剩余高度，避免内容把整页撑出滚动条；密度切换时跟着留白变化 */
   height: calc(
-    100vh - var(--topbar-h) - var(--space-page-y) - var(--space-page-bottom) - 8px
+    100vh / var(--ui-scale, 1) - var(--topbar-h) - var(--space-page-y) -
+      var(--space-page-bottom) - 8px
   );
   min-height: 420px;
   border-radius: 0;

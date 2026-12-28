@@ -1573,6 +1573,26 @@ fn store_failed_batch(batch: FailedBatch) {
     }
 }
 
+/// 只有跟踪失败且确实存在失败任务时才登记批次。
+/// 修复临时文件等 `track_failures=false` 的下载失败后不能污染全局「重试失败文件」列表。
+fn record_failed_batch(
+    track_failures: bool,
+    job: &str,
+    failed_tasks: Vec<FileTask>,
+    concurrency: usize,
+    use_mirror: bool,
+) {
+    if !track_failures || failed_tasks.is_empty() {
+        return;
+    }
+    store_failed_batch(FailedBatch {
+        job: job.to_string(),
+        tasks: failed_tasks,
+        concurrency,
+        use_mirror,
+    });
+}
+
 /// 取出并清空某个任务的失败批次；不传任务时取最近的一批。
 /// 重试后再次失败会重新写回。
 pub fn take_failed_batch(job: Option<&str>) -> Option<FailedBatch> {
@@ -1681,6 +1701,36 @@ pub async fn run_tasks_reporting(
     use_mirror: bool,
     progress: Arc<ProgressState>,
 ) -> Result<DownloadOutcome> {
+    run_tasks_inner(app, client, tasks, concurrency, use_mirror, progress, true).await
+}
+
+/// 修复专用下载：失败任务不登记到全局「重试失败文件」批次，
+/// 否则临时 `.docl-repair.part` 会被当成普通下载失败项反复重试。
+pub async fn run_tasks_untracked(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    tasks: Vec<FileTask>,
+    concurrency: usize,
+    use_mirror: bool,
+    progress: Arc<ProgressState>,
+) -> Result<()> {
+    let outcome =
+        run_tasks_inner(app, client, tasks, concurrency, use_mirror, progress, false).await?;
+    if let Some((_, message)) = outcome.failed.into_iter().next() {
+        return Err(anyhow!("{message}"));
+    }
+    Ok(())
+}
+
+async fn run_tasks_inner(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    tasks: Vec<FileTask>,
+    concurrency: usize,
+    use_mirror: bool,
+    progress: Arc<ProgressState>,
+    track_failures: bool,
+) -> Result<DownloadOutcome> {
     // 同一个目标路径只保留一个任务：整合包清单偶尔会把同一文件列两遍，
     // 两个任务同时写同一个 .part 会互相截断，最后内容必然对不上
     let mut seen_dest: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1769,14 +1819,13 @@ pub async fn run_tasks_reporting(
     // 失败项按任务留在槽里，供前端的「重试失败文件」只重跑这些任务。
     // 只在确实有失败时写入：空批次不清空已有记录，避免同一作业里
     // 后面的小批次把前一批的失败项覆盖掉
-    if !failed_tasks.is_empty() {
-        store_failed_batch(FailedBatch {
-            job: progress.job.clone(),
-            tasks: failed_tasks,
-            concurrency: conc,
-            use_mirror,
-        });
-    }
+    record_failed_batch(
+        track_failures,
+        &progress.job,
+        failed_tasks,
+        conc,
+        use_mirror,
+    );
 
     progress.active.store(false, Ordering::Relaxed);
     emit_now(app, &progress);
@@ -1960,6 +2009,43 @@ mod tests {
         let batch = take_failed_batch(Some("job-merge")).unwrap();
         assert_eq!(batch.tasks.len(), 2);
         assert_eq!(batch.concurrency, 6);
+    }
+
+    /// 修复临时文件的下载失败不能污染全局「重试失败文件」批次
+    #[test]
+    fn untracked_download_failures_do_not_pollute_failed_batch() {
+        let job = format!("repair-{}", std::process::id());
+        reset_failed_batch(&job);
+        // 先记录一批用户原有的失败下载，模拟已有重试列表
+        store_failed_batch(FailedBatch {
+            job: job.clone(),
+            tasks: vec![failed_task("user.jar")],
+            concurrency: 4,
+            use_mirror: false,
+        });
+
+        // 修复通道（track=false）失败后不得改写已有批次
+        record_failed_batch(
+            false,
+            &job,
+            vec![failed_task("broken.jar.docl-repair.part")],
+            1,
+            false,
+        );
+        let batch = take_failed_batch(Some(&job)).expect("原有失败批次应保留");
+        assert_eq!(batch.tasks.len(), 1);
+        assert_eq!(batch.tasks[0].label, "user.jar");
+
+        // 对照：普通下载（track=true）会登记失败任务
+        record_failed_batch(true, &job, vec![failed_task("broken.jar")], 1, false);
+        let batch = take_failed_batch(Some(&job)).expect("普通下载应登记失败任务");
+        assert_eq!(batch.tasks.len(), 1);
+        assert_eq!(batch.tasks[0].label, "broken.jar");
+
+        // 空失败列表不应新建或清空批次
+        record_failed_batch(true, &job, Vec::new(), 4, false);
+        assert!(!has_failed_batch(Some(&job)));
+        reset_failed_batch(&job);
     }
 
     /// 零星失败不应该把并发砍半，连续失败才降速

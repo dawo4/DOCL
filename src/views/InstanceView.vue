@@ -14,6 +14,7 @@ import {
   type InstanceCheck,
   type InstanceComponent,
   type ConfigEntry,
+  type ConfigBackup,
   type InstanceFile,
   type InstanceInfo,
   type InstanceMeta,
@@ -52,6 +53,7 @@ import WoodSelect from "../components/WoodSelect.vue";
 import WoodToggle from "../components/WoodToggle.vue";
 import WorldSettingsModal from "../components/WorldSettingsModal.vue";
 import {
+  cloneInstance,
   exportModpack,
   installLoader,
   installMissingDeps as enqueueMissingDeps,
@@ -65,6 +67,7 @@ import {
   refreshVersions,
   reinstallLoader,
   removeLoader,
+  renameInstance,
   repairInstance,
   restoreRepairBackup,
   stopGame,
@@ -125,6 +128,8 @@ const info = ref<InstanceInfo | null>(null);
 const paths = ref<InstancePaths | null>(null);
 const loading = ref(true);
 const saving = ref(false);
+/// 快速切换实例时只认最后一次读取结果
+let loadToken = 0;
 /// 回填表单时暂停自动保存，避免保存后再次触发
 let formSyncing = false;
 let metaTimer: number | undefined;
@@ -136,6 +141,7 @@ const worlds = ref<WorldSummary[]>([]);
 const datapackWorld = ref("");
 const backups = ref<WorldBackup[]>([]);
 const backupsLoading = ref(false);
+let backupListToken = 0;
 const backupBusy = ref("");
 const backupImporting = ref(false);
 const togglingName = ref("");
@@ -202,6 +208,11 @@ const configOriginal = ref("");
 const configEncoding = ref("utf-8");
 const configSize = ref(0);
 const configSaving = ref(false);
+const configBackups = ref<ConfigBackup[]>([]);
+const configBackupsOpen = ref(false);
+const configBackupsLoading = ref(false);
+const configRestoring = ref("");
+const configDeleting = ref("");
 /// 低内存模式不加载 CodeMirror，直接用原生 textarea，避免额外的主线程开销
 const plainConfigEditor = computed(() => !!store.config?.low_memory);
 /// 文件内容搜索走编辑器自带面板，这里只负责触发
@@ -270,21 +281,92 @@ const modCheck = ref<ModCheckReport | null>(null);
 const checkLoading = ref(false);
 const checkError = ref("");
 const installingDeps = ref(false);
+const depActionBusy = ref("");
+const depDisableSelected = ref<Record<string, string[]>>({});
+
+function duplicateKeepFile(group: ModCheckReport["duplicates"][number]) {
+  const details = group.details?.length
+    ? group.details
+    : group.files.map((file) => ({ file, modified: 0, name: "" }));
+  return details.reduce(
+    (best, item) => (item.modified > best.modified ? item : best),
+    details[0]
+  )?.file;
+}
+
+function resetDepSelections(report: ModCheckReport | null) {
+  const next: Record<string, string[]> = {};
+  for (const group of report?.duplicates ?? []) {
+    const keep = duplicateKeepFile(group);
+    next[group.id] = (group.details?.length ? group.details : group.files.map((file) => ({ file })))
+      .map((item) => item.file)
+      .filter((file) => file !== keep);
+  }
+  depDisableSelected.value = next;
+}
+
+function toggleDepSelection(groupId: string, file: string) {
+  const current = depDisableSelected.value[groupId] ?? [];
+  depDisableSelected.value = {
+    ...depDisableSelected.value,
+    [groupId]: current.includes(file)
+      ? current.filter((item) => item !== file)
+      : [...current, file],
+  };
+}
+
+/// 把选中的 Mod 重命名为 .disabled（可恢复），完成后自动刷新列表并重跑检查
+async function disableDepFiles(files: string[], reason: string) {
+  if (!info.value || !files.length || depActionBusy.value) return;
+  const versionId = info.value.id;
+  const ok = await confirm(
+    `将禁用以下 Mod（重命名为 .disabled，可随时在 Mod 列表重新启用）：\n\n${files.join("\n")}\n\n${reason}`,
+    { title: "禁用 Mod", kind: "warning" }
+  );
+  if (!ok) return;
+  depActionBusy.value = files[0];
+  try {
+    let failed = 0;
+    for (const file of files) {
+      try {
+        await api.instanceToggleFile(versionId, "mods", file);
+      } catch {
+        failed += 1;
+      }
+    }
+    if (info.value?.id !== versionId) return;
+    if (failed) notify(`有 ${failed} 个 Mod 禁用失败`, "err");
+    else notify(`已禁用 ${files.length} 个 Mod`);
+    await refreshFiles();
+    if (info.value?.id === versionId) await checkModDeps(true);
+  } finally {
+    depActionBusy.value = "";
+  }
+}
 /// 最近一次 Mod 更新的批次，用于撤销
 const lastModBatch = ref<string | null>(null);
 const rollingBack = ref(false);
 
-async function checkModDeps() {
-  if (!info.value || checkLoading.value) return;
+let modCheckToken = 0;
+
+async function checkModDeps(force = false) {
+  if (!info.value || (checkLoading.value && !force)) return;
+  const versionId = info.value.id;
+  const token = ++modCheckToken;
   checkLoading.value = true;
   checkError.value = "";
   try {
-    modCheck.value = await api.instanceModCheck(info.value.id);
+    const report = await api.instanceModCheck(versionId);
+    if (token !== modCheckToken || info.value?.id !== versionId) return;
+    modCheck.value = report;
+    resetDepSelections(report);
   } catch (err) {
+    if (token !== modCheckToken) return;
     modCheck.value = null;
+    resetDepSelections(null);
     checkError.value = String(err);
   } finally {
-    checkLoading.value = false;
+    if (token === modCheckToken) checkLoading.value = false;
   }
 }
 
@@ -479,14 +561,16 @@ const iconColor = computed(
 const customIcon = ref<string | null>(null);
 
 async function loadCustomIcon() {
-  if (!store.instanceId || form.icon !== "custom") {
+  const id = store.instanceId;
+  if (!id || form.icon !== "custom") {
     customIcon.value = null;
     return;
   }
   try {
-    customIcon.value = await api.instanceIconImage(store.instanceId);
+    const icon = await api.instanceIconImage(id);
+    if (store.instanceId === id) customIcon.value = icon;
   } catch {
-    customIcon.value = null;
+    if (store.instanceId === id) customIcon.value = null;
   }
 }
 
@@ -635,6 +719,17 @@ const filteredFiles = computed(() => {
       ) {
         return true;
       }
+      if (contentKind.value === "mods") {
+        const meta = modMetas.value[file.name.replace(/\.disabled$/i, "").toLowerCase()];
+        if (
+          meta &&
+          (meta.name.toLowerCase().includes(keyword) ||
+            meta.project_id.toLowerCase().includes(keyword) ||
+            meta.version_number.toLowerCase().includes(keyword))
+        ) {
+          return true;
+        }
+      }
       const info = schematicInfo.value[file.name];
       if (!info) return false;
       if (
@@ -774,6 +869,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onConfigFind);
   window.removeEventListener("resize", onViewerResize);
   if (sceneFrame) window.cancelAnimationFrame(sceneFrame);
+  if (metaTimer) window.clearTimeout(metaTimer);
+  if (previewTimer) clearTimeout(previewTimer);
 });
 
 /// 窗口尺寸变化时 3D 画布要按新尺寸重画，否则会被拉伸变形
@@ -1472,13 +1569,17 @@ async function switchWorld(value: string) {
 }
 
 async function loadAll() {
+  const id = store.instanceId;
+  if (!id) return;
+  const token = ++loadToken;
   loading.value = true;
   try {
-    const id = store.instanceId!;
     const [detail, folder] = await Promise.all([
       api.instanceInfo(id),
       api.instancePaths(id),
     ]);
+    // 加载期间切换了实例：丢弃旧响应，避免把上一个实例的信息写进当前页面
+    if (token !== loadToken || store.instanceId !== id) return;
     info.value = detail;
     paths.value = folder;
     modUpdates.value = null;
@@ -1488,12 +1589,14 @@ async function loadAll() {
     lastModBatch.value = null;
     projectionMods.value = null;
     applyForm(detail);
+    void loadCustomIcon();
     if (tab.value === "components") void loadComponents();
   } catch (err) {
+    if (token !== loadToken || store.instanceId !== id) return;
     notify(`读取版本信息失败：${String(err)}`, "err");
     store.page = "versions";
   } finally {
-    loading.value = false;
+    if (token === loadToken) loading.value = false;
   }
 }
 
@@ -1575,27 +1678,35 @@ function buildMeta(): InstanceMeta {
 }
 
 async function saveMeta(silent = false) {
-  if (!store.instanceId) return;
+  const id = store.instanceId;
+  // 切换实例加载期间表单还是上一个实例的内容，不能拿它写进新实例
+  if (!id || loading.value) return;
   window.clearTimeout(metaTimer);
+  metaTimer = undefined;
   if (saving.value) {
     metaPending = true;
     return;
   }
   saving.value = true;
+  const meta = buildMeta();
   try {
-    const detail = await api.instanceSaveMeta(store.instanceId, buildMeta());
+    const detail = await api.instanceSaveMeta(id, meta);
+    // 保存期间切了实例：不要用旧实例的返回结果覆盖新实例界面
+    if (store.instanceId !== id) return;
     info.value = detail;
     applyForm(detail);
     await refreshInstanceMetas();
     if (!silent) notify("版本设置已保存");
   } catch (err) {
-    notify(`保存失败：${String(err)}`, "err");
+    if (store.instanceId === id) notify(`保存失败：${String(err)}`, "err");
   } finally {
     saving.value = false;
     if (metaPending) {
       metaPending = false;
-      window.clearTimeout(metaTimer);
-      metaTimer = window.setTimeout(() => void saveMeta(true), 700);
+      if (store.instanceId) {
+        window.clearTimeout(metaTimer);
+        metaTimer = window.setTimeout(() => void saveMeta(true), 700);
+      }
     }
   }
 }
@@ -1706,12 +1817,20 @@ function thumbOf(file: InstanceFile) {
 /// 逐张按需生成缩略图：只处理当前渲染出来的条目，
 /// 否则一个几百张截图的目录会把所有 base64 图片常驻在内存里。
 async function loadThumbs() {
-  if (!store.instanceId || !["saves", "screenshots"].includes(contentKind.value)) return;
+  if (
+    !store.instanceId ||
+    !["saves", "screenshots", "resourcepacks"].includes(contentKind.value)
+  ) {
+    return;
+  }
   const versionId = store.instanceId;
   const kind = contentKind.value;
   for (const file of visibleFiles.value) {
     if (kind === "screenshots" && file.is_dir) continue;
     if (kind === "saves" && !file.is_dir) continue;
+    if (kind === "resourcepacks" && !file.is_dir && !file.name.toLowerCase().endsWith(".zip")) {
+      continue;
+    }
     const key = `${kind}:${file.name}:${file.modified}`;
     if (thumbs[key] || thumbPending.has(key)) continue;
     thumbPending.add(key);
@@ -1735,7 +1854,9 @@ watch([tab, fileQuery, () => store.instanceId], () => {
 });
 
 watch(visibleFiles, () => {
-  if (["saves", "screenshots"].includes(contentKind.value)) void loadThumbs();
+  if (["saves", "screenshots", "resourcepacks"].includes(contentKind.value)) {
+    void loadThumbs();
+  }
 });
 
 async function refreshFiles() {
@@ -1852,6 +1973,68 @@ function openVersionFolder() {
   if (paths.value) openFolder(paths.value.version);
 }
 
+/* ---------- 重命名 / 复制实例 ---------- */
+
+const renameOpen = ref(false);
+const renameValue = ref("");
+const renameBusy = ref(false);
+const cloneOpen = ref(false);
+const cloneValue = ref("");
+const cloneSaves = ref(false);
+const cloneBusy = ref(false);
+
+function openRenameDialog() {
+  const id = info.value?.id ?? store.instanceId;
+  if (!id) return;
+  renameValue.value = id;
+  renameOpen.value = true;
+}
+
+function openCloneDialog() {
+  const id = info.value?.id ?? store.instanceId;
+  if (!id) return;
+  cloneValue.value = `${id}-copy`;
+  cloneSaves.value = false;
+  cloneOpen.value = true;
+}
+
+async function submitRenameDialog() {
+  const oldId = info.value?.id ?? store.instanceId;
+  if (!oldId || renameBusy.value) return;
+  const nextId = renameValue.value.trim();
+  if (!nextId) {
+    notify("请输入新的实例 ID", "err");
+    return;
+  }
+  renameBusy.value = true;
+  try {
+    const result = await renameInstance(oldId, nextId);
+    if (result) {
+      // store 已把 instanceId 切到新 ID，页面监听会自动重新加载
+      renameOpen.value = false;
+    }
+  } finally {
+    renameBusy.value = false;
+  }
+}
+
+async function submitCloneDialog() {
+  const oldId = info.value?.id ?? store.instanceId;
+  if (!oldId || cloneBusy.value) return;
+  const nextId = cloneValue.value.trim();
+  if (!nextId) {
+    notify("请输入新实例的 ID", "err");
+    return;
+  }
+  cloneBusy.value = true;
+  try {
+    const result = await cloneInstance(oldId, nextId, cloneSaves.value);
+    if (result) cloneOpen.value = false;
+  } finally {
+    cloneBusy.value = false;
+  }
+}
+
 function openGameFolder() {
   if (paths.value) openFolder(paths.value.game_dir);
 }
@@ -1886,6 +2069,7 @@ const repairOptions = ref({
   reset_graphics: false,
   repair_assets: false,
   reinstall_loader: false,
+  redownload_broken_mods: false,
 });
 /// 修复计划：会改动的具体文件，勾选项变化后重新扫描
 const repairPreview = ref<RepairPreview | null>(null);
@@ -2003,6 +2187,24 @@ const gameUpdateVersions = computed(() => {
 watch(
   () => store.instanceId,
   () => {
+    // 取消上一个实例待触发的设置保存，避免把旧表单写进新实例
+    if (metaTimer) window.clearTimeout(metaTimer);
+    metaTimer = undefined;
+    metaPending = false;
+    info.value = null;
+    paths.value = null;
+    loading.value = true;
+    backupListToken += 1;
+    backups.value = [];
+    backupsLoading.value = false;
+    repairOpen.value = false;
+    repairResult.value = null;
+    repairOptionsOpen.value = false;
+    repairPreview.value = null;
+    checkOpen.value = false;
+    checkResult.value = null;
+    seedInfo.value = null;
+    customIcon.value = null;
     loaderUpdateOpen.value = false;
     gameUpdateOpen.value = false;
     gameUpdateTarget.value = "";
@@ -2023,6 +2225,7 @@ watch(
     if (store.instanceId) {
       void loadAll();
       void loadFiles();
+      if (tab.value === "saves") void loadBackups();
     }
   }
 );
@@ -2261,12 +2464,37 @@ async function runRepair() {
   try {
     const result = await repairInstance(versionId, repairOptions.value);
     if (!result) return;
+    // 修复期间切换了实例：结果属于旧实例，不能弹到新实例页面上
+    if (store.instanceId !== versionId) return;
     repairResult.value = result;
     repairOpen.value = true;
     await refreshFiles();
+    const changed = Boolean(
+      result.version_json ||
+        result.files_restored ||
+        result.natives ||
+        result.disabled_mods.length ||
+        result.incompatible_mods.length ||
+        result.redownloaded_mods?.length ||
+        result.deps_installed?.length ||
+        result.java_switched ||
+        result.graphics_reset ||
+        result.assets_restored ||
+        result.config_reset ||
+        result.loader_reinstalled ||
+        result.quarantined_mods?.length ||
+        result.renamed_mods?.length ||
+        result.installed_fixes?.length ||
+        result.removed_paths?.length ||
+        result.removed_java_agents?.length ||
+        result.missing_deps.length ||
+        result.broken_mods?.length ||
+        result.issues.length ||
+        result.files_failed.length
+    );
     if (result.disabled_mods.length || result.incompatible_mods.length)
       notify("已禁用有问题的模组，重新启动后生效");
-    else if (!result.files_restored && !result.issues.length) notify("检查完成，没有发现问题");
+    else if (!changed) notify("检查完成，没有发现问题");
   } finally {
     repairing.value = false;
   }
@@ -2293,6 +2521,12 @@ const repairLines = computed(() => {
   if (result.broken_mods?.length)
     lines.push(
       `发现 ${result.broken_mods.length} 个损坏的 Mod 文件：${result.broken_mods
+        .slice(0, 4)
+        .join("、")}`
+    );
+  if (result.redownloaded_mods?.length)
+    lines.push(
+      `已重新下载 ${result.redownloaded_mods.length} 个损坏的 Mod：${result.redownloaded_mods
         .slice(0, 4)
         .join("、")}`
     );
@@ -2335,6 +2569,7 @@ async function undoRepair() {
   restoring.value = true;
   try {
     const count = await restoreRepairBackup(versionId);
+    if (store.instanceId !== versionId) return;
     if (count > 0) {
       repairOpen.value = false;
       await refreshFiles();
@@ -2580,15 +2815,20 @@ async function importContent() {
 }
 
 async function loadBackups() {
-  if (!store.instanceId) return;
+  const id = store.instanceId;
+  if (!id) return;
+  const token = ++backupListToken;
   backupsLoading.value = true;
   try {
-    backups.value = await api.instanceBackups(store.instanceId);
+    const list = await api.instanceBackups(id);
+    if (token !== backupListToken || store.instanceId !== id) return;
+    backups.value = list;
   } catch (err) {
+    if (token !== backupListToken || store.instanceId !== id) return;
     backups.value = [];
     notify(`读取存档备份失败：${String(err)}`, "err");
   } finally {
-    backupsLoading.value = false;
+    if (token === backupListToken) backupsLoading.value = false;
   }
 }
 
@@ -2631,12 +2871,13 @@ async function importWorldZip() {
 }
 
 async function restoreBackup(backup: WorldBackup) {
-  if (!store.instanceId) return;
+  const id = store.instanceId;
+  if (!id) return;
   if (backupBusy.value) {
     notify("正在处理另一个存档操作，请稍候", "err");
     return;
   }
-  if (store.runningVersionId === store.instanceId) {
+  if (store.runningVersionId === id) {
     notify("游戏正在运行，请先退出再还原存档", "err");
     return;
   }
@@ -2644,32 +2885,35 @@ async function restoreBackup(backup: WorldBackup) {
     `还原「${backup.world}」？当前同名存档会先改名为「旧存档 时间戳」保留下来。`,
     { title: "还原存档备份", kind: "warning" }
   );
-  if (!ok) return;
+  if (!ok || store.instanceId !== id) return;
   backupBusy.value = backup.path;
   try {
-    const name = await api.instanceRestoreBackup(store.instanceId, backup.path);
+    const name = await api.instanceRestoreBackup(id, backup.path);
+    if (store.instanceId !== id) return;
     await Promise.all([refreshFiles(), loadBackups()]);
     notify(`已还原存档「${name}」`);
   } catch (err) {
-    notify(`还原存档失败：${String(err)}`, "err");
+    if (store.instanceId === id) notify(`还原存档失败：${String(err)}`, "err");
   } finally {
     backupBusy.value = "";
   }
 }
 
 async function deleteBackup(backup: WorldBackup) {
-  if (!store.instanceId) return;
+  const id = store.instanceId;
+  if (!id) return;
   const ok = await confirm(`删除「${backup.world}」的这份备份？`, {
     title: "删除存档备份",
     kind: "warning",
   });
-  if (!ok) return;
+  if (!ok || store.instanceId !== id) return;
   try {
-    await api.instanceDeleteBackup(store.instanceId, backup.path);
+    await api.instanceDeleteBackup(id, backup.path);
+    if (store.instanceId !== id) return;
     await loadBackups();
     notify("备份已删除");
   } catch (err) {
-    notify(`删除备份失败：${String(err)}`, "err");
+    if (store.instanceId === id) notify(`删除备份失败：${String(err)}`, "err");
   }
 }
 
@@ -2757,15 +3001,104 @@ async function readConfigFile(path: string) {
     for (let i = 1; i < parts.length; i += 1) next.add(parts.slice(0, i).join("/"));
     expandedDirs.value = next;
   }
+  const token = ++configReadToken;
   try {
     const file = await api.instanceReadText(id, path);
+    // 快速点开另一个文件或切换实例时，慢响应不能覆盖当前编辑器
+    if (token !== configReadToken || store.instanceId !== id) return;
     configPath.value = path;
     configContent.value = file.content;
     configOriginal.value = file.content;
     configEncoding.value = file.encoding;
     configSize.value = file.size;
+    configBackupsOpen.value = false;
+    configBackups.value = [];
+    void loadConfigBackups();
   } catch (err) {
-    notify(`打开失败：${String(err)}`, "err");
+    if (token === configReadToken && store.instanceId === id) {
+      notify(`打开失败：${String(err)}`, "err");
+    }
+  }
+}
+
+let configBackupToken = 0;
+let configReadToken = 0;
+
+async function loadConfigBackups() {
+  const id = store.instanceId;
+  const path = configPath.value;
+  if (!id || !path) {
+    configBackupToken += 1;
+    configBackups.value = [];
+    configBackupsLoading.value = false;
+    return;
+  }
+  const token = ++configBackupToken;
+  configBackupsLoading.value = true;
+  try {
+    const list = await api.instanceConfigBackups(id, path);
+    if (token !== configBackupToken || store.instanceId !== id || configPath.value !== path) {
+      return;
+    }
+    configBackups.value = list;
+  } catch {
+    if (token === configBackupToken) configBackups.value = [];
+  } finally {
+    if (token === configBackupToken) configBackupsLoading.value = false;
+  }
+}
+
+async function restoreConfigBackup(backup: ConfigBackup) {
+  const id = store.instanceId;
+  const path = configPath.value;
+  if (!id || !path || configRestoring.value || configDeleting.value) return;
+  const dirtyNote = configDirty.value ? "\n\n当前文件有未保存的修改，还原后会丢失。" : "";
+  const ok = await confirm(
+    `确定还原到 ${formatDate(new Date(backup.created * 1000).toISOString())} 的备份吗？\n当前文件会先自动备份一份，可再次还原。${dirtyNote}`,
+    { title: "还原配置备份", kind: "warning" }
+  );
+  if (!ok) return;
+  // 确认弹窗期间可能切了实例或文件，操作前再确认一次
+  if (store.instanceId !== id || configPath.value !== path) return;
+  configRestoring.value = backup.name;
+  try {
+    const file = await api.instanceRestoreConfigBackup(id, path, backup.name);
+    // 等待后端期间切走时不要把旧内容写进新文件的编辑器
+    if (store.instanceId !== id || configPath.value !== path) return;
+    configContent.value = file.content;
+    configOriginal.value = file.content;
+    configEncoding.value = file.encoding;
+    configSize.value = file.size;
+    notify("已还原到所选历史版本");
+    await loadConfigBackups();
+  } catch (err) {
+    notify(`还原失败：${String(err)}`, "err");
+  } finally {
+    if (configRestoring.value === backup.name) configRestoring.value = "";
+  }
+}
+
+async function deleteConfigBackup(backup: ConfigBackup) {
+  const id = store.instanceId;
+  const path = configPath.value;
+  if (!id || !path || configDeleting.value || configRestoring.value) return;
+  const ok = await confirm(
+    `确定删除 ${formatDate(new Date(backup.created * 1000).toISOString())} 的备份吗？此操作不可恢复。`,
+    { title: "删除配置备份", kind: "warning" }
+  );
+  if (!ok) return;
+  if (store.instanceId !== id || configPath.value !== path) return;
+  configDeleting.value = backup.name;
+  try {
+    await api.instanceDeleteConfigBackup(id, path, backup.name);
+    if (store.instanceId !== id || configPath.value !== path) return;
+    await loadConfigBackups();
+    if (!configBackups.value.length) configBackupsOpen.value = false;
+    notify("备份已删除");
+  } catch (err) {
+    notify(`删除备份失败：${String(err)}`, "err");
+  } finally {
+    if (configDeleting.value === backup.name) configDeleting.value = "";
   }
 }
 
@@ -2795,20 +3128,24 @@ async function reloadConfigFile() {
 
 async function saveConfigFile() {
   const id = store.instanceId;
-  if (!id || !configPath.value || !configDirty.value || configSaving.value) return;
+  const path = configPath.value;
+  if (!id || !path || !configDirty.value || configSaving.value) return;
+  const content = configContent.value;
+  const encoding = configEncoding.value;
   configSaving.value = true;
   try {
-    await api.instanceWriteText(
-      id,
-      configPath.value,
-      configContent.value,
-      configEncoding.value
-    );
-    configOriginal.value = configContent.value;
-    configSize.value = new TextEncoder().encode(configContent.value).length;
+    await api.instanceWriteText(id, path, content, encoding);
+    // 等待期间切了实例或文件：不要把旧保存结果写进当前编辑器
+    if (store.instanceId !== id || configPath.value !== path) return;
+    // 磁盘现在保存的是本次内容；若保存期间又改过，编辑内容仍与 original 不同，dirty 保持
+    configOriginal.value = content;
+    configSize.value = new TextEncoder().encode(content).length;
+    void loadConfigBackups();
     notify("配置已保存，重启游戏后生效");
   } catch (err) {
-    notify(`保存失败：${String(err)}`, "err");
+    if (store.instanceId === id && configPath.value === path) {
+      notify(`保存失败：${String(err)}`, "err");
+    }
   } finally {
     configSaving.value = false;
   }
@@ -2828,6 +3165,11 @@ watch(
     configContent.value = "";
     configOriginal.value = "";
     configQuery.value = "";
+    configReadToken += 1;
+    configBackupToken += 1;
+    configBackups.value = [];
+    configBackupsLoading.value = false;
+    configBackupsOpen.value = false;
     if (tab.value === "config") void loadConfigTree();
   }
 );
@@ -3055,6 +3397,22 @@ function launchOrStop() {
           variant="soft"
           :size="34"
           @click="openVersionFolder"
+        />
+        <IconButton
+          icon="edit"
+          label="重命名目录"
+          variant="soft"
+          :size="34"
+          :disabled="!info"
+          @click="openRenameDialog"
+        />
+        <IconButton
+          icon="copy"
+          label="复制实例"
+          variant="soft"
+          :size="34"
+          :disabled="!info"
+          @click="openCloneDialog"
         />
         <IconButton
           icon="wrench"
@@ -3737,6 +4095,15 @@ function launchOrStop() {
                 </span>
                 <div class="row cfg__actions">
                   <WoodButton
+                    v-if="configPath && configBackups.length"
+                    variant="ghost"
+                    size="sm"
+                    @click="configBackupsOpen = true"
+                  >
+                    <AppIcon name="clock" :size="13" />
+                    历史版本 ({{ configBackups.length }})
+                  </WoodButton>
+                  <WoodButton
                     v-if="configPath && !plainConfigEditor"
                     variant="ghost"
                     size="sm"
@@ -3811,7 +4178,7 @@ function launchOrStop() {
                 variant="ghost"
                 size="sm"
                 :disabled="checkLoading"
-                @click="checkModDeps"
+                @click="checkModDeps()"
               >
                 <AppIcon name="check" :size="14" />
                 {{ checkLoading ? "检查中…" : "检查依赖" }}
@@ -4139,9 +4506,68 @@ function launchOrStop() {
 
               <div v-if="modCheck.duplicates.length" class="dep-group">
                 <strong class="dep-group__title">重复安装</strong>
-                <div v-for="item in modCheck.duplicates" :key="item.id" class="dep-row">
-                  <span class="dep-row__id mono">{{ item.id }}</span>
-                  <span class="muted small">{{ item.files.join("、") }}</span>
+                <div
+                  v-for="item in modCheck.duplicates"
+                  :key="item.id"
+                  class="dep-row dep-row--stack"
+                >
+                  <div class="dep-dup__head">
+                    <span class="dep-row__id mono">{{ item.id }}</span>
+                    <span v-if="item.names.length" class="muted small">
+                      {{ item.names.join(" / ") }}
+                    </span>
+                    <WoodButton
+                      variant="soft"
+                      size="sm"
+                      :disabled="
+                        !!depActionBusy || !(depDisableSelected[item.id]?.length ?? 0)
+                      "
+                      @click="
+                        disableDepFiles(
+                          depDisableSelected[item.id] ?? [],
+                          `重复安装：${item.id}`
+                        )
+                      "
+                    >
+                      {{
+                        depActionBusy
+                          ? "处理中…"
+                          : `禁用所选（${depDisableSelected[item.id]?.length ?? 0}）`
+                      }}
+                    </WoodButton>
+                  </div>
+                  <div class="dep-dup__files">
+                    <label
+                      v-for="detail in item.details"
+                      :key="detail.file"
+                      class="dep-dup__file"
+                      :class="{
+                        'dep-dup__file--keep': detail.file === duplicateKeepFile(item),
+                      }"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="
+                          (depDisableSelected[item.id] ?? []).includes(detail.file)
+                        "
+                        :disabled="detail.file === duplicateKeepFile(item)"
+                        @change="toggleDepSelection(item.id, detail.file)"
+                      />
+                      <span class="dep-dup__name">
+                        {{ detail.name || detail.file }}
+                      </span>
+                      <span class="mono small muted">{{ detail.file }}</span>
+                      <span v-if="detail.modified" class="muted small">
+                        {{ formatDate(new Date(detail.modified * 1000).toISOString()) }}
+                      </span>
+                      <span
+                        v-if="detail.file === duplicateKeepFile(item)"
+                        class="tag"
+                      >
+                        较新 · 保留
+                      </span>
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -4150,9 +4576,23 @@ function launchOrStop() {
                 <div
                   v-for="item in modCheck.conflicts"
                   :key="item.title"
-                  class="dep-row dep-row--conflict"
+                  class="dep-row dep-row--conflict dep-row--stack"
                 >
-                  <span class="dep-row__id">{{ item.title }}</span>
+                  <div class="dep-dup__head">
+                    <span class="dep-row__id">{{ item.title }}</span>
+                    <div v-if="item.choices.length" class="row">
+                      <WoodButton
+                        v-for="choice in item.choices"
+                        :key="choice.file"
+                        variant="soft"
+                        size="sm"
+                        :disabled="!!depActionBusy"
+                        @click="disableDepFiles([choice.file], `冲突：${item.title}`)"
+                      >
+                        {{ choice.label }}
+                      </WoodButton>
+                    </div>
+                  </div>
                   <span class="muted small">{{ item.hint }}</span>
                 </div>
               </div>
@@ -4308,7 +4748,11 @@ function launchOrStop() {
           <div v-if="files.length" class="file-search">
             <WoodInput
               v-model="fileQuery"
-              :placeholder="`搜索${contentLabel}文件名`"
+              :placeholder="
+                tab === 'mods'
+                  ? '搜索 Mod 名称 / 文件名'
+                  : `搜索${contentLabel}文件名`
+              "
             />
             <span class="muted small">{{ filteredFiles.length }} / {{ files.length }}</span>
           </div>
@@ -5003,6 +5447,13 @@ function launchOrStop() {
             <em>只清加载器产物，mods 与存档保留；会重新下载依赖</em>
           </span>
         </label>
+        <label class="repair-option">
+          <input v-model="repairOptions.redownload_broken_mods" type="checkbox" />
+          <span>
+            <strong>重新下载损坏的 Mod</strong>
+            <em>按 SHA-1 从 Modrinth 反查并下载校验后替换，旧文件先备份；查不到时保留手动处理提示</em>
+          </span>
+        </label>
 
         <div class="repair-plan">
           <p class="repair-plan__title">将改动的内容</p>
@@ -5530,10 +5981,180 @@ function launchOrStop() {
         </div>
       </Transition>
     </Teleport>
+
+    <WoodModal
+      v-if="configBackupsOpen"
+      title="配置历史版本"
+      :width="500"
+      @close="configBackupsOpen = false"
+    >
+      <div class="ins-config-backups">
+        <p class="muted small">
+          <span class="mono">{{ configPath }}</span>
+          · 每个文件最多保留 10 份，还原前会自动备份当前文件。
+        </p>
+        <div v-if="configBackupsLoading" class="loading-block">
+          <span class="loading-block__bar" />
+          正在读取…
+        </div>
+        <p v-else-if="!configBackups.length" class="muted small">还没有历史版本。</p>
+        <div v-else class="ins-config-backups__list">
+          <div
+            v-for="backup in configBackups"
+            :key="backup.name"
+            class="ins-config-backup"
+          >
+            <div class="ins-config-backup__meta">
+              <strong>{{ formatDate(new Date(backup.created * 1000).toISOString()) }}</strong>
+              <span class="muted small mono">{{ formatBytes(backup.size) }}</span>
+            </div>
+            <div class="row">
+              <WoodButton
+                variant="soft"
+                size="sm"
+                :disabled="!!configRestoring || !!configDeleting"
+                @click="restoreConfigBackup(backup)"
+              >
+                {{ configRestoring === backup.name ? "还原中…" : "还原" }}
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                :disabled="!!configRestoring || !!configDeleting"
+                @click="deleteConfigBackup(backup)"
+              >
+                {{ configDeleting === backup.name ? "删除中…" : "删除" }}
+              </WoodButton>
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="configBackupsOpen = false">
+          关闭
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="renameOpen"
+      title="重命名实例目录"
+      :width="460"
+      @close="!renameBusy && (renameOpen = false)"
+    >
+      <div class="ins-rename-form">
+        <p class="muted small">
+          当前 ID：<span class="mono">{{ info?.id ?? store.instanceId }}</span>
+        </p>
+        <label class="ins-rename-field">
+          <span>新的实例 ID（也是 versions 下的目录名）</span>
+          <WoodInput v-model="renameValue" mono placeholder="例如 MyPack-1.20.1" />
+        </label>
+        <p class="muted small">
+          会同步重命名版本目录、版本清单 / jar、自定义图标、实例元数据与对应的服务端目录；
+          被其他版本继承的实例不能重命名。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="renameBusy" @click="renameOpen = false">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" :disabled="renameBusy" @click="submitRenameDialog">
+          {{ renameBusy ? "重命名中…" : "确认重命名" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="cloneOpen"
+      title="复制实例"
+      :width="460"
+      @close="!cloneBusy && (cloneOpen = false)"
+    >
+      <div class="ins-rename-form">
+        <p class="muted small">
+          源实例：<strong>{{ info?.display_name ?? info?.id }}</strong>
+          <span class="mono">（{{ info?.id ?? store.instanceId }}）</span>
+        </p>
+        <label class="ins-rename-field">
+          <span>新实例 ID</span>
+          <WoodInput v-model="cloneValue" mono placeholder="例如 MyPack-副本" />
+        </label>
+        <label class="ins-rename-check">
+          <input v-model="cloneSaves" type="checkbox" />
+          <span>同时复制存档（saves）</span>
+        </label>
+        <p class="muted small">
+          会复制 Mod、配置、资源包、光影等内容，默认跳过 logs、crash-reports、debug 与 natives；
+          复制出的实例使用独立目录，与原实例互不影响。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="cloneBusy" @click="cloneOpen = false">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" :disabled="cloneBusy" @click="submitCloneDialog">
+          {{ cloneBusy ? "复制中…" : "开始复制" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
   </div>
 </template>
 
 <style scoped>
+.ins-config-backups {
+  display: grid;
+  gap: 12px;
+}
+
+.ins-config-backups__list {
+  display: grid;
+  gap: 8px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.ins-config-backup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ins-config-backup__meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ins-rename-form {
+  display: grid;
+  gap: 12px;
+}
+
+.ins-rename-field {
+  display: grid;
+  gap: 5px;
+  font-size: var(--text-sm);
+}
+
+.ins-rename-field > span {
+  color: var(--ink-soft);
+  font-weight: 700;
+}
+
+.ins-rename-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
 .ins-head {
   align-items: center;
   justify-content: space-between;
@@ -6922,8 +7543,8 @@ function launchOrStop() {
 
 .pack-modal__card {
   position: relative;
-  width: min(620px, calc(100vw - 56px));
-  max-height: calc(100vh - 72px);
+  width: min(620px, calc(100vw / var(--ui-scale, 1) - 56px));
+  max-height: calc(100vh / var(--ui-scale, 1) - 72px);
   overflow-y: auto;
   padding: 20px 22px;
   border-radius: 0;
@@ -7239,6 +7860,54 @@ function launchOrStop() {
 
 .dep-row--conflict {
   border-color: color-mix(in srgb, var(--amber) 40%, var(--line));
+}
+
+.dep-row--stack {
+  display: grid;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.dep-dup__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.dep-dup__head .row {
+  margin-left: auto;
+}
+
+.dep-dup__files {
+  display: grid;
+  gap: 4px;
+}
+
+.dep-dup__file {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 4px 6px;
+  border: 1px dashed var(--line);
+  background: var(--paper-2);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.dep-dup__file input {
+  accent-color: var(--moss);
+}
+
+.dep-dup__file--keep {
+  cursor: default;
+  opacity: 0.85;
+}
+
+.dep-dup__name {
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .dep-notes {

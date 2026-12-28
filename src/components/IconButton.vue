@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
 import AppIcon from "./AppIcon.vue";
-import { store } from "../store";
+import { motionAllowed } from "../store";
+import { uiScale } from "../utils";
 
 const props = withDefaults(
   defineProps<{
@@ -27,12 +28,15 @@ function show() {
   timer = window.setTimeout(() => {
     const element = button.value;
     if (!element) return;
+    const scale = uiScale();
     const rect = element.getBoundingClientRect();
+    // rect 是缩放后的视觉坐标，气泡宽度按未缩放的 CSS 像素计算
     const width = Math.min(240, Math.max(60, props.label.length * 13 + 26));
-    let left = rect.left + rect.width / 2 - width / 2;
-    left = Math.max(8, Math.min(window.innerWidth - width - 8, left));
-    const top = rect.top > 60 ? rect.top - 34 : rect.bottom + 8;
-    position.value = { left, top };
+    const visualWidth = width * scale;
+    let left = rect.left + rect.width / 2 - visualWidth / 2;
+    left = Math.max(8, Math.min(window.innerWidth - visualWidth - 8, left));
+    const top = rect.top > 60 * scale ? rect.top - 34 * scale : rect.bottom + 8 * scale;
+    position.value = { left: left / scale, top: top / scale };
     visible.value = true;
   }, 320);
 }
@@ -70,7 +74,7 @@ onBeforeUnmount(() => {
         <div
           v-if="visible"
           class="icon-tip"
-          :class="{ 'icon-tip--instant': store.config && !store.config.animations }"
+          :class="{ 'icon-tip--instant': !motionAllowed() }"
           :style="{ left: `${position.left}px`, top: `${position.top}px` }"
           role="tooltip"
         >

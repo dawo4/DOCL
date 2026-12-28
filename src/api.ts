@@ -100,6 +100,8 @@ export interface ServerSnapshot {
   pid: number;
   port: number;
   lan_address: string;
+  /// 本机全部可用的局域网地址（ip:port）
+  lan_addresses: string[];
   local_address: string;
   started_at: number;
   online: boolean;
@@ -135,6 +137,13 @@ export interface ServerModChanged {
   file: string;
   server_sha1: string;
   client_sha1: string;
+}
+
+export interface ServerModSyncResult {
+  direction: string;
+  copied: number;
+  failed: string[];
+  backup_dir: string | null;
 }
 
 export interface ServerModCheck {
@@ -260,6 +269,11 @@ export interface CustomTheme {
   line: string;
 }
 
+export interface HomeWidgetLayoutItem {
+  id: string;
+  size: string;
+}
+
 export interface Config {
   game_dir: string;
   game_dirs: GameDirEntry[];
@@ -317,6 +331,10 @@ export interface Config {
   /// BT 上传限速（KB/s），0 表示不限速
   bt_up_limit: number;
   animations: boolean;
+  /// 界面动效是否跟随系统「减少动态效果」
+  animations_follow_system: boolean;
+  /// 本地崩溃规则命中统计，默认关闭
+  crash_rule_stats: boolean;
   version_isolation: boolean;
   selected_version: string | null;
   selected_account: string | null;
@@ -340,6 +358,23 @@ export interface Config {
   custom_themes: CustomTheme[];
   ui_font: string;
   ui_density: string;
+  /// 启动台简洁模式：只保留当前版本、启动按钮与版本切换
+  home_simple: boolean;
+  /// 启动台右侧组件栏：按顺序保存启用的组件 ID（兼容旧版本读取）
+  home_widgets: string[];
+  /// 启动台组件栏布局（第三版）：保存尺寸与顺序；为空时按 home_widgets 兼容迁移
+  home_widget_layout: HomeWidgetLayoutItem[];
+  /// 启动台便签组件内容
+  home_note: string;
+  ui_radius: string;
+  /// 界面缩放百分比：90 / 100 / 110 / 120
+  ui_scale: number;
+  /// 背景木纹强度（0-100）
+  wood_grain: number;
+  /// 阴影强度（0-100）
+  shadow_strength: number;
+  /// 高对比度模式
+  high_contrast: boolean;
   window_vibrancy: boolean;
   /// 从 MC 百科补全模组中文名
   mcmod_names: boolean;
@@ -564,6 +599,8 @@ export interface RepairReport {
   removed_java_agents: string[];
   /// 是否重装过加载器
   loader_reinstalled: boolean;
+  /// 经 Modrinth SHA-1 反查并重新下载替换的损坏 Mod
+  redownloaded_mods: string[];
 }
 
 /// 实例的光影加载器检测结果
@@ -583,6 +620,8 @@ export interface RepairOptions {
   reset_graphics?: boolean;
   repair_assets?: boolean;
   reinstall_loader?: boolean;
+  /// 尝试按 SHA-1 从 Modrinth 反查并重新下载损坏的 Mod
+  redownload_broken_mods?: boolean;
   /// 崩溃分析命中的规则 id，用于针对性修复
   rules?: string[];
   /// 崩溃证据行，用于定位具体配置文件
@@ -716,6 +755,12 @@ export interface FeedbackContext {
 export interface FeedbackPrepared {
   context: FeedbackContext;
   markdown: string;
+}
+
+export interface DiagnosticExport {
+  path: string;
+  entries: string[];
+  log_bytes: number;
 }
 
 /// 下载源测速结果
@@ -890,10 +935,24 @@ export interface VersionMismatch {
   required_by: string[];
 }
 
+export interface DuplicateFile {
+  file: string;
+  /// 文件修改时间（Unix 秒）
+  modified: number;
+  /// jar 声明的显示名
+  name: string;
+}
+
 export interface DuplicateGroup {
   id: string;
   files: string[];
   names: string[];
+  details: DuplicateFile[];
+}
+
+export interface ConflictChoice {
+  label: string;
+  file: string;
 }
 
 export interface UnparsedDependency {
@@ -907,6 +966,7 @@ export interface ModConflict {
   title: string;
   files: string[];
   hint: string;
+  choices: ConflictChoice[];
 }
 
 export interface ModCheckReport {
@@ -1065,6 +1125,12 @@ export interface ConfigText {
   size: number;
 }
 
+export interface ConfigBackup {
+  name: string;
+  size: number;
+  created: number;
+}
+
 export interface InstanceModMeta {
   file_name: string;
   name: string;
@@ -1219,6 +1285,36 @@ export interface HmclPreview {
   pre_launch: string | null;
   selected_version: string | null;
   findings: string[];
+}
+
+/// CurseForge / Prism / MultiMC 中扫描到的一个可接管实例
+export interface LauncherInstancePreview {
+  id: string;
+  /// curseforge / prism
+  source: string;
+  name: string;
+  instance_dir: string;
+  game_dir: string;
+  game_version: string;
+  loader: string;
+  loader_version: string | null;
+  versions: string[];
+  isolation: PclIsolation[];
+  notes: string[];
+}
+
+export interface LauncherImportPreview {
+  source: string;
+  root: string;
+  instances: LauncherInstancePreview[];
+  findings: string[];
+}
+
+export interface LauncherImportApplied {
+  config: Config;
+  preview: LauncherImportPreview;
+  applied: string[];
+  skipped: string[];
 }
 
 export interface UpdateProgress {
@@ -1843,6 +1939,10 @@ export const api = {
   instanceMetas: () => invoke<Record<string, InstanceMeta>>("instance_metas"),
   instanceSaveMeta: (versionId: string, meta: InstanceMeta) =>
     invoke<InstanceInfo>("instance_save_meta", { versionId, meta }),
+  instanceRename: (versionId: string, newId: string) =>
+    invoke<InstanceInfo>("instance_rename", { versionId, newId }),
+  instanceClone: (versionId: string, newId: string, includeSaves = false) =>
+    invoke<InstanceInfo>("instance_clone", { versionId, newId, includeSaves }),
   instanceSetIcon: (versionId: string, icon: string) =>
     invoke<void>("instance_set_icon", { versionId, icon }),
   instanceSetIconImage: (versionId: string, source: string) =>
@@ -1861,6 +1961,12 @@ export const api = {
     invoke<ConfigEntry[]>("instance_config_tree", { versionId }),
   instanceReadText: (versionId: string, path: string) =>
     invoke<ConfigText>("instance_read_text", { versionId, path }),
+  instanceConfigBackups: (versionId: string, path: string) =>
+    invoke<ConfigBackup[]>("instance_config_backups", { versionId, path }),
+  instanceRestoreConfigBackup: (versionId: string, path: string, backup: string) =>
+    invoke<ConfigText>("instance_restore_config_backup", { versionId, path, backup }),
+  instanceDeleteConfigBackup: (versionId: string, path: string, backup: string) =>
+    invoke<void>("instance_delete_config_backup", { versionId, path, backup }),
   instanceWriteText: (
     versionId: string,
     path: string,
@@ -1957,6 +2063,12 @@ export const api = {
   hmclImportPreview: (path: string) =>
     invoke<HmclPreview>("hmcl_import_preview", { path }),
   hmclImportApply: (path: string) => invoke<Config>("hmcl_import_apply", { path }),
+  launcherImportDefault: (kind: string) =>
+    invoke<string | null>("launcher_import_default", { kind }),
+  launcherImportPreview: (kind: string, path: string) =>
+    invoke<LauncherImportPreview>("launcher_import_preview", { kind, path }),
+  launcherImportApply: (kind: string, path: string, selected: string[]) =>
+    invoke<LauncherImportApplied>("launcher_import_apply", { kind, path, selected }),
   probeDownloadSources: () => invoke<SourceProbe[]>("probe_download_sources"),
   retryFailedDownloads: (sourceJob?: string, jobId?: string) =>
     invoke<RetryDownloads>("retry_failed_downloads", { sourceJob, jobId }),
@@ -1964,8 +2076,20 @@ export const api = {
     invoke<RetryDownloads>("modpack_retry_file", { sourceJob, projectId, fileId, jobId }),
   playStats: () => invoke<PlayStats>("play_stats"),
   /// 生成反馈环境信息与可直接粘贴的 Markdown
+  crashRuleIgnored: (ruleId: string, ignored = true) =>
+    invoke<void>("crash_rule_ignored", { ruleId, ignored }),
   feedbackPrepare: (versionId?: string | null, kind?: string, logUrl?: string | null) =>
     invoke<FeedbackPrepared>("feedback_prepare", { versionId, kind, logUrl }),
+  diagnosticExport: (
+    versionId: string | null | undefined,
+    target: string,
+    includeLog = true
+  ) =>
+    invoke<DiagnosticExport>("diagnostic_export", {
+      versionId: versionId ?? null,
+      target,
+      includeLog,
+    }),
   updateCheck: (url: string) => invoke<UpdateInfo>("update_check", { url }),
   updateDownload: (url: string, version: string) =>
     invoke<string>("update_download", { url, version }),
@@ -2310,6 +2434,7 @@ export const api = {
     }),
   serverVersions: () => invoke<ServerVersionOption[]>("server_versions"),
   serverStatus: () => invoke<ServerSnapshot | null>("server_status"),
+  publicIpLookup: () => invoke<string | null>("public_ip_lookup"),
   serverStart: (versionId: string, options: ServerOptions) =>
     invoke<ServerSnapshot>("server_start", { versionId, options }),
   serverPackImport: (
@@ -2340,6 +2465,8 @@ export const api = {
     invoke<ServerRestore>("server_restore_backup", { versionId, path }),
   serverModCheck: (versionId: string) =>
     invoke<ServerModCheck>("server_mod_check", { versionId }),
+  serverModSync: (versionId: string, direction: string, files: string[]) =>
+    invoke<ServerModSyncResult>("server_mod_sync", { versionId, direction, files }),
   serverPlugins: (versionId: string) =>
     invoke<ServerPlugin[]>("server_plugins", { versionId }),
   serverPluginToggle: (versionId: string, file: string, enabled: boolean) =>

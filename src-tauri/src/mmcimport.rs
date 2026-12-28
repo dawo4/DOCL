@@ -925,9 +925,7 @@ pub fn inspect(raw: &str) -> Result<MmcPreview> {
         .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
         .unwrap_or_default();
     let cfg = parse_instance_cfg(&cfg_text);
-    let name = cfg
-        .get("name")
-        .map(|value| value.trim().to_string())
+    let name = cfg_value(&cfg, "name")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| fallback_name(raw));
     let memory_mb = cfg_value(&cfg, "MaxMemAlloc")

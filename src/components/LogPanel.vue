@@ -206,8 +206,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
 /* 面板材质跟随当前主题：浅色主题是纸张，深色主题自动变暗 */
 .log-panel {
   position: relative;
-  width: min(900px, 92vw);
-  height: min(620px, 80vh);
+  width: min(900px, calc(92vw / var(--ui-scale, 1)));
+  height: min(620px, calc(80vh / var(--ui-scale, 1)));
   display: flex;
   flex-direction: column;
   border-style: solid;

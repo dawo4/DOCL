@@ -39,6 +39,8 @@ export type Page =
   | "instance"
   | "settings";
 
+export type MultiplayerTab = "hall" | "lan" | "room" | "direct" | "recent" | "server";
+
 export type JobStatus =
   | "queued"
   | "running"
@@ -92,6 +94,10 @@ export interface FeedbackPrompt {
 
 export const store = reactive({
   page: "home" as Page,
+  /// 从启动台组件跳转到联机页时指定默认页签，联机页挂载后清空
+  pendingMultiplayerTab: "" as "" | MultiplayerTab,
+  /// 系统是否开启「减少动态效果」，由 App.vue 监听媒体查询同步
+  reduceMotion: false,
   instanceId: null as string | null,
   /// 实例内容被外部改动（例如拖入导入）后自增，用于通知已打开的实例页刷新
   contentRevision: 0,
@@ -111,6 +117,10 @@ export const store = reactive({
   } | null,
   /// 社区资源收藏（本地 JSON），按收藏时间倒序
   favorites: [] as Favorite[],
+  /// 从启动台组件跳到下载页时指定分类（例如 favorites）
+  pendingDownloadCategory: "",
+  /// 从启动台收藏组件跳转时直接打开的项目
+  pendingFavorite: null as Favorite | null,
   config: null as Config | null,
   versions: [] as VersionSummary[],
   installed: [] as InstalledVersion[],
@@ -131,6 +141,8 @@ export const store = reactive({
   maskIds: false,
   gameRunning: false,
   runningVersionId: null as string | null,
+  /// 当前游戏根进程 PID，用于忽略旧会话迟到的 game-exit 事件
+  runningPid: null as number | null,
   stoppedByUser: false,
   crashOpen: false,
   crashVersionId: null as string | null,
@@ -417,17 +429,49 @@ export async function refreshJava() {
   }
 }
 
-export async function saveConfig(patch: Partial<Config>) {
-  if (!store.config) return;
+/// 配置保存串行队列：避免便签、简洁模式、布局编辑等并发保存用旧快照互相覆盖
+let configSaveQueue: Promise<unknown> = Promise.resolve();
+
+async function performSaveConfig(
+  patch: Partial<Config>,
+  refresh: boolean
+): Promise<Config | null> {
+  if (!store.config) return null;
+  // 在任务真正执行时再合并最新 store.config，队列里排队的旧补丁不会覆盖后来写入的字段
   const next = { ...store.config, ...patch };
   try {
     store.config = await api.saveConfig(next);
     applyTheme(store.config.theme);
-    await refreshInstalled();
-    await refreshJava();
+    if (refresh) {
+      await refreshInstalled();
+      await refreshJava();
+    }
+    return store.config;
   } catch (err) {
     notify(`保存设置失败：${String(err)}`, "err");
+    return null;
   }
+}
+
+function enqueueSaveConfig(
+  patch: Partial<Config>,
+  refresh: boolean
+): Promise<Config | null> {
+  const task = configSaveQueue.then(() => performSaveConfig(patch, refresh));
+  configSaveQueue = task.catch(() => null);
+  return task;
+}
+
+export async function saveConfig(patch: Partial<Config>, refresh = true): Promise<boolean> {
+  return (await enqueueSaveConfig(patch, refresh)) !== null;
+}
+
+/// 走同一串行队列保存并返回落盘后的配置；设置页自动保存用它提交局部字段
+export function saveConfigResult(
+  patch: Partial<Config>,
+  refresh = false
+): Promise<Config | null> {
+  return enqueueSaveConfig(patch, refresh);
 }
 
 /// 收藏列表：读取失败时保留内存里的旧值，不打扰资源浏览
@@ -588,6 +632,14 @@ export function applyCustomTheme(theme: CustomTheme) {
   set("--btn-fg", light ? "#2b2118" : "#fff8ea");
 }
 
+/// 当前是否允许界面动效：主开关、低内存、系统「减少动态效果」
+export function motionAllowed() {
+  const cfg = store.config;
+  if (!cfg) return true;
+  if (!cfg.animations || cfg.low_memory) return false;
+  return !(cfg.animations_follow_system && store.reduceMotion);
+}
+
 export function applyTheme(theme?: string | null, customThemes?: CustomTheme[]) {
   const root = document.documentElement;
   const value = theme || "paper";
@@ -595,7 +647,7 @@ export function applyTheme(theme?: string | null, customThemes?: CustomTheme[]) 
   const id = value.startsWith("custom:") ? value.slice(7) : "";
   const custom = id ? list.find((item) => item.id === id) : undefined;
   if (custom) {
-    // 先用纸木主题兜底，自定义主题没覆盖到的变量也能拿到合理值
+    // 先用橡木主题兜底，自定义主题没覆盖到的变量也能拿到合理值
     root.dataset.theme = "paper";
     applyCustomTheme(custom);
     return;
@@ -1716,14 +1768,18 @@ export async function launchVersion(
     if (!passed) return;
   }
   store.runningVersionId = target;
+  store.runningPid = null;
   store.stoppedByUser = false;
   store.gameRunning = true;
   try {
-    await api.launchVersion(target);
+    const pid = await api.launchVersion(target);
+    // 进程可能在 IPC 返回前就退出了，此时不再写回已失效的 PID
+    if (store.gameRunning) store.runningPid = pid;
     notify(`正在启动 ${target}`);
   } catch (err) {
     store.gameRunning = false;
     store.runningVersionId = null;
+    store.runningPid = null;
     const message = String(err);
     if (message.includes("LAUNCH_NO_JAVA")) {
       store.javaPrompt = {
@@ -1785,14 +1841,17 @@ export async function launchServer(
     if (!passed) return;
   }
   store.runningVersionId = target;
+  store.runningPid = null;
   store.stoppedByUser = false;
   store.gameRunning = true;
   try {
-    await api.launchServer(target, address);
+    const pid = await api.launchServer(target, address);
+    if (store.gameRunning) store.runningPid = pid;
     notify(`正在加入 ${address}`);
   } catch (err) {
     store.gameRunning = false;
     store.runningVersionId = null;
+    store.runningPid = null;
     const message = String(err);
     if (message.includes("LAUNCH_NO_JAVA")) {
       store.javaPrompt = {
@@ -1808,7 +1867,13 @@ export async function launchServer(
 
 export async function rememberServer(address: string) {
   try {
-    store.config = await api.rememberServer(address);
+    // 与配置保存共用串行队列，避免并发 saveConfig 用旧快照把刚记录的服务器覆盖掉
+    const task = configSaveQueue.then(async () => {
+      store.config = await api.rememberServer(address);
+      return store.config;
+    });
+    configSaveQueue = task.catch(() => null);
+    await task;
   } catch (err) {
     notify(`保存服务器失败：${String(err)}`, "err");
   }
@@ -1816,7 +1881,12 @@ export async function rememberServer(address: string) {
 
 export async function forgetServer(address: string) {
   try {
-    store.config = await api.forgetServer(address);
+    const task = configSaveQueue.then(async () => {
+      store.config = await api.forgetServer(address);
+      return store.config;
+    });
+    configSaveQueue = task.catch(() => null);
+    await task;
     notify("已从最近服务器移除");
   } catch (err) {
     notify(`移除失败：${String(err)}`, "err");
@@ -1839,6 +1909,54 @@ export async function uninstallVersion(id: string) {
   } catch (err) {
     notify(`删除失败：${String(err)}`, "err");
   }
+}
+
+/// 重命名实例目录：后端完成目录 / 清单 / 图标 / 服务端目录迁移，这里同步前端状态
+export async function renameInstance(oldId: string, newId: string) {
+  let info;
+  try {
+    info = await api.instanceRename(oldId, newId);
+  } catch (err) {
+    notify(`重命名失败：${String(err)}`, "err");
+    return null;
+  }
+  // 先更新本地状态，后续刷新失败也不至于停留在旧 ID
+  if (store.instanceId === oldId) store.instanceId = info.id;
+  if (store.runningVersionId === oldId) store.runningVersionId = info.id;
+  try {
+    store.config = await api.getConfig();
+  } catch {
+    // 配置读取失败不影响实例本身，下次刷新会重新同步
+  }
+  try {
+    await Promise.all([refreshInstalled(), refreshInstanceMetas(), refreshDirCounts()]);
+  } catch {
+    notify("实例已重命名，但刷新列表失败，请重新进入页面", "err");
+  }
+  notify(`已重命名为 ${info.id}`);
+  return info;
+}
+
+/// 复制实例到新 ID，可选是否连同 saves 一起复制
+export async function cloneInstance(
+  oldId: string,
+  newId: string,
+  includeSaves: boolean
+) {
+  let info;
+  try {
+    info = await api.instanceClone(oldId, newId, includeSaves);
+  } catch (err) {
+    notify(`复制失败：${String(err)}`, "err");
+    return null;
+  }
+  try {
+    await Promise.all([refreshInstalled(), refreshInstanceMetas(), refreshDirCounts()]);
+  } catch {
+    notify("实例已复制，但刷新列表失败，请重新进入页面", "err");
+  }
+  notify(`已复制为 ${info.display_name || info.id}`);
+  return info;
 }
 
 export async function setInstanceIcon(id: string, icon: string) {
@@ -1930,7 +2048,10 @@ export async function initApp() {
   });
 
   await onGameExit((exit) => {
+    // 忽略旧会话迟到的退出事件，避免误清新启动的游戏状态
+    if (store.runningPid !== null && exit.pid !== store.runningPid) return;
     store.gameRunning = false;
+    store.runningPid = null;
     const stopped = store.stoppedByUser;
     const versionId = store.runningVersionId;
     store.stoppedByUser = false;

@@ -86,8 +86,8 @@ function onOpenChange(open: boolean) {
   border-bottom-color: var(--edge-pop-b);
   border-radius: 2px;
   box-shadow: var(--shadow-pop);
-  max-width: 88vw;
-  max-height: 84vh;
+  max-width: calc(88vw / var(--ui-scale, 1));
+  max-height: calc(84vh / var(--ui-scale, 1));
   display: flex;
   flex-direction: column;
   overflow: hidden;

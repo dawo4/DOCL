@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  defineComponent,
+  h,
+  markRaw,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from "vue";
 import type { CSSProperties } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import TitleBar from "./components/TitleBar.vue";
@@ -13,13 +23,6 @@ import SupportDialog from "./components/SupportDialog.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import AppIcon from "./components/AppIcon.vue";
 import HomeView from "./views/HomeView.vue";
-import VersionsView from "./views/VersionsView.vue";
-import DownloadView from "./views/DownloadView.vue";
-import AccountsView from "./views/AccountsView.vue";
-import SkinsView from "./views/SkinsView.vue";
-import InstanceView from "./views/InstanceView.vue";
-import MultiplayerView from "./views/MultiplayerView.vue";
-import SettingsView from "./views/SettingsView.vue";
 import WoodModal from "./components/WoodModal.vue";
 import WoodButton from "./components/WoodButton.vue";
 import { api, type DroppedItem } from "./api";
@@ -28,9 +31,9 @@ import {
   initApp,
   installJava,
   installJavaFromPreflight,
-  launchServer,
   launchVersion,
   loadBackground,
+  motionAllowed,
   notify,
   openFeedback,
   repairInstance,
@@ -42,6 +45,13 @@ import {
 const dropActive = ref(false);
 const dropItems = ref<DroppedItem[]>([]);
 let unlistenDrop: (() => void) | undefined;
+
+/// 跟随系统「减少动态效果」：系统设置变化时实时通知 store
+const reduceMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+function syncReduceMotion(event?: MediaQueryListEvent) {
+  store.reduceMotion = event ? event.matches : reduceMotionQuery.matches;
+}
+syncReduceMotion();
 
 /// 开发模式下 F1-F7 切页面、F8 开关日志，供截图脚本按固定顺序批量采集
 const devPages: Page[] = [
@@ -163,6 +173,7 @@ function onDevKey(event: KeyboardEvent) {  if (!import.meta.env.DEV) return;
 }
 
 onMounted(async () => {
+  reduceMotionQuery.addEventListener("change", syncReduceMotion);
   window.addEventListener("docl-open-error", (event) => {
     notify((event as CustomEvent<string>).detail, "err");
   });
@@ -174,6 +185,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  reduceMotionQuery.removeEventListener("change", syncReduceMotion);
   unlistenDrop?.();
   window.removeEventListener("keydown", onDevKey);
   window.removeEventListener("keydown", onGlobalKey);
@@ -292,6 +304,8 @@ async function repairFromPreflight() {
   try {
     const result = await repairInstance(prompt.versionId);
     if (!result) return;
+    // 修复期间用户关闭了提示或已出现新的启动提示时，不要擅自清掉并自动启动
+    if (store.preflightPrompt !== prompt) return;
     store.preflightPrompt = null;
     notify("修复完成，正在重新检查…");
     await launchVersion(prompt.versionId);
@@ -330,6 +344,53 @@ const appStyle = computed(
     }) as Record<string, string>
 );
 
+/// 界面缩放作用在 body 上，连同 Teleport 到 body 的弹窗与下拉一起缩放；
+/// 木纹与阴影变量写到根节点，保证弹窗、提示等 Teleport 内容也能读到
+watch(
+  () =>
+    [
+      store.config?.ui_scale,
+      store.config?.wood_grain,
+      store.config?.shadow_strength,
+      store.config?.ui_radius,
+      store.config?.high_contrast,
+    ] as const,
+  ([scale, grain, shadow, radius, contrast]) => {
+    const root = document.documentElement;
+    // 缩放必须限制在合理区间，0 或负数会导致 scale(0) 与 100%/0 整页白屏
+    const rawScale = Number(scale ?? 100);
+    const safeScale = Number.isFinite(rawScale)
+      ? Math.min(140, Math.max(80, rawScale))
+      : 100;
+    root.style.setProperty("--ui-scale", String(safeScale / 100));
+    root.style.setProperty(
+      "--grain-alpha",
+      String(((grain ?? 50) / 100) * 0.044)
+    );
+    root.style.setProperty("--shadow-k", String((shadow ?? 50) / 50));
+    root.dataset.radius = radius || "default";
+    root.dataset.contrast = contrast ? "high" : "normal";
+  },
+  { immediate: true }
+);
+
+/// 当前是否关闭界面动效：主开关、低内存或系统减少动态效果
+const animationsOff = computed(() => !!store.config && !motionAllowed());
+
+/// 动效 / 低内存 / 字体同步挂到根节点：Teleport 到 body 的弹窗、下拉与提示也要生效
+watch(
+  () =>
+    [animationsOff.value, store.config?.low_memory, store.config?.ui_font] as const,
+  ([animOff, lowMemory, font]) => {
+    const root = document.documentElement;
+    root.classList.toggle("no-anim", !!animOff);
+    root.classList.toggle("low-memory", !!lowMemory);
+    if (font && font !== "default") root.dataset.font = font;
+    else delete root.dataset.font;
+  },
+  { immediate: true }
+);
+
 /// 背景适应方式：cover 铺满裁剪 / contain 完整显示 / stretch 拉伸 / center 原始大小
 const bgFitStyle = computed<CSSProperties>(() => {
   switch (store.config?.background_fit) {
@@ -344,13 +405,66 @@ const bgFitStyle = computed<CSSProperties>(() => {
   }
 });
 
-/// 毛玻璃模式下让页面背景透出，配合系统 Acrylic 看到桌面；低内存模式强制关闭
+/// 毛玻璃模式下让页面背景透出，配合系统 Acrylic 看到桌面；
+/// 低内存模式强制关闭，设置背景图时也与毛玻璃互斥
 watch(
-  () => [store.config?.window_vibrancy, store.config?.low_memory] as const,
-  ([vibrancy, lowMemory]) =>
-    document.documentElement.classList.toggle("vibrancy", !!vibrancy && !lowMemory),
+  () =>
+    [
+      store.config?.window_vibrancy,
+      store.config?.low_memory,
+      store.backgroundUrl,
+      store.backgroundPreset,
+    ] as const,
+  ([vibrancy, lowMemory, backgroundUrl, backgroundPreset]) =>
+    document.documentElement.classList.toggle(
+      "vibrancy",
+      !!vibrancy && !lowMemory && !backgroundUrl && !backgroundPreset
+    ),
   { immediate: true }
 );
+
+/// 页面按需加载：首屏只加载首页，其余页面在第一次切换时下载对应 chunk
+const loadingStyle =
+  "display:flex;align-items:center;gap:12px;margin:12vh auto 0;max-width:420px;";
+const ViewLoading = defineComponent({
+  name: "ViewLoading",
+  render: () =>
+    h("div", { class: "view-loading card card-pad", style: loadingStyle }, [
+      h("span", { class: "skeleton", style: "width:120px;height:12px;" }),
+      h("span", { class: "muted small" }, "正在加载页面…"),
+    ]),
+});
+
+const ViewError = defineComponent({
+  name: "ViewError",
+  render: () =>
+    h("div", { class: "view-loading card card-pad", style: loadingStyle }, [
+      h("span", { class: "muted small" }, "页面加载失败，请切换页面后重试"),
+    ]),
+});
+
+function lazyView(loader: () => Promise<any>) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: ViewLoading,
+    errorComponent: ViewError,
+    delay: 120,
+    timeout: 20000,
+    onError(error, _retry, fail) {
+      notify(`页面加载失败：${String(error)}`, "err");
+      // 不调用 fail 会一直停在「正在加载页面…」
+      fail();
+    },
+  });
+}
+
+const VersionsView = lazyView(() => import("./views/VersionsView.vue"));
+const DownloadView = lazyView(() => import("./views/DownloadView.vue"));
+const AccountsView = lazyView(() => import("./views/AccountsView.vue"));
+const SkinsView = lazyView(() => import("./views/SkinsView.vue"));
+const InstanceView = lazyView(() => import("./views/InstanceView.vue"));
+const MultiplayerView = lazyView(() => import("./views/MultiplayerView.vue"));
+const SettingsView = lazyView(() => import("./views/SettingsView.vue"));
 
 const views = {
   home: markRaw(HomeView),
@@ -363,6 +477,18 @@ const views = {
   settings: markRaw(SettingsView),
 };
 
+/// 离开目标页面时清掉一次性跳转状态，避免加载失败或中途返回后下次进入意外触发
+watch(
+  () => store.page,
+  (page) => {
+    if (page !== "download") {
+      store.pendingFavorite = null;
+      store.pendingDownloadCategory = "";
+    }
+    if (page !== "multiplayer") store.pendingMultiplayerTab = "";
+  }
+);
+
 const currentView = computed(() => views[store.page as Page]);
 </script>
 
@@ -370,7 +496,7 @@ const currentView = computed(() => views[store.page as Page]);
   <div
     class="app glass"
     :class="{
-      'no-anim': store.config && (!store.config.animations || store.config.low_memory),
+      'no-anim': animationsOff,
       'low-memory': store.config?.low_memory,
     }"
     :data-density="store.config?.ui_density ?? 'normal'"
@@ -546,6 +672,19 @@ const currentView = computed(() => views[store.page as Page]);
 </template>
 
 <style scoped>
+.view-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12vh auto 0;
+  max-width: 420px;
+}
+
+.view-loading .skeleton {
+  width: 120px;
+  height: 12px;
+}
+
 .java-prompt__text {
   margin: 0 0 8px;
   font-size: var(--text-lg);

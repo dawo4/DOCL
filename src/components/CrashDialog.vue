@@ -49,6 +49,7 @@ function ignoreMatch(item: CrashMatch) {
   if (ignoredRules.value.includes(item.id)) return;
   ignoredRules.value = [...ignoredRules.value, item.id];
   localStorage.setItem(IGNORED_RULES_KEY, JSON.stringify(ignoredRules.value));
+  void api.crashRuleIgnored(item.id, true).catch(() => {});
   notify(`已忽略「${item.title}」，下次不再显示`);
 }
 
@@ -80,8 +81,10 @@ async function rollbackRules() {
 }
 
 function restoreIgnored() {
+  const ids = [...ignoredRules.value];
   ignoredRules.value = [];
   localStorage.removeItem(IGNORED_RULES_KEY);
+  for (const id of ids) void api.crashRuleIgnored(id, false).catch(() => {});
 }
 
 /// 导出被标记为误报的规则，方便反馈给规则维护者

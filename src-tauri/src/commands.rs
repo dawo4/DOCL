@@ -15,6 +15,7 @@ use crate::instance::{
     self, InstanceFile, InstanceInfo, InstanceMeta, InstancePaths, WorldSeed, WorldSummary,
 };
 use crate::java::{self, JavaInfo};
+use crate::launcherimport;
 use crate::lan;
 use crate::launch;
 use crate::littleskin;
@@ -169,22 +170,26 @@ pub fn save_config(
 ) -> CmdResult<Config> {
     let mut config = config;
     config.sync_game_dirs();
+    // 背景图与毛玻璃互斥、缩放与材质强度范围统一在这里校正
+    config.normalize();
     // 限速设置立即生效（字节/秒；0 = 不限）
     download::set_speed_limit(config.speed_limit as u64 * 1024 * 1024);
     crate::sources::apply(&config);
     download::set_concurrency_limit(config.concurrency as usize);
     // BT 会话已创建时，新的上下行限速立刻推给引擎；未创建则留到首个任务
     crate::torrent::apply_limits(&config);
+    // 读-改-写全程持有配置锁：避免并发保存时旧快照覆盖重命名 / 导入后的结果
+    let mut current = state.config.lock().unwrap();
     // 毛玻璃开关变化时实时应用；系统不支持则回滚为关闭并照常保存，
     // 返回回滚后的配置让前端把开关弹回去
-    if config.window_vibrancy != state.config.lock().unwrap().window_vibrancy {
+    if config.window_vibrancy != current.window_vibrancy {
         if vibrancy::apply(&window, config.window_vibrancy).is_err() {
             config.window_vibrancy = false;
         }
     }
     config::save(&config).map_err(err)?;
     std::fs::create_dir_all(&config.game_dir).map_err(err)?;
-    *state.config.lock().unwrap() = config.clone();
+    *current = config.clone();
     Ok(config)
 }
 
@@ -211,9 +216,12 @@ pub fn import_settings(state: State<'_, AppState>, path: String) -> CmdResult<Co
     config.rebase_paths();
     config.heal_paths();
     config.sync_game_dirs();
+    // 导入的配置同样校正数值范围与互斥项，避免把异常值落盘
+    config.normalize();
     crate::sources::apply(&config);
+    let mut current = state.config.lock().unwrap();
     config::save(&config).map_err(err)?;
-    *state.config.lock().unwrap() = config.clone();
+    *current = config.clone();
     Ok(config)
 }
 
@@ -295,23 +303,130 @@ pub async fn hmcl_import_preview(path: String) -> CmdResult<hmclimport::HmclPrev
         .map_err(err)
 }
 
+/// 把导入流程对配置的改动合并到最新配置：只覆盖导入实际改过的顶层字段，
+/// 避免耗时扫描期间设置页保存的其它修改被旧快照整体覆盖。
+fn merge_changed_config(
+    before: &Config,
+    changed: &Config,
+    latest: &mut Config,
+) -> anyhow::Result<()> {
+    let before_value = serde_json::to_value(before)?;
+    let changed_value = serde_json::to_value(changed)?;
+    let mut merged = serde_json::to_value(&*latest)?;
+    if let (Some(before_obj), Some(changed_obj), Some(merged_obj)) = (
+        before_value.as_object(),
+        changed_value.as_object(),
+        merged.as_object_mut(),
+    ) {
+        for (key, value) in changed_obj {
+            if before_obj.get(key) != Some(value) {
+                merged_obj.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    *latest = serde_json::from_value(merged)?;
+    Ok(())
+}
+
 /// 应用 HMCL 设置；只覆盖确实读到的字段。
 #[tauri::command]
 pub async fn hmcl_import_apply(
     state: State<'_, AppState>,
     path: String,
 ) -> CmdResult<Config> {
-    let current = state.config.lock().unwrap().clone();
-    let next = tokio::task::spawn_blocking(move || {
-        let mut next = current;
+    let before = state.config.lock().unwrap().clone();
+    let snapshot = before.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        let mut next = snapshot;
         hmclimport::apply(&mut next, &path).map(|_| next)
     })
     .await
     .map_err(err)?
     .map_err(err)?;
-    config::save(&next).map_err(err)?;
-    *state.config.lock().unwrap() = next.clone();
+    let next = {
+        let mut current = state.config.lock().unwrap();
+        merge_changed_config(&before, &changed, &mut current).map_err(err)?;
+        current.sync_game_dirs();
+        config::save(&current).map_err(err)?;
+        current.clone()
+    };
     Ok(next)
+}
+
+/// CurseForge / Prism 默认迁移目录（只返回本机存在的路径）
+#[tauri::command]
+pub fn launcher_import_default(kind: String) -> Option<String> {
+    launcherimport::default_path(&kind)
+}
+
+/// 只读预览其他启动器（CurseForge / Prism / MultiMC）的实例列表
+#[tauri::command]
+pub async fn launcher_import_preview(
+    kind: String,
+    path: String,
+) -> CmdResult<launcherimport::LauncherImportPreview> {
+    tokio::task::spawn_blocking(move || launcherimport::inspect(&kind, &path))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+/// 接管用户勾选的实例：只登记 game_dirs 与缺失的实例元数据
+#[tauri::command]
+pub async fn launcher_import_apply(
+    state: State<'_, AppState>,
+    kind: String,
+    path: String,
+    selected: Vec<String>,
+) -> CmdResult<LauncherImportApplied> {
+    let before = state.config.lock().unwrap().clone();
+    let snapshot = before.clone();
+    let (changed, mut outcome) = tokio::task::spawn_blocking(move || {
+        let mut next = snapshot;
+        let outcome = launcherimport::apply(&mut next, &kind, &path, &selected)?;
+        Ok::<_, anyhow::Error>((next, outcome))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    // 只把本次新登记的目录合并进最新配置，避免覆盖扫描期间设置页保存的其它修改
+    let next = {
+        let mut current = state.config.lock().unwrap();
+        for entry in &changed.game_dirs {
+            let existed = before
+                .game_dirs
+                .iter()
+                .any(|old| old.path.eq_ignore_ascii_case(&entry.path));
+            if !existed {
+                current.add_dir(&entry.path);
+            }
+        }
+        current.sync_game_dirs();
+        config::save(&current).map_err(err)?;
+        current.clone()
+    };
+    // 配置已成功落盘，再写实例元数据；失败项从 applied 挪到 skipped 并记录原因
+    for (name, message) in launcherimport::commit_meta(&next, &outcome.pending_meta) {
+        outcome.preview.findings.push(message);
+        outcome.applied.retain(|item| item != &name);
+        if !outcome.skipped.iter().any(|item| item.starts_with(&format!("{name}："))) {
+            outcome.skipped.push(format!("{name}：实例元数据写入失败"));
+        }
+    }
+    Ok(LauncherImportApplied {
+        config: next,
+        preview: outcome.preview,
+        applied: outcome.applied,
+        skipped: outcome.skipped,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub struct LauncherImportApplied {
+    pub config: Config,
+    pub preview: launcherimport::LauncherImportPreview,
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 #[tauri::command]
@@ -699,7 +814,7 @@ pub async fn update_game_version(
     game_version: String,
     job_id: Option<String>,
 ) -> CmdResult<InstalledVersion> {
-    if state.child_pid.lock().unwrap().is_some() {
+    if launch::session_active() {
         return Err(err("请先关闭游戏，再更新 Minecraft 版本"));
     }
     let cfg = state.config.lock().unwrap().clone();
@@ -730,7 +845,7 @@ pub async fn remove_loader(
     version_id: String,
     job_id: Option<String>,
 ) -> CmdResult<InstalledVersion> {
-    if state.child_pid.lock().unwrap().is_some() {
+    if launch::session_active() {
         return Err(err("请先关闭游戏，再移除加载器"));
     }
     let cfg = state.config.lock().unwrap().clone();
@@ -856,6 +971,67 @@ pub fn delete_version(state: State<'_, AppState>, version_id: String) -> CmdResu
     let mut removed = Vec::new();
     delete_version_tree(&cfg, &version_id, &mut removed);
     Ok(removed)
+}
+
+/// 重命名 / 复制实例前的安全检查：运行中的游戏、该实例的服务端或活跃任务都会占用文件。
+fn ensure_instance_idle(state: &AppState, version_id: &str, action: &str) -> CmdResult<()> {
+    if launch::session_active() {
+        return Err(format!("游戏正在运行，请先退出后再{action}"));
+    }
+    if let Some(server) = server::status() {
+        if server.version_id == version_id {
+            return Err(format!("该实例的服务端正在运行，请先停止后再{action}"));
+        }
+    }
+    if !state.active_jobs().is_empty() {
+        return Err(format!("有下载或安装任务正在进行，请先等待完成或取消后再{action}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn instance_rename(
+    state: State<'_, AppState>,
+    version_id: String,
+    new_id: String,
+) -> CmdResult<InstanceInfo> {
+    ensure_instance_idle(&state, &version_id, "重命名")?;
+    let cfg = state.config.lock().unwrap().clone();
+    let info = instance::rename_instance(&cfg, &version_id, &new_id).map_err(err)?;
+    // 当前选中版本跟着改名，否则重启后仍指向旧 ID。
+    // 此时实例已改名成功，配置落盘失败不能把整个操作报成失败，保留内存状态并记录日志。
+    let mut save_error: Option<String> = None;
+    {
+        let mut current = state.config.lock().unwrap();
+        if current.selected_version.as_deref() == Some(version_id.as_str()) {
+            current.selected_version = Some(info.id.clone());
+            if let Err(error) = config::save(&current) {
+                save_error = Some(error.to_string());
+            }
+        }
+    }
+    if let Some(message) = save_error {
+        eprintln!("重命名实例后保存配置失败（已保留内存状态）：{message}");
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn instance_clone(
+    state: State<'_, AppState>,
+    version_id: String,
+    new_id: String,
+    include_saves: Option<bool>,
+) -> CmdResult<InstanceInfo> {
+    ensure_instance_idle(&state, &version_id, "复制")?;
+    let cfg = state.config.lock().unwrap().clone();
+    let include_saves = include_saves.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        instance::clone_instance(&cfg, &version_id, &new_id, include_saves)
+    })
+    .await
+    .map_err(|error| format!("复制实例失败：{error}"))?
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -1013,6 +1189,38 @@ pub fn instance_write_text(
 ) -> CmdResult<()> {
     let cfg = state.config.lock().unwrap().clone();
     instance::write_config_text(&cfg, &version_id, &path, &content, &encoding).map_err(err)
+}
+
+#[tauri::command]
+pub fn instance_config_backups(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+) -> CmdResult<Vec<instance::ConfigBackup>> {
+    let cfg = state.config.lock().unwrap().clone();
+    instance::config_backups(&cfg, &version_id, &path).map_err(err)
+}
+
+#[tauri::command]
+pub fn instance_restore_config_backup(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+    backup: String,
+) -> CmdResult<instance::ConfigText> {
+    let cfg = state.config.lock().unwrap().clone();
+    instance::config_restore_backup(&cfg, &version_id, &path, &backup).map_err(err)
+}
+
+#[tauri::command]
+pub fn instance_delete_config_backup(
+    state: State<'_, AppState>,
+    version_id: String,
+    path: String,
+    backup: String,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    instance::config_delete_backup(&cfg, &version_id, &path, &backup).map_err(err)
 }
 
 #[tauri::command]
@@ -1722,6 +1930,21 @@ pub struct FeedbackPrepared {
     pub markdown: String,
 }
 
+/// 用户把崩溃规则标记为「不是这个原因」或取消标记时同步到本地规则统计
+#[tauri::command]
+pub fn crash_rule_ignored(
+    state: State<'_, AppState>,
+    rule_id: String,
+    ignored: bool,
+) -> CmdResult<()> {
+    let cfg = state.config.lock().unwrap().clone();
+    if !cfg.crash_rule_stats {
+        return Ok(());
+    }
+    crate::crash::mark_rule_ignored(&rule_id, ignored);
+    Ok(())
+}
+
 /// 收集环境信息并生成反馈正文。Java 检测与版本扫描可能较慢，放到阻塞线程。
 #[tauri::command]
 pub async fn feedback_prepare(
@@ -1738,6 +1961,24 @@ pub async fn feedback_prepare(
             .map_err(|error| err(format!("生成反馈信息失败：{error}")))?;
     let markdown = crate::feedback::build_markdown(&context, &kind, log_url.as_deref());
     Ok(FeedbackPrepared { context, markdown })
+}
+
+/// 导出诊断包 zip：环境信息、实例摘要、崩溃摘要与脱敏后的日志尾部
+#[tauri::command]
+pub async fn diagnostic_export(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    target: String,
+    include_log: Option<bool>,
+) -> CmdResult<crate::feedback::DiagnosticExport> {
+    let cfg = state.config.lock().unwrap().clone();
+    let include_log = include_log.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::feedback::export_diagnostic(&cfg, version_id.as_deref(), &target, include_log)
+    })
+    .await
+    .map_err(|error| err(format!("导出诊断包失败：{error}")))?
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -3797,7 +4038,6 @@ pub async fn launch_version(
     let cfg = instance::apply(&state.config.lock().unwrap().clone(), &version_id);
     let account = resolve_account(&app, &state, &cfg).await;
     let pid = launch::spawn(&app, &cfg, &version_id, &account, None).map_err(err)?;
-    *state.child_pid.lock().unwrap() = Some(pid);
     Ok(pid)
 }
 
@@ -3812,7 +4052,6 @@ pub async fn launch_server(
     let cfg = instance::apply(&state.config.lock().unwrap().clone(), &version_id);
     let account = resolve_account(&app, &state, &cfg).await;
     let pid = launch::spawn(&app, &cfg, &version_id, &account, Some(&target)).map_err(err)?;
-    *state.child_pid.lock().unwrap() = Some(pid);
     Ok(pid)
 }
 
@@ -3837,6 +4076,35 @@ pub fn server_versions(state: State<'_, AppState>) -> Vec<server::ServerVersionO
 #[tauri::command]
 pub fn server_status() -> Option<server::ServerSnapshot> {
     server::status()
+}
+
+/// 查询出口公网 IP：主备两个接口并发请求，短超时失败返回 None（不打扰开服）。
+#[tauri::command]
+pub async fn public_ip_lookup() -> Option<String> {
+    let client = crate::http::client();
+    async fn fetch(client: &reqwest::Client, url: &'static str) -> Option<String> {
+        let response = client
+            .get(url)
+            .timeout(std::time::Duration::from_millis(2500))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let text = response.text().await.ok()?;
+        lan::extract_ipv4(&text)
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (primary, backup) = tokio::join!(
+            fetch(&client, "https://myip.ipip.net"),
+            fetch(&client, "https://ipinfo.io/ip")
+        );
+        primary.or(backup)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -3962,6 +4230,21 @@ pub async fn server_restore_backup(
 }
 
 /// 对比客户端实例与服务端 mods；只列差异，不阻止进入游戏。
+/// 按勾选同步客户端 / 服务端 Mod，覆盖前备份旧文件并校验 SHA-1
+#[tauri::command]
+pub async fn server_mod_sync(
+    state: State<'_, AppState>,
+    version_id: String,
+    direction: String,
+    files: Vec<String>,
+) -> CmdResult<server::ServerModSyncResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || server::mod_sync(&cfg, &version_id, &direction, &files))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 #[tauri::command]
 pub async fn server_mod_check(
     state: State<'_, AppState>,
@@ -4165,8 +4448,8 @@ pub async fn server_ping(address: String) -> CmdResult<ServerPingResult> {
 }
 
 #[tauri::command]
-pub fn kill_game(state: State<'_, AppState>) -> CmdResult<()> {
-    if let Some(pid) = *state.child_pid.lock().unwrap() {
+pub fn kill_game() -> CmdResult<()> {
+    if let Some(pid) = launch::running_pid() {
         launch::kill(pid).map_err(err)?;
     }
     Ok(())

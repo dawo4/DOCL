@@ -65,7 +65,7 @@ function go(page: number) {
   flex-wrap: wrap;
 }
 
-/* 方角纸木按键：与来源分段 / WoodButton 保持一致，不用圆角胶囊 */
+/* 方角橡木按键：与来源分段 / WoodButton 保持一致，不用圆角胶囊 */
 .pager__btn {
   display: grid;
   place-items: center;

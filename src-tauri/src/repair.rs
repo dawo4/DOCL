@@ -59,6 +59,8 @@ pub struct RepairReport {
     pub removed_paths: Vec<String>,
     /// 被移除的无效 -javaagent 参数
     pub removed_java_agents: Vec<String>,
+    /// 经 Modrinth SHA-1 反查并重新下载替换的损坏 Mod
+    pub redownloaded_mods: Vec<String>,
 }
 
 /// 崩溃分析命中了哪些规则，决定要不要做针对性修复。
@@ -87,6 +89,9 @@ pub struct RepairOptions {
     /// 崩溃证据行，用来定位具体是哪个配置文件出错
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// 尝试按 SHA-1 从 Modrinth 反查并重新下载损坏的 Mod（旧文件先备份）
+    #[serde(default)]
+    pub redownload_broken_mods: bool,
 }
 
 /// 修复计划里的一项动作，带有会改动的具体文件，方便用户动手前确认。
@@ -127,13 +132,14 @@ impl BackupGuard {
             .map(|value| value.as_secs())
             .unwrap_or(0);
         let safe_id = safe_version_id(version_id);
-        // 名称里带上游戏目录哈希：多个游戏文件夹下的同名版本不能共用备份
+        // 名称里带上游戏目录哈希与 ID 哈希：多个游戏文件夹 / 有损映射同名的版本不能共用备份
         let game_root = cfg.game_root();
         let dir_hash = short_path_hash(&game_root);
+        let id_hash = short_id_hash(version_id);
         Self {
             root: crate::config::data_dir()
                 .join("backups")
-                .join(format!("{safe_id}-{dir_hash}-{stamp}")),
+                .join(format!("{safe_id}-{dir_hash}-{id_hash}-{stamp}")),
             game_root,
             saved: 0,
         }
@@ -264,6 +270,16 @@ fn short_path_hash(path: &Path) -> String {
         .collect()
 }
 
+/// 版本 ID 短哈希：safe_version_id 会把空格、标点等字符有损映射成 `_`，
+/// 目录名里再带上原始 ID 的哈希，避免「a b」与「a_b」这类实例的备份互相串扰。
+fn short_id_hash(version_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(version_id.as_bytes()))
+        .chars()
+        .take(8)
+        .collect()
+}
+
 fn restore_from_dir(cfg: &Config, dir: &Path) -> Result<usize> {
     let game_root = cfg.game_root();
     let mut count = 0usize;
@@ -335,19 +351,89 @@ pub fn restore_at(cfg: &Config, version_id: &str, backup_id: &str) -> Result<usi
     restore_from_dir(cfg, &dir)
 }
 
-/// 备份目录名必须是「版本前缀 + 目录哈希 + 纯数字时间戳」，
-/// 否则 1.20.1 会误匹配到 1.20.1-forge 的备份。
-/// 旧版本没有目录哈希，仍按「版本前缀 + 时间戳」兼容。
+/// 备份目录名必须是「版本前缀 + 目录哈希 + ID 哈希 + 纯数字时间戳」，
+/// 否则 1.20.1 会误匹配到 1.20.1-forge 的备份，有损映射同名的实例也会互相串扰。
+/// 旧版本没有 ID 哈希 / 目录哈希，仍按旧格式兼容。
 fn backup_belongs(name: &str, version_id: &str, game_root: &Path) -> bool {
     let safe_id = safe_version_id(version_id);
-    let current_prefix = format!("{safe_id}-{}-", short_path_hash(game_root));
+    let dir_hash = short_path_hash(game_root);
+    let current_prefix = format!("{safe_id}-{dir_hash}-{}-", short_id_hash(version_id));
     if let Some(rest) = name.strip_prefix(&current_prefix) {
+        return !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit());
+    }
+    // 兼容上一版只有目录哈希、没有 ID 哈希的备份目录
+    let previous_prefix = format!("{safe_id}-{dir_hash}-");
+    if let Some(rest) = name.strip_prefix(&previous_prefix) {
         return !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit());
     }
     let legacy_prefix = format!("{safe_id}-");
     name.strip_prefix(&legacy_prefix)
         .map(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or(false)
+}
+
+/// 实例重命名后把修复备份目录前缀从旧 ID 改到新 ID（尽力而为，不阻断改名）。
+pub(crate) fn rename_backups(cfg: &Config, old_id: &str, new_id: &str) {
+    let old_safe = safe_version_id(old_id);
+    let new_safe = safe_version_id(new_id);
+    let old_id_hash = short_id_hash(old_id);
+    let new_id_hash = short_id_hash(new_id);
+    if old_safe == new_safe && old_id_hash == new_id_hash {
+        return;
+    }
+    let hash = short_path_hash(&cfg.game_root());
+    let root = crate::config::data_dir().join("backups");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    // 当前格式带 ID 哈希，能精确识别旧实例的备份；旧格式没有 ID 哈希，
+    // 若有其它实例映射到同一个 safe_id，无法判断归属，宁可保留原名不迁移
+    let ambiguous = install::version_ids(cfg).into_iter().any(|other| {
+        other != old_id && other != new_id && safe_version_id(&other) == old_safe
+    });
+    let current_prefix = format!("{old_safe}-{hash}-{old_id_hash}-");
+    let previous_prefix = format!("{old_safe}-{hash}-");
+    let legacy_prefix = format!("{old_safe}-");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        let target_name = if let Some(rest) = name.strip_prefix(&current_prefix) {
+            if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            format!("{new_safe}-{hash}-{new_id_hash}-{rest}")
+        } else if !ambiguous {
+            if let Some(rest) = name.strip_prefix(&previous_prefix) {
+                if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+                    continue;
+                }
+                format!("{new_safe}-{hash}-{new_id_hash}-{rest}")
+            } else if let Some(rest) = name.strip_prefix(&legacy_prefix) {
+                // 兼容旧版没有目录哈希的备份目录
+                if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+                    continue;
+                }
+                format!("{new_safe}-{hash}-{new_id_hash}-{rest}")
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let target = root.join(target_name);
+        if target.exists() {
+            continue;
+        }
+        let _ = std::fs::rename(&path, &target);
+    }
 }
 
 fn backup_dirs(version_id: &str, game_root: &Path) -> Vec<PathBuf> {
@@ -898,6 +984,9 @@ fn summary(report: &RepairReport) -> String {
     if !report.removed_java_agents.is_empty() {
         parts.push(format!("移除 {} 个无效 -javaagent", report.removed_java_agents.len()));
     }
+    if !report.redownloaded_mods.is_empty() {
+        parts.push(format!("重新下载 {} 个损坏 Mod", report.redownloaded_mods.len()));
+    }
     if report.loader_reinstalled {
         parts.push("已重装加载器".into());
     }
@@ -1229,10 +1318,26 @@ pub fn preview(cfg: &Config, version_id: &str, options: &RepairOptions) -> Repai
 
         let broken = broken_mod_jars(&mods_dir);
         if !broken.is_empty() {
-            out.issues.push(format!(
-                "这些 Mod 文件已损坏，需要删除后重新下载：{}",
-                broken.join("、")
-            ));
+            if options.redownload_broken_mods && isolated {
+                push_action(
+                    &mut out,
+                    "broken-mods",
+                    "重新下载损坏的 Mod",
+                    "计算损坏文件 SHA-1 并经 Modrinth 反查对应版本，下载校验后替换旧文件（旧文件先备份）；查不到的文件会保留手动处理提示。".into(),
+                    broken,
+                    "中",
+                );
+            } else if options.redownload_broken_mods && !isolated {
+                out.issues.push(format!(
+                    "这些 Mod 文件已损坏，但该实例未启用版本隔离，修复不会自动替换（避免影响共享 mods 目录），请手动处理：{}",
+                    broken.join("、")
+                ));
+            } else {
+                out.issues.push(format!(
+                    "这些 Mod 文件已损坏，需要删除后重新下载（勾选「重新下载损坏的 Mod」可尝试按 SHA-1 反查替换）：{}",
+                    broken.join("、")
+                ));
+            }
         }
 
         if needs_modern_csl_check(&game_version, &loader) {
@@ -1406,6 +1511,12 @@ pub fn preview(cfg: &Config, version_id: &str, options: &RepairOptions) -> Repai
         {
             fixes.push("MixinBootstrap".into());
         }
+        if rule_hit(options, "missing-embeddium") {
+            fixes.push("Embeddium".into());
+        }
+        if rule_hit(options, "missing-indium") {
+            fixes.push("Indium".into());
+        }
         if !fixes.is_empty() {
             push_action(
                 &mut out,
@@ -1427,6 +1538,13 @@ pub fn preview(cfg: &Config, version_id: &str, options: &RepairOptions) -> Repai
             "逐个核对资源索引与对象文件，缺失的声音、语言文件会重新下载，具体数量在开始后才能确定。".into(),
             Vec::new(),
             "中",
+        );
+    }
+
+    // 数据包 / KubeJS 引用缺失 Mod 的内容无法自动补装，提前说明原因
+    if rule_hit(options, "registry-missing-mod") {
+        out.issues.push(
+            "崩溃日志显示世界数据引用了未加载的注册项（常见于整合包缺少或禁用了某个 Mod，例如 KubeJS 数据引用了 supplementaries 的方块）。一键修复不会自动安装 Mod，请补装 / 启用对应 Mod，或移除引用它的 KubeJS / 数据包文件后重试。".into(),
         );
     }
 
@@ -1640,6 +1758,130 @@ pub async fn run(
         .await?;
         report.missing_deps = missing;
         report.broken_mods = broken;
+        if options.redownload_broken_mods && isolated && !report.broken_mods.is_empty() {
+            progress.set_message("正在尝试重新下载损坏的 Mod…");
+            let mut remaining: Vec<String> = Vec::new();
+            for name in report.broken_mods.clone() {
+                let path = mods_dir.join(&name);
+                if !path.is_file() {
+                    remaining.push(name);
+                    continue;
+                }
+                let sha1 = {
+                    use sha1::Digest as _;
+                    let mut hasher = sha1::Sha1::new();
+                    match download::hash_existing(&path, &mut hasher).await {
+                        Ok(()) => format!("{:x}", hasher.finalize()),
+                        Err(_) => String::new(),
+                    }
+                };
+                let matched = if sha1.is_empty() {
+                    None
+                } else {
+                    crate::modrinth::hash_match(client, &sha1).await
+                };
+                // 损坏文件的哈希通常已对不上 Modrinth，按文件名回退匹配
+                let matched = match matched {
+                    Some(matched) => Some(matched),
+                    None => {
+                        crate::modrinth::filename_match(
+                            client,
+                            &name,
+                            Some(&game_version),
+                            (!loader.is_empty()).then_some(loader.as_str()),
+                        )
+                        .await
+                    }
+                };
+                let Some(matched) = matched else {
+                    report.issues.push(format!(
+                        "无法自动重新下载损坏的 {name}：Modrinth 未收录（哈希与文件名均未匹配），请手动替换"
+                    ));
+                    remaining.push(name);
+                    continue;
+                };
+                if !matched.download_url.starts_with("https://") || matched.sha1.len() != 40 {
+                    report.issues.push(format!(
+                        "无法自动重新下载损坏的 {name}：Modrinth 返回的下载信息不完整"
+                    ));
+                    remaining.push(name);
+                    continue;
+                }
+                if backup.save(&path).is_err() {
+                    report
+                        .issues
+                        .push(format!("无法备份损坏的 {name}，已跳过替换"));
+                    remaining.push(name);
+                    continue;
+                }
+                // 下载器会在 dest 后再追加 .part 再改名到 dest，这里不要自己带 .part 后缀
+                let tmp = mods_dir.join(format!("{name}.docl-repair.tmp"));
+                let tmp_part = PathBuf::from(format!("{}.part", tmp.display()));
+                // 清理上次失败残留，避免断点续传把旧数据拼进来
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::remove_file(&tmp_part);
+                let task = FileTask {
+                    alternates: Vec::new(),
+                    url: matched.download_url.clone(),
+                    dest: tmp.clone(),
+                    sha1: Some(matched.sha1.clone()),
+                    size: 0,
+                    label: name.clone(),
+                };
+                if let Err(err) = download::run_tasks_untracked(
+                    app,
+                    client,
+                    vec![task],
+                    1,
+                    use_mirror,
+                    progress.clone(),
+                )
+                .await
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(&tmp_part);
+                    report
+                        .issues
+                        .push(format!("重新下载 {name} 失败：{err}"));
+                    remaining.push(name);
+                    continue;
+                }
+                // 旧文件备份用不重复的名字，避免上次异常退出留下的 .docl-old 阻塞改名
+                let mut old_copy = mods_dir.join(format!("{name}.docl-old"));
+                let mut old_seq = 1u32;
+                while old_copy.exists() {
+                    old_copy = mods_dir.join(format!("{name}.docl-old.{old_seq}"));
+                    old_seq += 1;
+                }
+                // 必须先把旧文件移开再替换，避免覆盖到一半失败把损坏文件截断成空文件
+                if let Err(err) = std::fs::rename(&path, &old_copy) {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(&tmp_part);
+                    report
+                        .issues
+                        .push(format!("无法备份损坏的 {name}，已跳过替换：{err}"));
+                    remaining.push(name);
+                    continue;
+                }
+                match std::fs::rename(&tmp, &path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&tmp_part);
+                        let _ = std::fs::remove_file(&old_copy);
+                        report.redownloaded_mods.push(name);
+                    }
+                    Err(err) => {
+                        let _ = std::fs::rename(&old_copy, &path);
+                        let _ = std::fs::remove_file(&tmp);
+                        let _ = std::fs::remove_file(&tmp_part);
+                        report
+                            .issues
+                            .push(format!("替换损坏的 {name} 失败：{err}"));
+                        remaining.push(name);
+                    }
+                }
+            }
+            report.broken_mods = remaining;
+        }
         if !report.broken_mods.is_empty() {
             report.issues.push(format!(
                 "这些 Mod 文件已损坏，建议删除后重新下载：{}",
@@ -1877,6 +2119,31 @@ pub async fn run(
                     .push(format!("自动安装 MixinBootstrap 失败：{err}")),
             }
         }
+        for (rule, slug, label) in [
+            ("missing-embeddium", "embeddium", "Embeddium"),
+            ("missing-indium", "indium", "Indium"),
+        ] {
+            if !rule_hit(options, rule) {
+                continue;
+            }
+            progress.set_message(format!("正在安装 {label}…"));
+            match moddeps::install_project(
+                app,
+                client,
+                cfg,
+                version_id,
+                slug,
+                label,
+                progress.clone(),
+            )
+            .await
+            {
+                Ok(name) => report.installed_fixes.push(name),
+                Err(err) => report
+                    .issues
+                    .push(format!("自动安装 {label} 失败：{err}")),
+            }
+        }
     }
 
     // 配置损坏：优先只清掉证据里点名的文件，无法定位时再整体重置
@@ -1979,6 +2246,12 @@ pub async fn run(
                 .issues
                 .push(format!("复查未通过：{}。{}", issue.title, issue.detail));
         }
+    }
+    // 数据包 / KubeJS 引用缺失 Mod 的内容无法自动补装，明确提示而不是让用户误以为修复失败
+    if rule_hit(options, "registry-missing-mod") {
+        report.issues.push(
+            "日志显示世界数据引用了未加载的注册项（常见于整合包缺少或禁用了某个 Mod，例如 KubeJS 数据引用了 supplementaries 的方块）。一键修复不会自动安装 Mod，请补装 / 启用对应 Mod，或移除引用它的 KubeJS / 数据包文件后重试。".into(),
+        );
     }
     report.backup_dir = backup.path();
 
@@ -2316,6 +2589,22 @@ mod tests {
         assert!(restore_at(&cfg, "1.20.1", "1.20.1/../evil").is_err());
         // 1.20.1 不能匹配到 1.20.1-forge 的备份
         assert!(restore_at(&cfg, "1.20.1", "1.20.1-forge-1700000000").is_err());
+    }
+
+    /// 带 ID 哈希的新备份名只属于原始 ID：有损映射同名的实例不能互相匹配
+    #[test]
+    fn backup_belongs_distinguishes_lossy_ids() {
+        let root = Path::new("C:/games/.minecraft");
+        let hash = short_path_hash(root);
+        let name = format!("a_b-{hash}-{}-1700000000", short_id_hash("a b"));
+        assert!(backup_belongs(&name, "a b", root));
+        assert!(!backup_belongs(&name, "a_b", root));
+        // 上一版只有目录哈希的旧目录仍可识别
+        assert!(backup_belongs(
+            &format!("a_b-{hash}-1700000000"),
+            "a_b",
+            root
+        ));
     }
 
     /// 备份目录名必须以纯数字时间戳结尾，且属于当前游戏目录

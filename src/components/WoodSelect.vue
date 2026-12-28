@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { uiScale } from "../utils";
 
 const props = defineProps<{
   modelValue: string;
@@ -35,20 +36,22 @@ function pickAt(index: number) {
 function positionMenu() {
   const el = trigger.value;
   if (!el) return;
+  const scale = uiScale();
   const rect = el.getBoundingClientRect();
-  const menuWidth = menu.value?.offsetWidth || rect.width;
-  const menuHeight = menu.value?.offsetHeight || 0;
+  // offsetWidth 是未缩放的 CSS 像素，rect 是缩放后的视觉像素，统一换算成视觉坐标再定位
+  const menuWidth = (menu.value?.offsetWidth ?? rect.width / scale) * scale;
+  const menuHeight = (menu.value?.offsetHeight ?? 0) * scale;
   let left = rect.right - menuWidth;
   if (left < 8) left = Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8));
-  let top = rect.bottom + 7;
+  let top = rect.bottom + 7 * scale;
   // 靠近窗口底部时向上展开，避免被裁掉
-  if (menuHeight && top + menuHeight > window.innerHeight - 10) {
-    top = Math.max(10, rect.top - menuHeight - 7);
+  if (menuHeight && top + menuHeight > window.innerHeight - 10 * scale) {
+    top = Math.max(10 * scale, rect.top - menuHeight - 7 * scale);
   }
   menuStyle.value = {
-    left: `${Math.round(left)}px`,
-    top: `${Math.round(top)}px`,
-    minWidth: `${Math.round(rect.width)}px`,
+    left: `${Math.round(left / scale)}px`,
+    top: `${Math.round(top / scale)}px`,
+    minWidth: `${Math.round(rect.width / scale)}px`,
   };
 }
 
@@ -82,10 +85,11 @@ function openMenu() {
   active.value = index >= 0 ? index : 0;
   const rect = trigger.value?.getBoundingClientRect();
   if (rect) {
+    const scale = uiScale();
     menuStyle.value = {
-      left: `${Math.round(rect.right - rect.width)}px`,
-      top: `${Math.round(rect.bottom + 7)}px`,
-      minWidth: `${Math.round(rect.width)}px`,
+      left: `${Math.round(rect.left / scale)}px`,
+      top: `${Math.round((rect.bottom + 7 * scale) / scale)}px`,
+      minWidth: `${Math.round(rect.width / scale)}px`,
     };
   }
   open.value = true;
@@ -375,7 +379,7 @@ onBeforeUnmount(() => {
      菜单是 Teleport 到 body 的，不显式恢复就会整块点不动（选项无 hover、无 click） */
   pointer-events: auto;
   width: max-content;
-  max-width: min(320px, calc(100vw - 16px));
+  max-width: min(320px, calc(100vw / var(--ui-scale, 1) - 16px));
   background: var(--surface-pop);
   /* 浮层和卡片同一种 2px 浮雕框，弹出时像一块实体板 */
   border: var(--edge-pop);

@@ -4,10 +4,11 @@
 
 ## 开发中
 
-- 暂无
+（暂无）
 
 ## 历史版本
 
+- [1.8.2](docs/changelog/1.8.2.md)（已发布）
 - [1.8.1](docs/changelog/1.8.1.md)（已发布）
 - [1.8.0](docs/changelog/1.8.0.md)（已发布）
 - [1.7.9](docs/changelog/1.7.9.md)（已发布）

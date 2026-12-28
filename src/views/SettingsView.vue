@@ -16,12 +16,25 @@ import {
   type CustomTheme,
   type DiskUsage,
   type GameDirEntry,
+  type LauncherImportPreview,
   type SourceProbe,
   type UpdateInfo,
   type UpdateProgress,
 } from "../api";
 import defaultProfileCard from "../assets/profile-card.jpg";
 import defaultProfileHero from "../assets/profile-hero.jpg";
+import bgForest from "../assets/backgrounds/forest.jpg";
+import bgDune from "../assets/backgrounds/dune.jpg";
+import bgSakura from "../assets/backgrounds/sakura.jpg";
+import bgOcean from "../assets/backgrounds/ocean.jpg";
+import bgAurora from "../assets/backgrounds/aurora.jpg";
+import bgParchment from "../assets/backgrounds/parchment.jpg";
+import bgPorcelain from "../assets/backgrounds/porcelain.jpg";
+import bgCloud from "../assets/backgrounds/cloud.jpg";
+import bgMist from "../assets/backgrounds/mist.jpg";
+import bgGrid from "../assets/backgrounds/grid.jpg";
+import bgNeon from "../assets/backgrounds/neon.jpg";
+import bgChristmas from "../assets/backgrounds/christmas.jpg";
 import afdianLogo from "../assets/icons/afdian.png";
 import diamondBlock from "../assets/icons/tiers/diamond.png";
 import goldBlock from "../assets/icons/tiers/gold.png";
@@ -51,11 +64,13 @@ import {
   refreshJava,
   refreshVersions,
   saveConfig,
+  saveConfigResult,
   shuffleBackground,
   startupUpdate,
   store,
 } from "../store";
-import { filterJavaRuntimeMajors, formatBytes, isLtsJavaMajor, skipWhenHidden } from "../utils";
+import { filterJavaRuntimeMajors, formatBytes, skipWhenHidden } from "../utils";
+import { createAutoSaver } from "../autoSave";
 
 const form = reactive<Config>({
   game_dir: "",
@@ -99,6 +114,8 @@ const form = reactive<Config>({
   bt_down_limit: 0,
   bt_up_limit: 0,
   animations: true,
+  animations_follow_system: true,
+  crash_rule_stats: false,
   version_isolation: true,
   selected_version: null,
   selected_account: null,
@@ -116,6 +133,15 @@ const form = reactive<Config>({
   custom_themes: [],
   ui_font: "default",
   ui_density: "normal",
+  home_simple: false,
+  home_widgets: ["news", "terracotta"],
+  home_widget_layout: [],
+  home_note: "",
+  ui_radius: "default",
+  ui_scale: 100,
+  wood_grain: 50,
+  shadow_strength: 50,
+  high_contrast: false,
   window_vibrancy: false,
   mcmod_names: true,
   translate_detail: true,
@@ -143,19 +169,8 @@ const form = reactive<Config>({
 
 /// 从 store 同步到表单期间要抑制自动保存，避免刚打开页面就写盘。
 let syncing = false;
-
-watch(
-  () => store.config,
-  async (config) => {
-    if (!config) return;
-    syncing = true;
-    Object.assign(form, config);
-    normalizeSources(form);
-    await nextTick();
-    syncing = false;
-  },
-  { immediate: true }
-);
+/// 自动保存请求进行中：期间外部刷新 store.config 不能覆盖表单里刚改的内容
+let autoSaving = false;
 
 /// 所有设置都即时保存
 const autoSaveKeys: (keyof Config)[] = [
@@ -174,7 +189,14 @@ const autoSaveKeys: (keyof Config)[] = [
   "custom_themes",
   "ui_font",
   "ui_density",
+  "home_simple",
+  "ui_radius",
+  "ui_scale",
+  "wood_grain",
+  "shadow_strength",
+  "high_contrast",
   "animations",
+  "animations_follow_system",
   "hall_url",
   "terracotta_nodes",
   "update_url",
@@ -229,11 +251,9 @@ const autoSaveKeys: (keyof Config)[] = [
   "ai_providers",
   "remember_window",
   "low_memory",
+  "crash_rule_stats",
 ];
 
-let autoTimer: number | undefined;
-let autoSeq = 0;
-let autoPending = false;
 /// 设置页打开期间定时刷新内存占用
 let memoryTimer: number | undefined;
 
@@ -276,43 +296,81 @@ function autoPatch(): Partial<Config> {
   return patch;
 }
 
+const autoSaver = createAutoSaver<Partial<Config>>({
+  beforeRun: () => nextTick(),
+  // 只提交设置页维护的字段，走 store 的串行队列并在执行时合并最新配置
+  read: () => autoPatch(),
+  save: async (patch) => {
+    autoSaving = true;
+    try {
+      const saved = await saveConfigResult(patch, false);
+      if (!saved) throw new Error("保存设置失败");
+      return saved;
+    } catch (err) {
+      autoSaving = false;
+      throw err;
+    }
+  },
+  apply: async (saved) => {
+    const config = saved as Config;
+    const previousDir = store.config?.game_dir;
+    syncing = true;
+    store.config = config;
+    // 后端在系统不支持时会回滚毛玻璃开关，这里把表单同步回去并提示
+    if (!config.window_vibrancy && form.window_vibrancy) {
+      form.window_vibrancy = false;
+      if (!hasBackground.value) notify("当前系统不支持毛玻璃透出，已自动关闭");
+    }
+    await nextTick();
+    syncing = false;
+    autoSaving = false;
+    if (config.game_dir !== previousDir) {
+      await loadDirs();
+      await refreshInstalled();
+      notify(`游戏目录已切换为 ${config.game_dir}`);
+    }
+  },
+  onError: (err) => {
+    autoSaving = false;
+    notify(`自动保存失败：${String(err)}`, "err");
+  },
+  schedule: (fn, delay) => window.setTimeout(fn, delay),
+  cancel: (id) => window.clearTimeout(id),
+  delay: 600,
+});
+
+watch(
+  () => store.config,
+  async (config) => {
+    if (!config) return;
+    // 本地有未保存的设置或自动保存进行中时，不让外部刷新把表单回退到旧值
+    if (syncing || autoSaving || autoSaver.hasPending()) return;
+    syncing = true;
+    Object.assign(form, config);
+    normalizeSources(form);
+    await nextTick();
+    syncing = false;
+  },
+  { immediate: true }
+);
+
+/// 立即落盘待保存的设置，避免打开弹窗 / 导入时丢失刚改的内容。
+/// 不依赖是否有待保存标记：同一 tick 内的修改 watcher 还没跑，必须无条件保存一次
+async function flushAutoSave() {
+  if (!store.config) return;
+  await autoSaver.flush();
+}
+
 async function runAutoSave() {
   if (!store.config) return;
-  autoPending = false;
-  const seq = autoSeq;
-  const previousDir = store.config.game_dir;
-  try {
-    const saved = await api.saveConfig({ ...store.config, ...autoPatch() });
-    // 保存期间又改过设置就放弃回填，让下一次防抖保存继续写入新值
-    if (seq === autoSeq) {
-      syncing = true;
-      store.config = saved;
-      // 后端在系统不支持时会回滚毛玻璃开关，这里把表单同步回去并提示
-      if (!saved.window_vibrancy && form.window_vibrancy) {
-        form.window_vibrancy = false;
-        notify("当前系统不支持毛玻璃透出，已自动关闭");
-      }
-      await nextTick();
-      syncing = false;
-      if (saved.game_dir !== previousDir) {
-        await loadDirs();
-        await refreshInstalled();
-        notify(`游戏目录已切换为 ${saved.game_dir}`);
-      }
-    }
-  } catch (err) {
-    notify(`自动保存失败：${String(err)}`, "err");
-  }
+  await autoSaver.run();
 }
 
 watch(
   () => autoSaveKeys.map((key) => form[key]),
   () => {
     if (syncing) return;
-    autoSeq += 1;
-    autoPending = true;
-    window.clearTimeout(autoTimer);
-    autoTimer = window.setTimeout(() => void runAutoSave(), 600);
+    autoSaver.markDirty();
   }
 );
 
@@ -1055,18 +1113,19 @@ const notices = [
 ];
 
 const themes = [
-  { value: "paper", label: "纸木", colors: ["#f4ebdd", "#6f4224", "#5e7b49"] },
-  { value: "celadon", label: "青瓷", colors: ["#eef1e8", "#3f6b57", "#7a9b6d"] },
-  { value: "terracotta", label: "赤陶", colors: ["#f6e9dc", "#9b4f3a", "#7d8455"] },
-  { value: "moon", label: "月白", colors: ["#eef1f6", "#4b5d78", "#5f8892"] },
-  { value: "sakura", label: "樱花", colors: ["#fdf1f2", "#b0566e", "#d99aab"] },
-  { value: "ocean", label: "深海", colors: ["#eaf2f6", "#2f6076", "#3e8c8c"] },
-  { value: "lavender", label: "香芋", colors: ["#f3eff8", "#6d5590", "#b49ccb"] },
-  { value: "graphite", label: "石墨", colors: ["#1b1d20", "#9fb4c7", "#8aa88a"] },
-  { value: "forge", label: "硬朗", colors: ["#0d1217", "#eef3f7", "#6fae67"] },
-  { value: "ink", label: "墨染", colors: ["#f2f1ec", "#2c2c2c", "#b23a2e"] },
-  { value: "neon", label: "霓虹", colors: ["#0b0a14", "#22d3ee", "#f472b6"] },
-  { value: "launcher", label: "官方", colors: ["#1d1d1d", "#6cc349", "#3c8527"] },
+  { value: "paper", label: "橡木", colors: ["#f3e7d2", "#6b4423", "#5f8a4a"] },
+  { value: "celadon", label: "苔石", colors: ["#eceee9", "#56664f", "#7c9a5a"] },
+  { value: "terracotta", label: "红砂岩", colors: ["#f5e6cf", "#a64b2a", "#c27b45"] },
+  { value: "moon", label: "雪原", colors: ["#f1f6fb", "#3f5f78", "#5d93ad"] },
+  { value: "sakura", label: "樱花林", colors: ["#fdf1f3", "#8f3f58", "#e27a9b"] },
+  { value: "ocean", label: "珊瑚海域", colors: ["#e7f4f5", "#1f6f78", "#e07a6a"] },
+  { value: "lavender", label: "紫水晶", colors: ["#f3edfb", "#6b4aa0", "#9a6fc7"] },
+  { value: "graphite", label: "深暗古城", colors: ["#14191d", "#9ec9c4", "#3fb7b0"] },
+  { value: "forge", label: "苦力怕", colors: ["#0d130f", "#b8d6b0", "#5ec24a"] },
+  { value: "ink", label: "红石", colors: ["#f1ede5", "#a32b20", "#d94a3a"] },
+  { value: "neon", label: "末地虚空", colors: ["#0b0a14", "#b79cf7", "#3ec6b8"] },
+  { value: "launcher", label: "草方块", colors: ["#1d1d1d", "#6cc349", "#8a5a32"] },
+  { value: "christmas", label: "圣诞", colors: ["#fff5f2", "#b3262e", "#2f7d4a"] },
 ];
 
 const themeDialogOpen = ref(false);
@@ -1143,17 +1202,18 @@ async function removeTheme(theme: CustomTheme) {
 }
 
 const builtinBackgrounds = [
-  { value: "forest", label: "林间晨雾" },
-  { value: "dune", label: "赤陶沙丘" },
-  { value: "sakura", label: "樱花季" },
-  { value: "ocean", label: "深海波光" },
-  { value: "aurora", label: "极光" },
-  { value: "parchment", label: "宣纸纹" },
-  { value: "porcelain", label: "青花瓷" },
-  { value: "cloud", label: "云海" },
-  { value: "mist", label: "薄雾" },
-  { value: "grid", label: "石墨网格" },
-  { value: "neon", label: "霓虹街区" },
+  { value: "forest", label: "晨雾森林", image: bgForest },
+  { value: "dune", label: "沙漠神殿", image: bgDune },
+  { value: "sakura", label: "樱花林", image: bgSakura },
+  { value: "ocean", label: "珊瑚海域", image: bgOcean },
+  { value: "aurora", label: "雪原极光", image: bgAurora },
+  { value: "parchment", label: "下界要塞", image: bgParchment },
+  { value: "porcelain", label: "冰刺雪原", image: bgPorcelain },
+  { value: "cloud", label: "云上浮岛", image: bgCloud },
+  { value: "mist", label: "末地虚空", image: bgMist },
+  { value: "grid", label: "深暗古城", image: bgGrid },
+  { value: "neon", label: "繁茂洞穴", image: bgNeon },
+  { value: "christmas", label: "圣诞雪村", image: bgChristmas },
 ];
 
 const densityOptions = [
@@ -1291,12 +1351,35 @@ watch(
 );
 
 watch(
-  () => [form.background_dim, form.ui_font, form.ui_density],
+  () => [
+    form.background_dim,
+    form.ui_font,
+    form.ui_density,
+    form.home_simple,
+    form.ui_radius,
+    form.ui_scale,
+    form.wood_grain,
+    form.shadow_strength,
+    form.high_contrast,
+    form.animations,
+    form.animations_follow_system,
+    form.window_vibrancy,
+  ],
   () => {
     if (!store.config) return;
     store.config.background_dim = form.background_dim;
     store.config.ui_font = form.ui_font;
     store.config.ui_density = form.ui_density;
+    store.config.home_simple = form.home_simple;
+    store.config.ui_radius = form.ui_radius;
+    store.config.ui_scale = form.ui_scale;
+    store.config.wood_grain = form.wood_grain;
+    store.config.shadow_strength = form.shadow_strength;
+    store.config.high_contrast = form.high_contrast;
+    // 动效与毛玻璃即时预览，不必等 600ms 防抖保存返回
+    store.config.animations = form.animations;
+    store.config.animations_follow_system = form.animations_follow_system;
+    store.config.window_vibrancy = form.window_vibrancy;
   }
 );
 
@@ -1307,9 +1390,10 @@ async function chooseBackground() {
     const info = await api.importBackground(path);
     store.backgroundPreset = "";
     store.backgroundUrl = info.data_url;
-    // 单图与文件夹互斥，设置单图时清掉文件夹
+    // 单图与文件夹互斥，设置单图时清掉文件夹；背景图与窗口毛玻璃也互斥
     form.background_dir = null;
     form.background_image = info.path;
+    form.window_vibrancy = false;
     await runAutoSave();
     notify("背景已应用并自动保存");
   } catch (err) {
@@ -1322,6 +1406,7 @@ async function chooseBackgroundDir() {
   if (!dir) return;
   form.background_dir = dir;
   form.background_image = null;
+  form.window_vibrancy = false;
   await runAutoSave();
   await loadBackground();
   notify("背景文件夹已应用，每次启动随机一张");
@@ -1332,6 +1417,8 @@ function previewBuiltin(name: string) {
   store.backgroundUrl = "";
   form.background_dir = null;
   form.background_image = `builtin:${name}`;
+  // 背景图与窗口毛玻璃互斥
+  form.window_vibrancy = false;
   // 旧默认值偏保守，首次选择内置底图时切到更能看出磨砂质感的一组参数
   if (form.background_blur === 18) form.background_blur = 4;
   if (form.glass_blur === 14) form.glass_blur = 18;
@@ -1415,36 +1502,97 @@ function resetProfileCardImage(kind: "hero" | "card") {
 
 /// 背景适应方式选项（cover 为默认铺满裁剪）
 const fitOptions = [
-  { value: "cover", label: "铺满裁剪" },
-  { value: "contain", label: "完整显示" },
-  { value: "stretch", label: "拉伸铺满" },
-  { value: "center", label: "原始大小" },
+  { value: "cover", label: "铺满裁剪", short: "裁剪" },
+  { value: "contain", label: "完整显示", short: "完整" },
+  { value: "stretch", label: "拉伸铺满", short: "拉伸" },
+  { value: "center", label: "原始大小", short: "原图" },
 ];
 
-/// 内置底图的缩略渐变，用于背景预览（与实际壁纸同色系）
-const presetPreview: Record<string, string> = {
-  forest: "linear-gradient(180deg, #b7ccb0 0 40%, #7d9a6b 41% 60%, #45603c 61%)",
-  dune: "linear-gradient(180deg, #f7dfc0 0 40%, #d9a97f 41% 60%, #a8623f 61%)",
-  sakura: "linear-gradient(180deg, #fdeef2 0 38%, #f8d7e1 39% 66%, #e6a3ba 67%)",
-  ocean: "linear-gradient(180deg, #dff1f7 0 36%, #5f9cb2 37% 66%, #2f6076 67%)",
-  aurora:
-    "radial-gradient(circle at 30% 25%, #78eabe 0 18%, transparent 40%), radial-gradient(circle at 70% 45%, #9682f0 0 14%, transparent 36%), linear-gradient(180deg, #101a2c 0 46%, #172a42 47% 72%, #101a2a 73%)",
-  parchment:
-    "radial-gradient(ellipse at 20% 16%, rgba(120,94,62,0.28), transparent 65%), linear-gradient(180deg, #f3ebd9 0 40%, #e9dcc3 41% 62%, #dbc8a8 63%)",
-  porcelain:
-    "radial-gradient(circle at 26% 22%, rgba(63,107,135,0.32), transparent 52%), radial-gradient(circle at 76% 68%, rgba(63,107,135,0.24), transparent 50%), linear-gradient(180deg, #f6faf8 0 40%, #e6f0ec 41% 66%, #d2e2dc 67%)",
-  cloud:
-    "radial-gradient(circle at 76% 18%, #fffcf0 0 8%, transparent 18%), radial-gradient(ellipse at 24% 70%, #ffffff 0 20%, transparent 50%), linear-gradient(180deg, #eaf1f7 0 44%, #d7e4ee 45% 68%, #bfd1df 69%)",
-  mist:
-    "radial-gradient(ellipse at 30% 28%, rgba(180,156,203,0.55), transparent 60%), radial-gradient(ellipse at 74% 74%, rgba(150,120,190,0.5), transparent 60%), linear-gradient(180deg, #f5f0fa 0 42%, #e7def3 43% 68%, #d5c7e6 69%)",
-  grid:
-    "radial-gradient(ellipse at 50% 0%, rgba(159,180,199,0.25), transparent 55%), linear-gradient(180deg, #14171a 0 46%, #1b1f24 47% 72%, #121518 73%)",
-  neon:
-    "radial-gradient(circle at 18% 24%, rgba(34,211,238,0.6) 0 16%, transparent 38%), radial-gradient(circle at 82% 36%, rgba(244,114,182,0.55) 0 14%, transparent 34%), linear-gradient(180deg, #0a0814 0 46%, #120f26 47% 72%, #0a0816 73%)",
-};
+/// 圆角风格选项
+const radiusOptions = [
+  { value: "default", label: "默认" },
+  { value: "sharp", label: "直角" },
+  { value: "round", label: "圆润" },
+];
 
-const hasBackground = computed(
-  () => Boolean(store.backgroundUrl || store.backgroundPreset)
+/// 界面缩放百分比
+const scaleOptions = [90, 100, 110, 120];
+
+function scaleLabel(scale: number) {
+  if (scale === 90) return "紧凑";
+  if (scale === 100) return "标准";
+  if (scale === 110) return "较大";
+  return "最大";
+}
+
+/// 界面动效三档
+const animationOptions = [
+  { value: "on", label: "开启", preview: "流畅" },
+  { value: "system", label: "跟随系统", preview: "自动" },
+  { value: "off", label: "关闭", preview: "关闭" },
+];
+
+/// 界面动效三档：开启 / 跟随系统 / 关闭
+const animationMode = computed(() =>
+  !form.animations ? "off" : form.animations_follow_system ? "system" : "on"
+);
+
+function setAnimationMode(mode: string) {
+  if (mode === "off") {
+    form.animations = false;
+    form.animations_follow_system = false;
+  } else if (mode === "system") {
+    form.animations = true;
+    form.animations_follow_system = true;
+  } else {
+    form.animations = true;
+    form.animations_follow_system = false;
+  }
+}
+
+function setWindowVibrancy(value: boolean) {
+  if (value && hasBackground.value) {
+    notify("背景图与毛玻璃不能同时开启，请先移除背景图", "err");
+    return;
+  }
+  form.window_vibrancy = value;
+}
+
+/// 一键外观预设：性能优先 / 通透美观
+function applyLookPreset(kind: "performance" | "beauty") {
+  if (kind === "performance") {
+    form.background_blur = 0;
+    form.glass_blur = 0;
+    form.glass_opacity = 92;
+    form.background_dim = 18;
+    form.window_vibrancy = false;
+    notify("已应用「性能优先」：关闭模糊与毛玻璃，提高面板不透明度");
+    return;
+  }
+  form.background_blur = 8;
+  form.glass_blur = 20;
+  form.glass_opacity = 58;
+  form.background_dim = 12;
+  form.window_vibrancy = !hasBackground.value;
+  notify(
+    hasBackground.value
+      ? "已应用「通透美观」：背景图与磨砂面板参数已优化"
+      : "已应用「通透美观」：已开启窗口毛玻璃与磨砂面板"
+  );
+}
+
+/// 内置底图预览，直接使用与壁纸相同的 Minecraft 风格图片
+const presetPreview: Record<string, string> = Object.fromEntries(
+  builtinBackgrounds.map((bg) => [bg.value, `url("${bg.image}")`])
+);
+
+const hasBackground = computed(() =>
+  Boolean(
+    form.background_image ||
+      form.background_dir ||
+      store.backgroundUrl ||
+      store.backgroundPreset
+  )
 );
 
 const bgPreviewStyle = computed(() => {
@@ -1467,6 +1615,8 @@ const bgPreviewStyle = computed(() => {
   if (store.backgroundPreset) {
     style.backgroundImage = presetPreview[store.backgroundPreset] ?? "";
     style.backgroundSize = "cover";
+    style.backgroundPosition = "center";
+    style.backgroundRepeat = "no-repeat";
   }
   return style;
 });
@@ -1505,6 +1655,7 @@ const probeBusy = ref(false);
 const probeGroups = computed(() => {
   const groups = [
     { key: "mojang", label: "游戏文件与加载器" },
+    { key: "mirror", label: "内置镜像源（Maven / Cleanroom / GitHub 加速）" },
     { key: "mod", label: "Mod 接口（CurseForge / Modrinth）" },
   ];
   return groups
@@ -1572,7 +1723,10 @@ function refreshJavaOptions() {
 
 watch([runtimeMajors, () => form.java_runtime_lts_only], refreshJavaOptions, { immediate: true });
 
+let javaOptionsToken = 0;
+
 async function loadJavaOptions(source = runtimeSource.value) {
+  const token = ++javaOptionsToken;
   let majors = fallbackMajors[source] ?? [];
   try {
     const list = await api.javaRuntimeMajors(source);
@@ -1580,6 +1734,8 @@ async function loadJavaOptions(source = runtimeSource.value) {
   } catch {
     // 读取失败时保留内置选项
   }
+  // 快速切换源时只认最后一次请求，避免慢响应把下拉写成上一个源的版本
+  if (token !== javaOptionsToken || source !== runtimeSource.value) return;
   runtimeMajors.value = majors;
 }
 
@@ -1703,9 +1859,9 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  window.clearTimeout(autoTimer);
+  autoSaver.cancelPending();
   if (memoryTimer) window.clearInterval(memoryTimer);
-  if (autoPending) void runAutoSave();
+  if (autoSaver.hasPending()) void runAutoSave();
   stopUpdateProgress?.();
 });
 
@@ -1818,6 +1974,7 @@ async function switchDir(path: string) {
   if (dirBusy.value || path === activeDir.value) return;
   dirBusy.value = true;
   try {
+    await flushAutoSave();
     await adoptConfig(await api.switchGameDir(path));
     notify(`已切换到 ${path}`);
   } catch (err) {
@@ -1832,6 +1989,7 @@ async function addDir() {
   if (!path) return;
   dirBusy.value = true;
   try {
+    await flushAutoSave();
     await adoptConfig(await api.addGameDir(path));
     notify(`已添加并切换到 ${path}`);
   } catch (err) {
@@ -1845,6 +2003,7 @@ async function useOfficialDir() {
   if (!officialDir.value) return;
   dirBusy.value = true;
   try {
+    await flushAutoSave();
     await adoptConfig(await api.addGameDir(officialDir.value));
     notify("已切换到官方启动器目录");
   } catch (err) {
@@ -1857,6 +2016,7 @@ async function useOfficialDir() {
 async function removeDir(path: string) {
   dirBusy.value = true;
   try {
+    await flushAutoSave();
     await adoptConfig(await api.removeGameDir(path));
     notify("已从目录列表移除，磁盘文件未删除");
   } catch (err) {
@@ -1880,6 +2040,7 @@ async function addManualJava() {
   if (!path) return;
   javaBusy.value = true;
   try {
+    await flushAutoSave();
     const info = await api.addJava(path);
     form.java_path = info.path;
     await refreshJava();
@@ -1905,6 +2066,11 @@ async function installRuntime() {
 const backupBusy = ref(false);
 const pclBusy = ref(false);
 const hmclBusy = ref(false);
+const launcherBusy = ref("");
+const launcherKind = ref<"curseforge" | "prism">("curseforge");
+const launcherRoot = ref("");
+const launcherPreview = ref<LauncherImportPreview | null>(null);
+const launcherSelected = ref<string[]>([]);
 const cleaningJunk = ref(false);
 
 const diskOpen = ref(false);
@@ -1966,13 +2132,12 @@ async function cleanJunk() {
 
 /// 从 PCL 目录读取设置并迁移；账号缓存是加密的，只能重新登录
 async function importFromPcl() {
-  if (pclBusy.value || hmclBusy.value) return;
+  if (pclBusy.value || hmclBusy.value || launcherBusy.value) return;
   const dir = await pickDirectory("选择 PCL 所在文件夹");
   if (!dir) return;
   pclBusy.value = true;
-  window.clearTimeout(autoTimer);
-  autoPending = false;
   try {
+    await flushAutoSave();
     const preview = await api.pclImportPreview(dir);
     const ok = await confirm(
       `将从 ${preview.root} 导入以下设置：\n\n${preview.findings.join("\n")}\n\n只覆盖读到的项，其余保持现状。`,
@@ -1992,13 +2157,12 @@ async function importFromPcl() {
 
 /// 从 HMCL 目录读取设置并迁移；同样只读不写，账号需要重新登录
 async function importFromHmcl() {
-  if (pclBusy.value || hmclBusy.value) return;
+  if (pclBusy.value || hmclBusy.value || launcherBusy.value) return;
   const dir = await pickDirectory("选择 HMCL 所在文件夹（含 hmcl.json）");
   if (!dir) return;
   hmclBusy.value = true;
-  window.clearTimeout(autoTimer);
-  autoPending = false;
   try {
+    await flushAutoSave();
     const preview = await api.hmclImportPreview(dir);
     const ok = await confirm(
       `将从 ${preview.root} 导入以下设置：\n\n${preview.findings.join("\n")}\n\n只覆盖读到的项，其余保持现状。`,
@@ -2016,12 +2180,90 @@ async function importFromHmcl() {
   }
 }
 
+/// CurseForge / Prism 实例接管：先只读预览，再让用户勾选确认
+async function openLauncherImport(kind: "curseforge" | "prism", useDefault = false) {
+  if (pclBusy.value || hmclBusy.value || launcherBusy.value) return;
+  launcherBusy.value = kind;
+  try {
+    await flushAutoSave();
+    let dir: string | null;
+    if (useDefault) {
+      dir = await api.launcherImportDefault(kind);
+      if (!dir) {
+        notify(
+          kind === "curseforge"
+            ? "没有找到默认 CurseForge 目录，请手动选择"
+            : "没有找到默认 Prism / MultiMC 目录，请手动选择",
+          "err"
+        );
+        return;
+      }
+    } else {
+      dir = await pickDirectory(
+        kind === "curseforge"
+          ? "选择 CurseForge 的 minecraft 或 Instances 目录"
+          : "选择 Prism / MultiMC 启动器目录或 instances 目录"
+      );
+    }
+    if (!dir) return;
+    const preview = await api.launcherImportPreview(kind, dir);
+    launcherKind.value = kind;
+    launcherRoot.value = dir;
+    launcherPreview.value = preview;
+    launcherSelected.value = preview.instances.map((item) => item.id);
+  } catch (err) {
+    notify(`读取实例失败：${String(err)}`, "err");
+  } finally {
+    launcherBusy.value = "";
+  }
+}
+
+function toggleLauncherSelected(id: string) {
+  if (launcherSelected.value.includes(id)) {
+    launcherSelected.value = launcherSelected.value.filter((item) => item !== id);
+  } else {
+    launcherSelected.value = [...launcherSelected.value, id];
+  }
+}
+
+async function confirmLauncherImport() {
+  if (!launcherPreview.value || launcherBusy.value) return;
+  if (!launcherSelected.value.length) {
+    notify("请至少勾选一个要接管的实例", "err");
+    return;
+  }
+  const kind = launcherKind.value;
+  const dir = launcherRoot.value;
+  const selected = [...launcherSelected.value];
+  launcherBusy.value = kind;
+  try {
+    await flushAutoSave();
+    const result = await api.launcherImportApply(kind, dir, selected);
+    await adoptConfig(result.config);
+    await loadBackground();
+    launcherPreview.value = null;
+    if (result.skipped.length) {
+      notify(
+        `已接管 ${result.applied.length} 个实例，跳过 ${result.skipped.length} 个：${result.skipped.join("；")}`,
+        "err"
+      );
+    } else {
+      notify(`已接管 ${result.applied.length} 个实例，可在设置中切换游戏目录查看`);
+    }
+  } catch (err) {
+    notify(`接管失败：${String(err)}`, "err");
+  } finally {
+    launcherBusy.value = "";
+  }
+}
+
 async function exportSettings() {
   if (backupBusy.value) return;
   const path = await saveSettingsDialog();
   if (!path) return;
   backupBusy.value = true;
   try {
+    await flushAutoSave();
     await api.exportSettings(path);
     notify("设置已导出");
   } catch (err) {
@@ -2035,9 +2277,8 @@ async function importSettings() {
   const path = await pickSettingsFile();
   if (!path) return;
   backupBusy.value = true;
-  window.clearTimeout(autoTimer);
-  autoPending = false;
   try {
+    await flushAutoSave();
     const config = await api.importSettings(path);
     await adoptConfig(config);
     await loadBackground();
@@ -2209,7 +2450,7 @@ async function removeJava(path: string, source: string) {
           <span>选择 PCL 所在文件夹，读取内存、Java、窗口与下载设置，并接管它的全部游戏文件夹；账号需重新登录</span>
         </div>
         <div class="setting__control">
-          <WoodButton variant="ghost" size="sm" :disabled="pclBusy || hmclBusy" @click="importFromPcl">
+          <WoodButton variant="ghost" size="sm" :disabled="pclBusy || hmclBusy || !!launcherBusy" @click="importFromPcl">
             <AppIcon name="package" :size="14" />
             {{ pclBusy ? "读取中…" : "选择 PCL 文件夹" }}
           </WoodButton>
@@ -2221,10 +2462,64 @@ async function removeJava(path: string, source: string) {
           <span>选择 HMCL 所在文件夹，读取启动配置、游戏目录、内存、Java 与窗口设置；账号需重新登录</span>
         </div>
         <div class="setting__control">
-          <WoodButton variant="ghost" size="sm" :disabled="pclBusy || hmclBusy" @click="importFromHmcl">
+          <WoodButton variant="ghost" size="sm" :disabled="pclBusy || hmclBusy || !!launcherBusy" @click="importFromHmcl">
             <AppIcon name="package" :size="14" />
             {{ hmclBusy ? "读取中…" : "选择 HMCL 文件夹" }}
           </WoodButton>
+        </div>
+      </div>
+      <div class="setting">
+        <div class="setting__label">
+          <strong>从 CurseForge App 接管</strong>
+          <span>只读扫描 CurseForge 的实例目录（默认位置会自动读取 CurseForge 设置里的 minecraftRoot，也可直接选择 CurseForge 安装目录），预览后可勾选要接管的实例；只登记游戏目录与实例元数据，不改动原目录</span>
+        </div>
+        <div class="setting__control">
+          <div class="row">
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="pclBusy || hmclBusy || !!launcherBusy"
+              @click="openLauncherImport('curseforge', true)"
+            >
+              <AppIcon name="package" :size="14" />
+              {{ launcherBusy === "curseforge" ? "读取中…" : "默认位置" }}
+            </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="pclBusy || hmclBusy || !!launcherBusy"
+              @click="openLauncherImport('curseforge')"
+            >
+              选择文件夹
+            </WoodButton>
+          </div>
+        </div>
+      </div>
+      <div class="setting">
+        <div class="setting__label">
+          <strong>从 Prism / MultiMC 接管</strong>
+          <span>只读扫描 instances 下的 Prism / MultiMC 实例（支持便携版外层目录与 .tmp 临时实例），预览实例名、版本与加载器后勾选接管；原目录只读，不复制、不修改</span>
+        </div>
+        <div class="setting__control">
+          <div class="row">
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="pclBusy || hmclBusy || !!launcherBusy"
+              @click="openLauncherImport('prism', true)"
+            >
+              <AppIcon name="package" :size="14" />
+              {{ launcherBusy === "prism" ? "读取中…" : "默认位置" }}
+            </WoodButton>
+            <WoodButton
+              variant="ghost"
+              size="sm"
+              :disabled="pclBusy || hmclBusy || !!launcherBusy"
+              @click="openLauncherImport('prism')"
+            >
+              选择文件夹
+            </WoodButton>
+          </div>
         </div>
       </div>
       <div class="setting">
@@ -2418,6 +2713,12 @@ async function removeJava(path: string, source: string) {
         <span class="group-line" />
       </div>
 
+      <div class="appearance-group">
+        <div class="appearance-group__head">
+          <strong>主题与配色</strong>
+          <span>主题预设与文字对比度</span>
+        </div>
+
       <div class="setting setting--stack">
         <div class="setting__label">
           <strong>主题配色</strong>
@@ -2499,10 +2800,27 @@ async function removeJava(path: string, source: string) {
         </div>
       </div>
 
+      <div class="setting setting--last">
+        <div class="setting__label">
+          <strong>高对比度模式</strong>
+          <span>提高次要文字与边框对比度，适合强光环境或视力较弱时使用</span>
+        </div>
+        <div class="setting__control">
+          <WoodToggle v-model="form.high_contrast" />
+        </div>
+      </div>
+      </div>
+
+      <div class="appearance-group">
+        <div class="appearance-group__head">
+          <strong>背景与壁纸</strong>
+          <span>内置底图、本地图片与版本页卡片背景</span>
+        </div>
+
       <div class="setting setting--stack">
         <div class="setting__label">
           <strong>内置底图</strong>
-          <span>点选即可预览磨砂玻璃效果，无需本地图片</span>
+          <span>点选即可预览磨砂面板效果；使用背景图时窗口材质固定为实心</span>
         </div>
         <div class="setting__control">
           <div class="bg-tiles">
@@ -2517,7 +2835,7 @@ async function removeJava(path: string, source: string) {
             >
               <span
                 class="bg-tile__thumb"
-                :class="`bg-chip__swatch--${bg.value}`"
+                :style="{ backgroundImage: `url('${bg.image}')` }"
               />
               <span class="bg-tile__label">{{ bg.label }}</span>
             </button>
@@ -2572,6 +2890,29 @@ async function removeJava(path: string, source: string) {
                 @click="clearBackground"
               />
             </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>背景适应</strong>
+          <span>图片与窗口的适配方式</span>
+        </div>
+        <div class="setting__control">
+          <div class="option-cards">
+            <button
+              v-for="fit in fitOptions"
+              :key="fit.value"
+              class="option-card"
+              :class="{ 'option-card--active': (form.background_fit || 'cover') === fit.value }"
+              @click="form.background_fit = fit.value"
+            >
+              <span class="option-card__preview option-card__preview--text">
+                {{ fit.short }}
+              </span>
+              <span class="option-card__name">{{ fit.label }}</span>
+            </button>
           </div>
         </div>
       </div>
@@ -2634,7 +2975,7 @@ async function removeJava(path: string, source: string) {
         </div>
       </div>
 
-      <div class="setting setting--stack">
+      <div class="setting setting--stack setting--last">
         <div class="setting__label">
           <strong>卡片字体颜色</strong>
           <span>底图与文字对比度不够时调整，默认使用浅色</span>
@@ -2648,22 +2989,57 @@ async function removeJava(path: string, source: string) {
           />
         </div>
       </div>
+      </div>
 
-      <div class="setting">
+      <div class="appearance-group">
+        <div class="appearance-group__head">
+          <strong>玻璃与材质</strong>
+          <span>窗口材质、背景模糊与玻璃效果</span>
+        </div>
+
+      <div class="setting setting--stack">
         <div class="setting__label">
-          <strong>背景适应</strong>
-          <span>图片与窗口的适配方式</span>
+          <strong>外观预设</strong>
+          <span>一键组合背景模糊、玻璃模糊、遮罩与窗口材质，不用逐项调</span>
         </div>
         <div class="setting__control">
-          <div class="bg-presets">
+          <div class="row">
+            <WoodButton variant="soft" size="sm" @click="applyLookPreset('performance')">
+              性能优先
+            </WoodButton>
+            <WoodButton variant="soft" size="sm" @click="applyLookPreset('beauty')">
+              通透美观
+            </WoodButton>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>窗口材质</strong>
+          <span v-if="hasBackground">
+            已设置背景图，窗口材质固定为实心窗口；背景图与毛玻璃不能同时开启
+          </span>
+          <span v-else>毛玻璃会透出桌面实时画面；Win10 上拖动窗口时系统会临时降级</span>
+        </div>
+        <div class="setting__control">
+          <div class="option-cards">
             <button
-              v-for="fit in fitOptions"
-              :key="fit.value"
-              class="bg-chip"
-              :class="{ 'bg-chip--active': (form.background_fit || 'cover') === fit.value }"
-              @click="form.background_fit = fit.value"
+              class="option-card"
+              :class="{ 'option-card--active': !form.window_vibrancy }"
+              @click="setWindowVibrancy(false)"
             >
-              {{ fit.label }}
+              <span class="option-card__preview option-card__preview--solid" />
+              <span class="option-card__name">实心窗口</span>
+            </button>
+            <button
+              class="option-card"
+              :class="{ 'option-card--active': form.window_vibrancy && !hasBackground }"
+              :disabled="hasBackground"
+              @click="setWindowVibrancy(true)"
+            >
+              <span class="option-card__preview option-card__preview--glass" />
+              <span class="option-card__name">毛玻璃</span>
             </button>
           </div>
         </div>
@@ -2699,7 +3075,7 @@ async function removeJava(path: string, source: string) {
         </div>
       </div>
 
-      <div class="setting">
+      <div class="setting setting--last">
         <div class="setting__label">
           <strong>背景遮罩</strong>
           <span>{{ form.background_dim }}%，压暗底图让内容更清晰</span>
@@ -2708,33 +3084,13 @@ async function removeJava(path: string, source: string) {
           <WoodSlider v-model="form.background_dim" :min="0" :max="60" :step="2" />
         </div>
       </div>
-
-      <div class="setting setting--stack">
-        <div class="setting__label">
-          <strong>窗口材质</strong>
-          <span>毛玻璃会透出桌面实时画面；Win10 上拖动窗口时系统会临时降级</span>
-        </div>
-        <div class="setting__control">
-          <div class="option-cards">
-            <button
-              class="option-card"
-              :class="{ 'option-card--active': !form.window_vibrancy }"
-              @click="form.window_vibrancy = false"
-            >
-              <span class="option-card__preview option-card__preview--solid" />
-              <span class="option-card__name">实心窗口</span>
-            </button>
-            <button
-              class="option-card"
-              :class="{ 'option-card--active': form.window_vibrancy }"
-              @click="form.window_vibrancy = true"
-            >
-              <span class="option-card__preview option-card__preview--glass" />
-              <span class="option-card__name">毛玻璃</span>
-            </button>
-          </div>
-        </div>
       </div>
+
+      <div class="appearance-group">
+        <div class="appearance-group__head">
+          <strong>界面与质感</strong>
+          <span>字体、间距、缩放、圆角与纹理阴影</span>
+        </div>
 
       <div class="setting setting--stack">
         <div class="setting__label">
@@ -2790,6 +3146,121 @@ async function removeJava(path: string, source: string) {
 
       <div class="setting">
         <div class="setting__label">
+          <strong>启动台简洁模式</strong>
+          <span>只保留当前版本、启动按钮与版本切换，隐藏顶部栏、动态流和次要信息</span>
+        </div>
+        <div class="setting__control">
+          <WoodToggle v-model="form.home_simple" />
+        </div>
+      </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>界面缩放</strong>
+          <span>{{ form.ui_scale }}%，高分屏或小窗口时调整整体大小</span>
+        </div>
+        <div class="setting__control">
+          <div class="option-cards">
+            <button
+              v-for="scale in scaleOptions"
+              :key="scale"
+              class="option-card"
+              :class="{ 'option-card--active': form.ui_scale === scale }"
+              @click="form.ui_scale = scale"
+            >
+              <span
+                class="option-card__preview option-card__preview--text"
+                :style="{ fontSize: `${Math.round(15 * scale / 100)}px` }"
+              >
+                Aa
+              </span>
+              <span class="option-card__name">{{ scale }}% · {{ scaleLabel(scale) }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>圆角风格</strong>
+          <span>控制卡片、按钮与弹窗的边角形状</span>
+        </div>
+        <div class="setting__control">
+          <div class="option-cards">
+            <button
+              v-for="opt in radiusOptions"
+              :key="opt.value"
+              class="option-card"
+              :class="{ 'option-card--active': form.ui_radius === opt.value }"
+              @click="form.ui_radius = opt.value"
+            >
+              <span
+                class="option-card__preview option-card__preview--radius"
+                :class="`radius--${opt.value}`"
+              >
+                <i />
+              </span>
+              <span class="option-card__name">{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting">
+        <div class="setting__label">
+          <strong>木纹强度</strong>
+          <span>{{ form.wood_grain }}%，页面底色的细微纹理，0 为纯色</span>
+        </div>
+        <div class="setting__control setting__control--wide">
+          <WoodSlider v-model="form.wood_grain" :min="0" :max="100" :step="5" />
+        </div>
+      </div>
+
+      <div class="setting setting--last">
+        <div class="setting__label">
+          <strong>阴影强度</strong>
+          <span>{{ form.shadow_strength }}%，卡片与浮层的投影深浅</span>
+        </div>
+        <div class="setting__control setting__control--wide">
+          <WoodSlider v-model="form.shadow_strength" :min="0" :max="100" :step="5" />
+        </div>
+      </div>
+      </div>
+
+      <div class="appearance-group">
+        <div class="appearance-group__head">
+          <strong>动效与窗口</strong>
+          <span>界面过渡动画与窗口尺寸记忆</span>
+        </div>
+
+      <div class="setting setting--stack">
+        <div class="setting__label">
+          <strong>界面动效</strong>
+          <span v-if="animationMode === 'system'">
+            跟随系统「减少动态效果」：{{ store.reduceMotion ? "系统已开启，当前动效已关闭" : "系统未开启，当前动效正常" }}
+          </span>
+          <span v-else>关闭后页面切换与控件过渡立即完成</span>
+        </div>
+        <div class="setting__control">
+          <div class="option-cards">
+            <button
+              v-for="opt in animationOptions"
+              :key="opt.value"
+              class="option-card"
+              :class="{ 'option-card--active': animationMode === opt.value }"
+              @click="setAnimationMode(opt.value)"
+            >
+              <span class="option-card__preview option-card__preview--text">
+                {{ opt.preview }}
+              </span>
+              <span class="option-card__name">{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting setting--last">
+        <div class="setting__label">
           <strong>记住窗口大小</strong>
           <span>关闭启动器时记录当前尺寸，下次打开自动恢复；关闭开关则每次都使用默认大小</span>
         </div>
@@ -2797,15 +3268,6 @@ async function removeJava(path: string, source: string) {
           <WoodToggle v-model="form.remember_window" />
         </div>
       </div>
-
-      <div class="setting setting--last">
-        <div class="setting__label">
-          <strong>界面动效</strong>
-          <span>关闭后页面切换与控件过渡立即完成</span>
-        </div>
-        <div class="setting__control">
-          <WoodToggle v-model="form.animations" />
-        </div>
       </div>
     </section>
 
@@ -3632,6 +4094,16 @@ async function removeJava(path: string, source: string) {
         <span class="tag mono">v{{ appVersion || "—" }}</span>
       </div>
 
+      <div class="setting">
+        <div class="setting__label">
+          <strong>本地崩溃规则统计</strong>
+          <span>只在本机记录命中的规则 id、置信度与是否被忽略，不记录日志正文与账号信息；默认关闭，用于后续减少误报</span>
+        </div>
+        <div class="setting__control">
+          <WoodToggle v-model="form.crash_rule_stats" />
+        </div>
+      </div>
+
       <div class="about-hero">
         <BrandLogo :size="64" :gap="16" name-size="30px" />
       </div>
@@ -3937,10 +4409,128 @@ async function removeJava(path: string, source: string) {
         <WoodButton variant="primary" size="sm" @click="diskOpen = false">关闭</WoodButton>
       </template>
     </WoodModal>
+
+    <WoodModal
+      v-if="launcherPreview"
+      :title="launcherKind === 'curseforge' ? '接管 CurseForge 实例' : '接管 Prism / MultiMC 实例'"
+      :width="620"
+      :z-index="130"
+      @close="!launcherBusy && (launcherPreview = null)"
+    >
+      <div class="launcher-import">
+        <p class="muted small">
+          扫描目录：<span class="mono">{{ launcherPreview.root }}</span>
+          · 只读预览，接管只登记游戏目录与实例元数据，不改动原目录。
+        </p>
+        <div class="launcher-import__list">
+          <label
+            v-for="item in launcherPreview.instances"
+            :key="item.id"
+            class="launcher-import__item"
+            :class="{ 'launcher-import__item--on': launcherSelected.includes(item.id) }"
+          >
+            <input
+              type="checkbox"
+              :checked="launcherSelected.includes(item.id)"
+              @change="toggleLauncherSelected(item.id)"
+            />
+            <span class="launcher-import__body">
+              <strong>
+                {{ item.name }}
+                <span class="tag">{{ item.game_version }}</span>
+                <span v-if="item.loader && item.loader !== 'vanilla'" class="tag">
+                  {{ item.loader }}{{ item.loader_version ? ` ${item.loader_version}` : "" }}
+                </span>
+              </strong>
+              <span class="muted small mono">{{ item.game_dir }}</span>
+              <span class="muted small">
+                {{
+                  item.versions.length
+                    ? `可识别版本：${item.versions.join("、")}`
+                    : "没有找到 versions 清单，登记后不会直接出现在版本列表"
+                }}
+              </span>
+              <span v-for="note in item.notes" :key="note" class="muted small">
+                · {{ note }}
+              </span>
+            </span>
+          </label>
+        </div>
+        <p v-if="!launcherPreview.instances.length" class="muted small">
+          没有可接管的实例。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton
+          variant="ghost"
+          size="sm"
+          :disabled="!!launcherBusy"
+          @click="launcherPreview = null"
+        >
+          取消
+        </WoodButton>
+        <WoodButton
+          variant="primary"
+          size="sm"
+          :disabled="!!launcherBusy || !launcherSelected.length"
+          @click="confirmLauncherImport"
+        >
+          {{ launcherBusy ? "接管中…" : `接管所选（${launcherSelected.length}）` }}
+        </WoodButton>
+      </template>
+    </WoodModal>
   </div>
 </template>
 
 <style scoped>
+.launcher-import {
+  display: grid;
+  gap: 12px;
+}
+
+.launcher-import__list {
+  display: grid;
+  gap: 8px;
+  max-height: 360px;
+  overflow: auto;
+}
+
+.launcher-import__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+  cursor: pointer;
+}
+
+.launcher-import__item--on {
+  border-color: var(--moss);
+  background: color-mix(in srgb, var(--moss) 8%, var(--paper-2));
+}
+
+.launcher-import__item input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.launcher-import__body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.launcher-import__body strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+
 .settings-hall-hint {
   margin: 0;
   line-height: 1.6;
@@ -4637,6 +5227,35 @@ async function removeJava(path: string, source: string) {
   height: 1px;
   background: linear-gradient(90deg, var(--line), transparent);
   margin: 0 4px;
+}
+
+/* 外观页分组：主题 / 背景 / 玻璃 / 界面质感 / 动效，避免控件风格混在一起 */
+.appearance-group {
+  margin-top: 14px;
+}
+
+.appearance-group + .appearance-group {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.appearance-group__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+
+.appearance-group__head strong {
+  font-size: var(--text-lg);
+  color: var(--walnut-deep);
+  letter-spacing: 0.02em;
+}
+
+.appearance-group__head span {
+  font-size: var(--text-sm);
+  color: var(--muted);
 }
 
 .setting {
@@ -5376,6 +5995,15 @@ async function removeJava(path: string, source: string) {
   border-bottom-color: color-mix(in srgb, var(--frame) 86%, #000);
 }
 
+.option-card:disabled {
+  opacity: var(--opacity-disabled, 0.45);
+  cursor: not-allowed;
+}
+
+.option-card:disabled:hover {
+  transform: none;
+}
+
 .option-card--active,
 .option-card--active:hover {
   background: var(--moss-soft);
@@ -5430,6 +6058,18 @@ async function removeJava(path: string, source: string) {
   letter-spacing: 0.02em;
 }
 
+/* 纯文字预览卡：背景适应、界面缩放、界面动效共用同一种卡片样式 */
+.option-card__preview--text {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--panel);
+  color: var(--walnut-deep);
+  font-size: var(--text-lg);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
 .option-card__preview--solid {
   background: linear-gradient(160deg, var(--panel-2), var(--panel));
 }
@@ -5477,6 +6117,33 @@ async function removeJava(path: string, source: string) {
 
 .option-card__preview--density i:last-child {
   width: 58%;
+}
+
+.option-card__preview--radius {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--panel);
+}
+
+.option-card__preview--radius i {
+  display: block;
+  width: 36px;
+  height: 26px;
+  border: 2px solid var(--frame);
+  background: var(--panel-2);
+}
+
+.radius--default i {
+  border-radius: 2px;
+}
+
+.radius--sharp i {
+  border-radius: 0;
+}
+
+.radius--round i {
+  border-radius: 8px;
 }
 
 .density--compact i + i {
@@ -5608,61 +6275,6 @@ async function removeJava(path: string, source: string) {
   border-radius: 0;
   border: 1px solid rgba(0, 0, 0, 0.14);
   background-size: cover;
-}
-
-.bg-chip__swatch--forest {
-  background-image: linear-gradient(180deg, #b7ccb0 0 40%, #7d9a6b 41% 60%, #45603c 61%);
-}
-
-.bg-chip__swatch--dune {
-  background-image: linear-gradient(180deg, #f7dfc0 0 40%, #d9a97f 41% 60%, #a8623f 61%);
-}
-
-.bg-chip__swatch--sakura {
-  background-image: linear-gradient(180deg, #fdeef2 0 38%, #f8d7e1 39% 66%, #e6a3ba 67%);
-}
-
-.bg-chip__swatch--ocean {
-  background-image: linear-gradient(180deg, #dff1f7 0 36%, #5f9cb2 37% 66%, #2f6076 67%);
-}
-
-.bg-chip__swatch--aurora {
-  background-image: radial-gradient(circle at 30% 25%, #78eabe 0 18%, transparent 40%),
-    radial-gradient(circle at 70% 45%, #9682f0 0 14%, transparent 36%),
-    linear-gradient(180deg, #101a2c 0 46%, #172a42 47% 72%, #101a2a 73%);
-}
-
-.bg-chip__swatch--parchment {
-  background-image: radial-gradient(ellipse at 20% 16%, rgba(120, 94, 62, 0.3), transparent 60%),
-    linear-gradient(180deg, #f3ebd9 0 40%, #e9dcc3 41% 62%, #dbc8a8 63%);
-}
-
-.bg-chip__swatch--porcelain {
-  background-image: radial-gradient(circle at 26% 22%, rgba(63, 107, 135, 0.35), transparent 52%),
-    radial-gradient(circle at 76% 68%, rgba(63, 107, 135, 0.26), transparent 50%),
-    linear-gradient(180deg, #f6faf8 0 40%, #e6f0ec 41% 66%, #d2e2dc 67%);
-}
-
-.bg-chip__swatch--cloud {
-  background-image: radial-gradient(circle at 76% 18%, #fffcf0 0 8%, transparent 18%),
-    radial-gradient(ellipse at 24% 70%, #ffffff 0 20%, transparent 50%),
-    linear-gradient(180deg, #eaf1f7 0 44%, #d7e4ee 45% 68%, #bfd1df 69%);
-}
-
-.bg-chip__swatch--mist {
-  background-image: radial-gradient(ellipse at 30% 28%, rgba(180, 156, 203, 0.6), transparent 60%),
-    radial-gradient(ellipse at 74% 74%, rgba(150, 120, 190, 0.55), transparent 60%),
-    linear-gradient(180deg, #f5f0fa 0 42%, #e7def3 43% 68%, #d5c7e6 69%);
-}
-
-.bg-chip__swatch--grid {
-  background-image: linear-gradient(180deg, #14171a 0 46%, #1b1f24 47% 72%, #121518 73%);
-}
-
-.bg-chip__swatch--neon {
-  background-image: radial-gradient(circle at 18% 24%, rgba(34, 211, 238, 0.65) 0 16%, transparent 38%),
-    radial-gradient(circle at 82% 36%, rgba(244, 114, 182, 0.6) 0 14%, transparent 34%),
-    linear-gradient(180deg, #0a0814 0 46%, #120f26 47% 72%, #0a0816 73%);
 }
 
 .bg-chip__swatch--none {

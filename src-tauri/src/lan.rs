@@ -224,8 +224,28 @@ fn join_group(socket: &UdpSocket) -> std::io::Result<()> {
     }
 }
 
+/// 当前机器可用于局域网联机的 IPv4 地址列表（已过滤回环、链路本地与未指定地址）。
+pub(crate) fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    local_ipv4_addresses_impl()
+}
+
+/// 把本机全部局域网 IPv4 拼成 `ip:port`，供本地开服页展示。
+pub fn lan_addresses(port: u16) -> Vec<String> {
+    local_ipv4_addresses()
+        .into_iter()
+        .map(|ip| format!("{ip}:{port}"))
+        .collect()
+}
+
+/// 从公网 IP 接口返回的文本里提取第一个 IPv4 地址。
+pub(crate) fn extract_ipv4(text: &str) -> Option<String> {
+    text.split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+        .find(|token| token.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_string)
+}
+
 #[cfg(windows)]
-fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+fn local_ipv4_addresses_impl() -> Vec<Ipv4Addr> {
     use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -301,7 +321,7 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
 }
 
 #[cfg(not(windows))]
-fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+fn local_ipv4_addresses_impl() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
@@ -552,5 +572,19 @@ mod tests {
 
         assert!(parse_address("  ").is_err());
         assert!(parse_address("bad host").is_err());
+    }
+
+    #[test]
+    fn extracts_ipv4_from_public_ip_text() {
+        assert_eq!(
+            extract_ipv4("当前 IP：113.57.44.244  来自于：中国 湖北 武汉  联通").as_deref(),
+            Some("113.57.44.244")
+        );
+        assert_eq!(
+            extract_ipv4("{\"ip\":\"203.0.113.9\"}").as_deref(),
+            Some("203.0.113.9")
+        );
+        assert_eq!(extract_ipv4("no ip here"), None);
+        assert_eq!(extract_ipv4("999.1.1.1"), None);
     }
 }

@@ -35,6 +35,8 @@ pub struct ServerSnapshot {
     pub pid: u32,
     pub port: u16,
     pub lan_address: String,
+    /// 本机全部可用的局域网地址（ip:port），方便多网卡用户选择正确网段
+    pub lan_addresses: Vec<String>,
     pub local_address: String,
     pub started_at: u64,
     pub online: bool,
@@ -161,12 +163,17 @@ impl ServerRuntime {
                 current
             }
         };
+        let mut lan_addresses = crate::lan::lan_addresses(self.port);
+        if !self.lan_address.starts_with("127.") && !lan_addresses.contains(&self.lan_address) {
+            lan_addresses.insert(0, self.lan_address.clone());
+        }
         ServerSnapshot {
             version_id: self.version_id.clone(),
             game_version: self.game_version.clone(),
             pid: self.pid,
             port: self.port,
             lan_address: self.lan_address.clone(),
+            lan_addresses,
             local_address: self.local_address.clone(),
             started_at: self.started_at,
             online: self.online.load(Ordering::Relaxed),
@@ -292,8 +299,9 @@ fn attach_persisted() -> Option<ServerSnapshot> {
     Some(snapshot)
 }
 
-fn safe_id(id: &str) -> String {
-    id.chars()
+pub(crate) fn safe_id(id: &str) -> String {
+    let mapped: String = id
+        .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
                 ch
@@ -301,13 +309,25 @@ fn safe_id(id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    // 防止 "." / ".." / 纯点号把服务端目录带出 docl-servers
+    let trimmed = mapped.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "_".into()
+    } else {
+        mapped
+    }
 }
 
 fn server_dir(cfg: &Config, version_id: &str) -> PathBuf {
     cfg.game_root()
         .join("docl-servers")
         .join(safe_id(version_id))
+}
+
+/// 实例重命名 / 复制时用于定位该实例对应的本地服务端目录。
+pub(crate) fn instance_server_dir(cfg: &Config, version_id: &str) -> PathBuf {
+    server_dir(cfg, version_id)
 }
 
 /// 服务端整合包实例：把实例目录里的模组、配置等复制到服务端目录，
@@ -655,7 +675,7 @@ pub fn versions(cfg: &Config) -> Vec<ServerVersionOption> {
             }
             "vanilla".to_string()
         } else if let Some(info) = info {
-            if !matches!(info.loader.as_str(), "fabric" | "forge" | "neoforge") {
+            if !matches!(info.loader.as_str(), "fabric" | "quilt" | "forge" | "neoforge") {
                 continue;
             }
             info.loader
@@ -839,6 +859,22 @@ async fn run_installer(
     Ok(())
 }
 
+async fn quilt_installer_version(client: &reqwest::Client) -> String {
+    let url = "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/maven-metadata.xml";
+    if let Ok(bytes) = download::get_bytes(client, url, false).await {
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(rest) = text.split("<release>").nth(1) {
+            if let Some(version) = rest.split("</release>").next() {
+                let version = version.trim();
+                if !version.is_empty() {
+                    return version.to_string();
+                }
+            }
+        }
+    }
+    "0.15.1".into()
+}
+
 async fn fabric_installer_version(client: &reqwest::Client) -> String {
     let url = "https://maven.fabricmc.net/net/fabricmc/fabric-installer/maven-metadata.xml";
     if let Ok(bytes) = download::get_bytes(client, url, false).await {
@@ -922,6 +958,40 @@ async fn prepare_fabric(
     }
     if !launch.exists() {
         bail!("Fabric 服务端生成失败（缺少 fabric-server-launch.jar）");
+    }
+    Ok(LaunchMode::Jar(launch))
+}
+
+async fn prepare_quilt(
+    client: &reqwest::Client,
+    java: &str,
+    dir: &Path,
+    game_version: &str,
+    loader_version: &str,
+    log: &Arc<Mutex<VecDeque<String>>>,
+) -> Result<LaunchMode> {
+    let launch = dir.join("quilt-server-launch.jar");
+    if !launch.exists() {
+        let version = quilt_installer_version(client).await;
+        let file_name = format!("quilt-installer-{version}.jar");
+        let url = format!(
+            "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{version}/{file_name}"
+        );
+        let installer = ensure_installer(client, &url, &file_name).await?;
+        let mut args = vec![
+            "install".to_string(),
+            "server".to_string(),
+            game_version.to_string(),
+        ];
+        if !loader_version.trim().is_empty() {
+            args.push(loader_version.trim().to_string());
+        }
+        args.push(format!("--install-dir={}", dir.to_string_lossy()));
+        args.push("--download-server".into());
+        run_installer(java, &installer, &args, dir, log).await?;
+    }
+    if !launch.exists() {
+        bail!("Quilt 服务端生成失败（缺少 quilt-server-launch.jar）");
     }
     Ok(LaunchMode::Jar(launch))
 }
@@ -1092,10 +1162,6 @@ pub async fn start(
             .map(|item| item.loader.clone())
             .ok_or_else(|| anyhow!("无法识别该版本的加载器"))?
     };
-    if loader == "quilt" {
-        bail!("Quilt 服务端暂未支持，请使用 Fabric / Forge / NeoForge");
-    }
-
     let dir = server_dir(cfg, version_id);
     std::fs::create_dir_all(&dir)?;
     // 服务端整合包：先把实例内容同步过来，再准备启动文件
@@ -1113,6 +1179,18 @@ pub async fn start(
         "fabric" => {
             let info = info.as_ref().ok_or_else(|| anyhow!("无法识别 Fabric 加载器版本"))?;
             prepare_fabric(
+                client,
+                &java.path,
+                &dir,
+                &game_version,
+                &info.version,
+                &log,
+            )
+            .await?
+        }
+        "quilt" => {
+            let info = info.as_ref().ok_or_else(|| anyhow!("无法识别 Quilt 加载器版本"))?;
+            prepare_quilt(
                 client,
                 &java.path,
                 &dir,
@@ -2015,6 +2093,7 @@ fn detect_pack_launch(dir: &Path) -> Option<LaunchMode> {
         })
         .collect();
     let prefer = [
+        "quilt-server",
         "fabric-server",
         "forge-",
         "neoforge-",
@@ -2046,6 +2125,12 @@ fn detect_pack_loader(dir: &Path) -> String {
             })
             .unwrap_or(false)
     };
+    if has("quilt-server") {
+        return "quilt".into();
+    }
+    if dir.join("libraries").join("org").join("quiltmc").is_dir() {
+        return "quilt".into();
+    }
     if has("fabric-server") {
         return "fabric".into();
     }
@@ -2614,6 +2699,37 @@ async fn install_loader_server(
                 lines.push_back(format!("使用 Fabric {} 安装服务端", version));
             }
             prepare_fabric(client, java, dir, &pack.game_version, &version, log).await?;
+        }
+        "quilt" => {
+            let mut version = pack.loader_version.trim().to_string();
+            if let Ok(list) =
+                crate::install::loader_versions(client, cfg, &pack.game_version, "quilt").await
+            {
+                let preferred = list
+                    .iter()
+                    .find(|item| item.recommended)
+                    .or_else(|| {
+                        list.iter().find(|item| {
+                            let lower = item.version.to_ascii_lowercase();
+                            !lower.contains("beta") && !lower.contains("rc")
+                        })
+                    })
+                    .or_else(|| list.first())
+                    .map(|item| item.version.clone());
+                if let Some(preferred) = preferred {
+                    // 导入推断出的版本可能不是 Quilt Loader 版本，找不到时回退到可用版本
+                    if version.is_empty() || !list.iter().any(|item| item.version == version) {
+                        version = preferred;
+                    }
+                }
+            }
+            if version.is_empty() {
+                bail!("无法确定 Quilt 版本，请手动安装对应服务端");
+            }
+            if let Ok(mut lines) = log.lock() {
+                lines.push_back(format!("使用 Quilt {} 安装服务端", version));
+            }
+            prepare_quilt(client, java, dir, &pack.game_version, &version, log).await?;
         }
         other => bail!("暂不支持自动安装 {other} 服务端，请手动安装"),
     }
@@ -3370,15 +3486,187 @@ fn write_mod_manifest(version_id: &str, dir: &Path) -> Result<ServerModManifest>
     Ok(manifest)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerModSyncResult {
+    pub direction: String,
+    pub copied: usize,
+    pub failed: Vec<String>,
+    /// 覆盖前备份旧文件的目录；没有覆盖任何文件时为 None
+    pub backup_dir: Option<String>,
+}
+
+fn sync_safe_file_name(file: &str) -> Result<String> {
+    let name = file.trim();
+    let single = std::path::Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .map(|value| value == name)
+        .unwrap_or(false);
+    let invalid_char = name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'));
+    if name.len() <= 4
+        || !single
+        || invalid_char
+        || name.ends_with(['.', ' '])
+        || !name.to_ascii_lowercase().ends_with(".jar")
+    {
+        bail!("无效的 Mod 文件名：{file}");
+    }
+    Ok(name.to_string())
+}
+
+fn unique_sync_backup_dir(server_root: &Path) -> PathBuf {
+    let base = server_root.join("backups").join("mods-sync");
+    let stamp = now_secs();
+    let mut candidate = base.join(stamp.to_string());
+    let mut counter = 1u32;
+    while candidate.exists() {
+        candidate = base.join(format!("{stamp}-{counter}"));
+        counter += 1;
+    }
+    candidate
+}
+
+/// 同一时间只允许一个同步任务，避免并发写同一份备份目录与目标文件
+static MOD_SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+/// 按用户勾选把 Mod 在客户端与服务端之间同步；覆盖前先备份，复制后校验 SHA-1。
+pub fn mod_sync(
+    cfg: &Config,
+    version_id: &str,
+    direction: &str,
+    files: &[String],
+) -> Result<ServerModSyncResult> {
+    // 旧 ID 必须是单一安全路径段，防止通过 version_id 把读写带出实例目录
+    let version_id = crate::instance::validate_existing_id(version_id)?;
+    if status().is_some() {
+        bail!("服务端正在运行，请先停止服务端再同步 Mod");
+    }
+    if launch::session_active() {
+        bail!("游戏正在运行，请先退出游戏再同步 Mod");
+    }
+    let _sync_guard = MOD_SYNC_LOCK
+        .try_lock()
+        .map_err(|_| anyhow!("已有 Mod 同步任务正在进行，请稍候"))?;
+    if files.is_empty() {
+        bail!("请选择要同步的 Mod");
+    }
+    let server_root = resolved_server_dir(cfg, &version_id);
+    if !server_root.is_dir() {
+        bail!("还没有本地服务端目录，请先启动一次服务端或创建服务端后再同步 Mod");
+    }
+    let client_root = crate::instance::game_dir(cfg, &version_id);
+    let (src_root, dst_root) = match direction {
+        "to_server" => (client_root.clone(), server_root.clone()),
+        "to_client" => (server_root.clone(), client_root.clone()),
+        other => bail!("不支持的同步方向：{other}"),
+    };
+    let src_dir = src_root.join("mods");
+    let dst_dir = dst_root.join("mods");
+    std::fs::create_dir_all(&dst_dir)?;
+    let mut copied = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let mut backup_root: Option<PathBuf> = None;
+    let mut seen: Vec<String> = Vec::new();
+    for raw in files {
+        let file = match sync_safe_file_name(raw) {
+            Ok(name) => name,
+            Err(error) => {
+                failed.push(format!("{raw}：{error}"));
+                continue;
+            }
+        };
+        if seen.iter().any(|item| item.eq_ignore_ascii_case(&file)) {
+            continue;
+        }
+        seen.push(file.clone());
+        let src = src_dir.join(&file);
+        if !src.is_file() {
+            failed.push(format!("{file}：源目录中没有这个文件"));
+            continue;
+        }
+        let dst = dst_dir.join(&file);
+        let src_hash = match hash_file(&src) {
+            Some(hash) => hash,
+            None => {
+                failed.push(format!("{file}：读取源文件失败"));
+                continue;
+            }
+        };
+        let tmp = dst.with_file_name(format!("{file}.docl-sync.part"));
+        if let Err(error) = std::fs::copy(&src, &tmp) {
+            failed.push(format!("{file}：复制失败（{error}）"));
+            continue;
+        }
+        if hash_file(&tmp).as_deref() != Some(src_hash.as_str()) {
+            let _ = std::fs::remove_file(&tmp);
+            failed.push(format!("{file}：SHA-1 校验失败"));
+            continue;
+        }
+        let mut backup_path: Option<PathBuf> = None;
+        if dst.is_file() {
+            let mut created_dir: Option<PathBuf> = None;
+            let backup_dir = match backup_root.as_ref() {
+                Some(dir) => dir.clone(),
+                None => {
+                    let dir = unique_sync_backup_dir(&server_root);
+                    if let Err(error) = std::fs::create_dir_all(&dir) {
+                        let _ = std::fs::remove_file(&tmp);
+                        failed.push(format!("{file}：创建备份目录失败（{error}）"));
+                        continue;
+                    }
+                    created_dir = Some(dir.clone());
+                    dir
+                }
+            };
+            let target = backup_dir.join(&file);
+            if let Err(error) = std::fs::copy(&dst, &target) {
+                if let Some(dir) = created_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                let _ = std::fs::remove_file(&tmp);
+                failed.push(format!("{file}：备份旧文件失败（{error}）"));
+                continue;
+            }
+            if let Some(dir) = created_dir {
+                backup_root = Some(dir);
+            }
+            backup_path = Some(target);
+        }
+        if dst.exists() {
+            if let Err(error) = std::fs::remove_file(&dst) {
+                let _ = std::fs::remove_file(&tmp);
+                failed.push(format!("{file}：无法替换旧文件（{error}）"));
+                continue;
+            }
+        }
+        if let Err(error) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(backup) = backup_path {
+                let _ = std::fs::copy(&backup, &dst);
+            }
+            failed.push(format!("{file}：写入目标失败（{error}）"));
+            continue;
+        }
+        copied += 1;
+    }
+    Ok(ServerModSyncResult {
+        direction: direction.to_string(),
+        copied,
+        failed,
+        backup_dir: backup_root.map(|path| path.to_string_lossy().to_string()),
+    })
+}
+
 /// 对比同一实例的客户端 mods 与服务端 mods，只列差异，不阻止进入游戏。
 pub fn mod_check(cfg: &Config, version_id: &str) -> Result<ServerModCheck> {
-    let server = resolved_server_dir(cfg, version_id);
-    let server_root = if server.is_dir() {
-        server
-    } else {
-        crate::instance::game_dir(cfg, version_id)
-    };
-    let client_root = crate::instance::game_dir(cfg, version_id);
+    let version_id = crate::instance::validate_existing_id(version_id)?;
+    let server_root = resolved_server_dir(cfg, &version_id);
+    if !server_root.is_dir() {
+        bail!("还没有本地服务端目录，请先启动一次服务端或创建服务端后再对比 Mod");
+    }
+    let client_root = crate::instance::game_dir(cfg, &version_id);
     let server_entries = jar_mod_entries(&server_root);
     let client_entries = jar_mod_entries(&client_root);
     let (same, missing, extra, changed) = diff_mod_entries(&server_entries, &client_entries);
@@ -3422,6 +3710,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mod_sync_copies_verifies_and_backs_up() {
+        let root = std::env::temp_dir().join(format!("docl-mod-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let client_mods = root.join("mods");
+        let server_mods = root.join("docl-servers").join("sync-test").join("mods");
+        std::fs::create_dir_all(&client_mods).unwrap();
+        std::fs::create_dir_all(&server_mods).unwrap();
+        std::fs::write(client_mods.join("a.jar"), b"client-new").unwrap();
+        std::fs::write(server_mods.join("a.jar"), b"server-old").unwrap();
+        let cfg = Config {
+            game_dir: root.to_string_lossy().to_string(),
+            version_isolation: false,
+            ..Default::default()
+        };
+
+        let result = mod_sync(&cfg, "sync-test", "to_client", &["a.jar".into()]).unwrap();
+        assert_eq!(result.copied, 1);
+        assert!(result.failed.is_empty());
+        assert_eq!(std::fs::read(client_mods.join("a.jar")).unwrap(), b"server-old");
+        let backup = PathBuf::from(result.backup_dir.expect("应备份被覆盖的旧文件"));
+        assert_eq!(std::fs::read(backup.join("a.jar")).unwrap(), b"client-new");
+
+        std::fs::write(client_mods.join("a.jar"), b"client-v2").unwrap();
+        let result = mod_sync(&cfg, "sync-test", "to_server", &["a.jar".into()]).unwrap();
+        assert_eq!(result.copied, 1);
+        assert_eq!(std::fs::read(server_mods.join("a.jar")).unwrap(), b"client-v2");
+
+        // 路径穿越与源文件缺失都必须被拒绝，不能写到 mods 目录之外
+        assert!(sync_safe_file_name("../evil.jar").is_err());
+        assert!(sync_safe_file_name("not-a-jar.txt").is_err());
+        assert!(sync_safe_file_name("a:b.jar").is_err());
+        assert!(sync_safe_file_name("bad\nname.jar").is_err());
+        assert!(sync_safe_file_name(".jar").is_err());
+        assert!(sync_safe_file_name("ok-mod.jar").is_ok());
+        let missing = mod_sync(&cfg, "sync-test", "to_client", &["missing.jar".into()]).unwrap();
+        assert_eq!(missing.copied, 0);
+        assert_eq!(missing.failed.len(), 1);
+
+        // 服务端目录不存在时必须报错，不能把客户端目录当成服务端自己复制给自己
+        let err = mod_sync(&cfg, "no-server", "to_server", &["a.jar".into()]).unwrap_err();
+        assert!(err.to_string().contains("服务端目录"));
+        let err = mod_check(&cfg, "no-server").unwrap_err();
+        assert!(err.to_string().contains("服务端目录"));
+        // 带路径分隔符或穿越段的实例 ID 必须在校验阶段就被拒绝
+        let err = mod_sync(&cfg, "../evil", "to_server", &["a.jar".into()]).unwrap_err();
+        assert!(err.to_string().contains("无效的实例 ID"), "{err}");
+        let err = mod_check(&cfg, "a/b").unwrap_err();
+        assert!(err.to_string().contains("无效的实例 ID"), "{err}");
+        assert_ne!(safe_id(".."), "..");
+        assert_ne!(safe_id("."), ".");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

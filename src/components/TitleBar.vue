@@ -88,6 +88,10 @@ function close() {
   border-bottom: 2px solid var(--frame);
   position: relative;
   z-index: 20;
+  /* 导航与窗口按钮的底色跟随主题磨砂透明度，避免调高透明度后仍出现实色块 */
+  --topbar-control-bg: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.6));
+  --topbar-control-hover: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.8));
+  --topbar-control-active: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.9));
 }
 
 .topbar__brand {
@@ -124,7 +128,7 @@ function close() {
 
 .topnav__item:hover {
   color: var(--ink);
-  background: rgba(var(--accent-rgb), 0.06);
+  background: var(--topbar-control-hover);
   transform: translateY(-1px);
   border-top-color: color-mix(in srgb, var(--panel-2) 52%, #fff);
   border-left-color: color-mix(in srgb, var(--panel-2) 52%, #fff);
@@ -132,12 +136,17 @@ function close() {
   border-bottom-color: color-mix(in srgb, var(--panel-2) 42%, #000);
 }
 
+.topnav__item:active {
+  background: var(--topbar-control-active);
+}
+
 /* 选中态是一个压进面板的方块，和按钮、分段切换统一 */
 .topnav__item--active,
-.topnav__item--active:hover {
+.topnav__item--active:hover,
+.topnav__item--active:active {
   color: var(--walnut-deep);
   font-weight: 700;
-  background: var(--panel);
+  background: var(--topbar-control-active);
   border-top-color: color-mix(in srgb, var(--moss) 42%, #000);
   border-left-color: color-mix(in srgb, var(--moss) 42%, #000);
   border-right-color: color-mix(in srgb, var(--moss) 34%, #fff);
@@ -187,7 +196,7 @@ function close() {
 }
 
 .window-btn::before {
-  --face: var(--panel-2);
+  --face: var(--topbar-control-bg);
   content: "";
   position: absolute;
   inset: 0;
@@ -209,6 +218,7 @@ function close() {
 }
 
 .window-btn:hover::before {
+  --face: var(--topbar-control-hover);
   background: var(--face);
   border-top-color: color-mix(in srgb, var(--face) 52%, #fff);
   border-left-color: color-mix(in srgb, var(--face) 52%, #fff);
@@ -218,6 +228,7 @@ function close() {
 }
 
 .window-btn:active::before {
+  --face: var(--topbar-control-active);
   background: var(--face);
   transform: translateY(1px);
   border-top-color: color-mix(in srgb, var(--face) 72%, #000);
@@ -251,6 +262,13 @@ function close() {
   border-bottom-color: color-mix(in srgb, var(--face) 62%, #fff);
   border-bottom-width: 1px;
   box-shadow: var(--shadow-press);
+}
+
+/* 低内存模式关闭毛玻璃，导航与窗口按钮回退为实心面板色 */
+:global(.low-memory) .topbar {
+  --topbar-control-bg: var(--panel-2);
+  --topbar-control-hover: var(--hover);
+  --topbar-control-active: var(--panel-2);
 }
 
 @media (max-width: 1040px) {

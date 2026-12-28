@@ -9,11 +9,16 @@ import IconButton from "../components/IconButton.vue";
 import InstanceGlyph from "../components/InstanceGlyph.vue";
 import SkinHead from "../components/SkinHead.vue";
 import WoodButton from "../components/WoodButton.vue";
+import WoodInput from "../components/WoodInput.vue";
+import WoodModal from "../components/WoodModal.vue";
 import {
+  cloneInstance,
   launchVersion,
   loadInstanceIconImage,
+  notify,
   openInstance,
   refreshDirCounts,
+  renameInstance,
   sameDir,
   selectVersion,
   selectedAccount,
@@ -62,6 +67,78 @@ function requestDelete(id: string) {
 
 function openDir() {
   if (store.config?.game_dir) openFolder(store.config.game_dir);
+}
+
+/* ---------- 重命名 / 复制实例 ---------- */
+
+const renameFor = ref<string | null>(null);
+const renameValue = ref("");
+const renameBusy = ref(false);
+const cloneFor = ref<string | null>(null);
+const cloneValue = ref("");
+const cloneSaves = ref(false);
+const cloneBusy = ref(false);
+
+function openRename(id: string) {
+  pickerFor.value = null;
+  confirmId.value = null;
+  renameFor.value = id;
+  renameValue.value = id;
+}
+
+function openClone(id: string) {
+  pickerFor.value = null;
+  confirmId.value = null;
+  cloneFor.value = id;
+  cloneValue.value = `${id}-copy`;
+  cloneSaves.value = false;
+}
+
+async function submitRename() {
+  if (!renameFor.value || renameBusy.value) return;
+  const oldId = renameFor.value;
+  const nextId = renameValue.value.trim();
+  if (!nextId) {
+    notify("请输入新的实例 ID", "err");
+    return;
+  }
+  renameBusy.value = true;
+  try {
+    const info = await renameInstance(oldId, nextId);
+    if (info) {
+      renameFor.value = null;
+      if (customIcons[oldId]) {
+        customIcons[info.id] = customIcons[oldId];
+        delete customIcons[oldId];
+      }
+      if (pickerFor.value === oldId) pickerFor.value = info.id;
+      // 后端已把游玩统计迁移到新 ID，重新拉取避免卡片仍显示旧统计
+      await loadStats();
+    }
+  } finally {
+    renameBusy.value = false;
+  }
+}
+
+async function submitClone() {
+  if (!cloneFor.value || cloneBusy.value) return;
+  const oldId = cloneFor.value;
+  const nextId = cloneValue.value.trim();
+  if (!nextId) {
+    notify("请输入新实例的 ID", "err");
+    return;
+  }
+  cloneBusy.value = true;
+  try {
+    const info = await cloneInstance(oldId, nextId, cloneSaves.value);
+    if (info) {
+      cloneFor.value = null;
+      const data = await loadInstanceIconImage(info.id);
+      if (data) customIcons[info.id] = data;
+    }
+  } finally {
+    cloneBusy.value = false;
+  }
 }
 
 function displayName(id: string) {
@@ -714,6 +791,20 @@ async function chooseImage(id: string) {
             @click="openInstance(item.id)"
           />
           <IconButton
+            icon="edit"
+            label="重命名目录"
+            variant="soft"
+            :size="30"
+            @click="openRename(item.id)"
+          />
+          <IconButton
+            icon="copy"
+            label="复制实例"
+            variant="soft"
+            :size="30"
+            @click="openClone(item.id)"
+          />
+          <IconButton
             icon="trash"
             :label="
               confirmId === item.id
@@ -729,10 +820,97 @@ async function chooseImage(id: string) {
         </div>
       </article>
     </div>
+
+    <WoodModal
+      v-if="renameFor"
+      title="重命名实例目录"
+      :width="460"
+      @close="renameFor && !renameBusy && (renameFor = null)"
+    >
+      <div class="rename-form">
+        <p class="muted small">
+          当前 ID：<span class="mono">{{ renameFor }}</span>
+        </p>
+        <label class="rename-form__field">
+          <span>新的实例 ID（也是 versions 下的目录名）</span>
+          <WoodInput v-model="renameValue" mono placeholder="例如 MyPack-1.20.1" />
+        </label>
+        <p class="muted small">
+          会同步重命名版本目录、版本清单 / jar、自定义图标、实例元数据与对应的服务端目录；
+          被其他版本继承的实例不能重命名。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="renameBusy" @click="renameFor = null">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" :disabled="renameBusy" @click="submitRename">
+          {{ renameBusy ? "重命名中…" : "确认重命名" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="cloneFor"
+      title="复制实例"
+      :width="460"
+      @close="cloneFor && !cloneBusy && (cloneFor = null)"
+    >
+      <div class="rename-form">
+        <p class="muted small">
+          源实例：<strong>{{ displayName(cloneFor) }}</strong>
+          <span class="mono">（{{ cloneFor }}）</span>
+        </p>
+        <label class="rename-form__field">
+          <span>新实例 ID</span>
+          <WoodInput v-model="cloneValue" mono placeholder="例如 MyPack-副本" />
+        </label>
+        <label class="rename-check">
+          <input v-model="cloneSaves" type="checkbox" />
+          <span>同时复制存档（saves）</span>
+        </label>
+        <p class="muted small">
+          会复制 Mod、配置、资源包、光影等内容，默认跳过 logs、crash-reports、debug 与 natives；
+          复制出的实例使用独立目录，与原实例互不影响。
+        </p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="cloneBusy" @click="cloneFor = null">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" :disabled="cloneBusy" @click="submitClone">
+          {{ cloneBusy ? "复制中…" : "开始复制" }}
+        </WoodButton>
+      </template>
+    </WoodModal>
   </div>
 </template>
 
 <style scoped>
+.rename-form {
+  display: grid;
+  gap: 12px;
+}
+
+.rename-form__field {
+  display: grid;
+  gap: 5px;
+  font-size: var(--text-sm);
+}
+
+.rename-form__field > span {
+  color: var(--ink-soft);
+  font-weight: 700;
+}
+
+.rename-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
 .blank {
   margin-top: 18vh;
   text-align: center;

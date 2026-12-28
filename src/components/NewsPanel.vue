@@ -33,6 +33,7 @@ const viewMode = ref<"grid" | "list">(
 const brokenImages = reactive(new Set<string>());
 const article = ref<{ item: NewsItem; text: string } | null>(null);
 const articleLoading = ref(false);
+let articleSeq = 0;
 const communityOffset = ref(0);
 const communityDone = ref(false);
 let lastRefresh = 0;
@@ -174,17 +175,20 @@ async function openItem(item: NewsItem) {
     return;
   }
   if (item.source === "patch" && item.detail_path) {
+    const seq = ++articleSeq;
     article.value = { item, text: "" };
     articleLoading.value = true;
     try {
       const wikiTitle = item.version ? `Java版${item.version}` : undefined;
       const text = await api.newsArticle(item.detail_path, wikiTitle);
-      if (article.value) article.value.text = text;
+      if (seq === articleSeq && article.value) article.value.text = text;
     } catch (err) {
-      article.value = null;
-      notify(`读取更新日志失败：${String(err)}`, "err");
+      if (seq === articleSeq) {
+        article.value = null;
+        notify(`读取更新日志失败：${String(err)}`, "err");
+      }
     } finally {
-      articleLoading.value = false;
+      if (seq === articleSeq) articleLoading.value = false;
     }
     return;
   }
@@ -393,6 +397,35 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
+  container-type: inline-size;
+}
+
+/* 窄卡片（例如纵向长方形）：标签页独占一行，避免标题和操作按钮被挤散 */
+@container (max-width: 520px) {
+  .news__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 400px) {
+  .news__head {
+    gap: 8px;
+  }
+
+  .news__tabs {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .news__tab {
+    flex: 1;
+    padding: 0 6px;
+  }
+
+  .news__actions {
+    margin-left: auto;
+  }
 }
 
 .news__head {

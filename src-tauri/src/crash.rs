@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 /// 小文件整读；大文件只保留头部与尾部（崩溃堆栈在尾部）。
@@ -555,6 +555,21 @@ const RULES: &[Rule] = &[
         ],
         links: &[],
         priority: 86,
+        category: "mod",
+    },
+    Rule {
+        id: "registry-missing-mod",
+        title: "数据包 / KubeJS 引用了缺失 Mod 的内容",
+        summary: "加载世界注册表时解析失败：数据文件引用了当前未加载的注册项（例如未安装或已禁用 Mod 的方块 / 物品），常见于整合包 Mod 与 KubeJS 数据不匹配。",
+        patterns: &["unknown registry key in resourcekey"],
+        advice: &[
+            "按日志里 `Unknown registry key` 后面的命名空间（例如 `supplementaries`）补装或重新启用对应 Mod，版本需匹配游戏版本与加载器。",
+            "检查 mods 目录里是否有被改成 `.disabled` 或误删的 Mod；整合包建议重新完整安装或校验文件。",
+            "如果不需要这段数据，可移除实例 `kubejs/data` 或对应数据包中引用缺失内容的文件后重试。",
+            "这类问题通常不是显卡驱动或存档损坏，一键修复无法自动补装缺失 Mod。",
+        ],
+        links: &[],
+        priority: 88,
         category: "mod",
     },
     Rule {
@@ -1347,6 +1362,20 @@ const RULES: &[Rule] = &[
         category: "mod",
     },
     Rule {
+        id: "missing-indium",
+        title: "Sodium 缺少 Indium",
+        summary: "使用 Sodium 时部分模组依赖 Indium 提供的 Fabric 渲染接口，缺失时渲染初始化失败。",
+        patterns: &["requires indium", "missing indium", "indium is required"],
+        advice: &[
+            "在「下载 → 模组」里安装与当前游戏版本匹配的 Indium。",
+            "Indium 需要搭配 Sodium 使用，不要同时安装 OptiFine。",
+            "装好后确认 Indium 与 Sodium 的版本线一致。",
+        ],
+        links: &[],
+        priority: 86,
+        category: "mod",
+    },
+    Rule {
         id: "jeb-empty-ingredient",
         title: "Just Enough Breeding 繁殖配方数据错误",
         summary: "Just Enough Breeding 读到输入材料为空的繁殖配方，反序列化时直接抛异常，客户端在加载配方时崩溃。",
@@ -1646,6 +1675,7 @@ fn phase_of(id: &str) -> u8 {
         "customskinloader-version-detect"
         | "module-package-conflict"
         | "missing-dependency"
+        | "registry-missing-mod"
         | "mod-conflict"
         | "confirmed-mod-crash"
         | "mod-init-failed"
@@ -1730,9 +1760,22 @@ fn rule_context_ok(id: &str, lowered: &str) -> bool {
 
 fn matches_in(text: &str) -> Vec<CrashMatch> {
     let lowered = text.to_lowercase();
+    // 显卡驱动规则只认 JVM 崩溃日志的 Problematic frame：
+    // 普通日志里的 "Found graphics adapter ... nvoglv64.dll" 只是显卡信息，不能当成驱动崩溃
+    let driver_frame = problematic_frame(text)
+        .map(|frame| frame.to_lowercase())
+        .unwrap_or_default();
     let mut result: Vec<CrashMatch> = Vec::new();
     for rule in RULES {
-        if !rule.patterns.iter().any(|pattern| lowered.contains(pattern)) {
+        if matches!(rule.id, "intel-driver" | "amd-driver" | "nvidia-driver") {
+            if !rule
+                .patterns
+                .iter()
+                .any(|pattern| driver_frame.contains(pattern))
+            {
+                continue;
+            }
+        } else if !rule.patterns.iter().any(|pattern| lowered.contains(pattern)) {
             continue;
         }
         if !rule_context_ok(rule.id, &lowered) {
@@ -2688,6 +2731,28 @@ fn snapshot_changed(old: &SnapshotEntry, now: &SnapshotEntry) -> bool {
     old.size != now.size || old.modified != now.modified
 }
 
+/// 实例重命名后把 mods 快照迁移到新 ID 下（尽力而为）。
+/// 旧 / 新 mods 目录由调用方在元数据迁移前算好，避免旧 meta 丢失后算错路径。
+pub(crate) fn rename_mod_snapshot(
+    old_id: &str,
+    new_id: &str,
+    old_mods: &Path,
+    new_mods: &Path,
+) {
+    if old_id == new_id {
+        return;
+    }
+    let old_path = snapshot_path(old_id, old_mods);
+    let new_path = snapshot_path(new_id, new_mods);
+    if old_path == new_path || !old_path.is_file() || new_path.exists() {
+        return;
+    }
+    if let Some(parent) = new_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::rename(&old_path, &new_path);
+}
+
 /// 成功退出（代码 0）后调用，覆盖上一份快照。
 pub fn save_mod_snapshot(version_id: &str, mods_dir: &Path) {
     let entries = scan_mod_entries(mods_dir);
@@ -3119,7 +3184,7 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
         "日志里发现可疑错误".into()
     };
 
-    Ok(CrashReport {
+    let report = CrashReport {
         version_id: version_id.into(),
         found: true,
         source: primary
@@ -3138,13 +3203,116 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
         mod_changes,
         windows_events,
         context,
-    })
+    };
+    // 只在真实游戏退出（带退出码）的分析里统计，避免反馈收集 / 手动查看重复计数
+    if cfg.crash_rule_stats && exit_code.is_some() && !clean_exit {
+        record_rule_hits(&report);
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CrashRuleStat {
+    pub count: u64,
+    pub confidence: String,
+    pub ignored: bool,
+    pub updated: u64,
+}
+
+fn rule_stats_path() -> PathBuf {
+    crate::config::data_dir().join("crash-rule-stats.json")
+}
+
+fn rule_stats_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 规则 ID 只允许字母、数字、连字符和下划线，长度不超过 64。
+fn valid_rule_id(rule_id: &str) -> bool {
+    !rule_id.is_empty()
+        && rule_id.len() <= 64
+        && rule_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn load_rule_stats() -> HashMap<String, CrashRuleStat> {
+    std::fs::read(rule_stats_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_rule_stats(stats: &HashMap<String, CrashRuleStat>) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(stats) {
+        let _ = crate::config::write_atomic(&rule_stats_path(), &bytes);
+    }
+}
+
+/// 仅记录规则 id、置信度与时间，不保存日志正文或账号信息。
+/// 上一次已统计的崩溃指纹：同一次崩溃会被「重新分析」或撤销改动后再次分析，
+/// 用来源路径与修改时间去重，避免重复计数。
+fn last_recorded_lock() -> &'static Mutex<Option<String>> {
+    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
+
+fn record_rule_hits(report: &CrashReport) {
+    if report.matches.is_empty() {
+        return;
+    }
+    let Ok(_guard) = rule_stats_lock().lock() else {
+        return;
+    };
+    let signature = format!(
+        "{}|{}|{}",
+        report.version_id, report.source_path, report.modified
+    );
+    let Ok(mut last) = last_recorded_lock().lock() else {
+        return;
+    };
+    if last.as_deref() == Some(signature.as_str()) {
+        return;
+    }
+    let mut stats = load_rule_stats();
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    for item in &report.matches {
+        let entry = stats.entry(item.id.clone()).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.confidence = item.confidence.clone();
+        entry.updated = now;
+    }
+    save_rule_stats(&stats);
+    *last = Some(signature);
+}
+
+/// 用户把某条规则标记为「不是这个原因」或取消标记时同步记录，供后续评估误报。
+pub fn mark_rule_ignored(rule_id: &str, ignored: bool) {
+    let id = rule_id.trim();
+    if !valid_rule_id(id) {
+        return;
+    }
+    let Ok(_guard) = rule_stats_lock().lock() else {
+        return;
+    };
+    let mut stats = load_rule_stats();
+    let entry = stats.entry(id.to_string()).or_default();
+    entry.ignored = ignored;
+    entry.updated = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    save_rule_stats(&stats);
 }
 
 /* ---------- 导出报告 ---------- */
 
 /// 含账号凭据的日志行整行隐藏，避免导出后泄露。
-fn redact(text: &str) -> (String, usize) {
+pub(crate) fn redact(text: &str) -> (String, usize) {
     const KEYS: [&str; 5] = [
         "accesstoken",
         "refreshtoken",
@@ -3493,6 +3661,14 @@ mod tests {
     }
 
     #[test]
+    fn detects_missing_indium() {
+        let matches = matches_in("java.lang.RuntimeException: Indium is required for this mod");
+        assert!(matches.iter().any(|item| item.id == "missing-indium"));
+        // 规则库必须真实存在 missing-indium，而不是只在修复映射里出现
+        assert!(RULES.iter().any(|rule| rule.id == "missing-indium"));
+    }
+
+    #[test]
     fn detects_java_version_mismatch() {
         let text = "java.lang.UnsupportedClassVersionError: net/fabricmc/loader/api/FabricLoader has been compiled by a more recent version of the Java Runtime (class file version 65.0)";
         let matches = matches_in(text);
@@ -3508,6 +3684,37 @@ mod tests {
         let report = matches_in(text);
         assert_eq!(report[0].id, "customskinloader-version-detect");
         assert!(report[0].priority >= 96);
+    }
+
+    /// 普通日志里的显卡适配器信息包含 nvoglv64.dll，不是 JVM 驱动崩溃，不能误报 NVIDIA 驱动问题
+    #[test]
+    fn graphics_adapter_info_is_not_driver_crash() {
+        let text = "[22:21:45] [main/INFO]: Found graphics adapter: AdapterInfo{vendor=NVIDIA, \
+description='NVIDIA GeForce RTX 5060 Laptop GPU', openglIcdFilePath='C:\\\\Windows\\\\System32\\\\nvoglv64.dll'}\n\
+---- Minecraft Crash Report ----\n\
+Description: mouseClicked event handler\n\
+java.lang.IllegalStateException: Failed to load registries due to above errors\n\
+Caused by: java.lang.IllegalStateException: Unknown registry key in ResourceKey[minecraft:root / minecraft:block]: supplementaries:candle_holder\n\
+java.lang.IllegalStateException: Failed to parse integrated_boogaloo:worldgen/processor_list/a.json from pack KubeJS File Resource Pack [data]";
+        let matches = matches_in(text);
+        let ids: Vec<&str> = matches.iter().map(|item| item.id.as_str()).collect();
+        assert!(!ids.contains(&"nvidia-driver"), "{ids:?}");
+        let hit = matches
+            .iter()
+            .find(|item| item.id == "registry-missing-mod")
+            .expect("应识别数据包引用缺失 Mod 注册项");
+        assert_eq!(hit.phase, 2);
+        assert!(hit.summary.contains("注册项"));
+    }
+
+    /// hs_err 的 Problematic frame 确实指向 nvoglv64 时仍要命中 NVIDIA 驱动规则
+    #[test]
+    fn driver_rule_requires_problematic_frame() {
+        let text = "# A fatal error has been detected by the Java Runtime Environment:\n\
+# Problematic frame:\n\
+# C  [nvoglv64.dll+0x1234]";
+        let matches = matches_in(text);
+        assert!(matches.iter().any(|item| item.id == "nvidia-driver"));
     }
 
     /// 只加载了 authlib-injector 的普通崩溃，不能判成第三方认证失败
@@ -4076,5 +4283,32 @@ com.mojang.authlib.exceptions.AuthenticationException: Failed to authenticate";
         assert!(swap_rule_files(&cache, &prev).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重命名实例时快照按调用方给出的旧 / 新 mods 路径迁移，不依赖已删除的旧 meta
+    #[test]
+    fn rename_mod_snapshot_uses_explicit_mods_dirs() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("docl-snapshot-{stamp}"));
+        let old_mods = root.join("versions").join("old").join("mods");
+        let new_mods = root.join("versions").join("new").join("mods");
+        std::fs::create_dir_all(&old_mods).unwrap();
+        std::fs::create_dir_all(&new_mods).unwrap();
+        let old_path = snapshot_path("old", &old_mods);
+        let new_path = snapshot_path("new", &new_mods);
+        if let Some(parent) = old_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&old_path, b"[]").unwrap();
+
+        rename_mod_snapshot("old", "new", &old_mods, &new_mods);
+        assert!(!old_path.exists());
+        assert_eq!(std::fs::read(&new_path).unwrap(), b"[]");
+
+        let _ = std::fs::remove_file(&new_path);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

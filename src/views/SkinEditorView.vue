@@ -1814,7 +1814,7 @@ const partOptions = [
 
 .editor {
   /* 标题栏 54 + 主区上下内边距 28/44，让编辑器正好铺满可视高度 */
-  height: calc(100vh - 126px);
+  height: calc(100vh / var(--ui-scale, 1) - 126px);
   min-height: 400px;
   gap: var(--space-5);
 }

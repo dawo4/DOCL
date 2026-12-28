@@ -11,7 +11,7 @@ import type {
   Texture,
   WebGLRenderer,
 } from "three";
-import { store } from "../store";
+import { motionAllowed, store } from "../store";
 import { canvasFromSource, createDefaultSkin, seedFromString, skinCanvasFromSource } from "../skin";
 
 /// 运行时按需加载 three，避免它进入首屏包
@@ -70,7 +70,7 @@ let dragging = false;
 let lastX = 0;
 let lastY = 0;
 
-const animated = computed(() => store.config?.animations !== false);
+const animated = computed(() => motionAllowed());
 
 interface FaceRegions {
   right: [number, number, number, number];

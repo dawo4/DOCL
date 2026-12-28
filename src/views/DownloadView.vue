@@ -75,6 +75,19 @@ onMounted(() => {
   if (context && categories.some((item) => item.value === context.kind)) {
     category.value = context.kind as Category;
   }
+  if (
+    store.pendingDownloadCategory &&
+    (store.pendingDownloadCategory === "favorites" ||
+      categories.some((item) => item.value === store.pendingDownloadCategory))
+  ) {
+    category.value = store.pendingDownloadCategory as Category;
+    store.pendingDownloadCategory = "";
+  }
+  const pending = store.pendingFavorite;
+  if (pending) {
+    store.pendingFavorite = null;
+    openFavorite(pending);
+  }
   if (!store.versions.length) refreshVersions();
   if (import.meta.env.DEV) window.addEventListener("docl-dev-dl-category", onDevCategory);
 });
@@ -653,7 +666,7 @@ function launchLoader(id: string | null) {
   right: 0;
   z-index: 82;
   width: 300px;
-  max-height: calc(100vh - 160px);
+  max-height: calc(100vh / var(--ui-scale, 1) - 160px);
   overflow-y: auto;
   filter: drop-shadow(0 18px 30px rgba(40, 28, 16, 0.28));
 }

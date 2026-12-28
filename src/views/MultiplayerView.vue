@@ -35,12 +35,14 @@ import {
   selectedAccount,
   selectedVersion,
   store,
+  type MultiplayerTab,
 } from "../store";
 import { kindLabel, skipWhenHidden } from "../utils";
 
-type Tab = "hall" | "lan" | "room" | "direct" | "recent" | "server";
+type Tab = MultiplayerTab;
 
-const tab = ref<Tab>("lan");
+const tab = ref<Tab>(store.pendingMultiplayerTab || "lan");
+if (store.pendingMultiplayerTab) store.pendingMultiplayerTab = "";
 const lan = ref<LanView>({ rooms: [], error: null });
 /// 只有用户主动进入局域网页或点重新扫描时才展示组播错误，
 /// 避免启动时后台扫描失败弹出与当前操作无关的红条
@@ -70,6 +72,59 @@ const serverVersions = ref<ServerVersionOption[]>([]);
 const serverVersionId = ref("");
 const serverStatus = ref<ServerSnapshot | null>(null);
 const serverBusy = ref(false);
+const publicIp = ref<string | null>(null);
+const publicIpLoading = ref(false);
+const publicIpFailed = ref(false);
+function addressHost(addr: string) {
+  const value = addr.trim();
+  if (value.startsWith("[")) {
+    const end = value.indexOf("]");
+    return end > 0 ? value.slice(1, end) : value;
+  }
+  return value.split(":")[0] ?? value;
+}
+function isLoopbackAddress(addr: string) {
+  const host = addressHost(addr).toLowerCase();
+  return !host || host === "localhost" || host === "::1" || host.startsWith("127.");
+}
+const lanAddressList = computed(() => {
+  const status = serverStatus.value;
+  if (!status) return [];
+  const list = [...(status.lan_addresses ?? [])];
+  if (status.lan_address && !list.includes(status.lan_address)) {
+    list.unshift(status.lan_address);
+  }
+  return list.filter(
+    (addr, index, all) =>
+      Boolean(addr) && !isLoopbackAddress(addr) && all.indexOf(addr) === index
+  );
+});
+const primaryLanAddress = computed(() => lanAddressList.value[0] ?? "");
+const publicIpAddress = computed(() => {
+  const status = serverStatus.value;
+  if (!publicIp.value || !status) return "";
+  return `${publicIp.value}:${status.port}`;
+});
+
+async function lookupPublicIp() {
+  if (publicIpLoading.value) return;
+  publicIpLoading.value = true;
+  publicIpFailed.value = false;
+  try {
+    const ip = await api.publicIpLookup();
+    if (ip) {
+      publicIp.value = ip;
+    } else {
+      publicIp.value = null;
+      publicIpFailed.value = true;
+    }
+  } catch {
+    publicIp.value = null;
+    publicIpFailed.value = true;
+  } finally {
+    publicIpLoading.value = false;
+  }
+}
 const consoleInput = ref("");
 const consoleEl = ref<HTMLElement | null>(null);
 const serverForm = reactive({
@@ -92,9 +147,17 @@ const serverForm = reactive({
 const serverBackups = ref<ServerBackup[]>([]);
 const backupBusy = ref(false);
 const restoreBusy = ref(false);
+let serverBackupToken = 0;
 const modCheck = ref<ServerModCheck | null>(null);
 const modCheckBusy = ref(false);
 const modCheckOpen = ref(false);
+/// 当前弹层里的差异属于哪个服务端版本，同步时不能换成其它版本
+const modCheckTargetId = ref("");
+const modSyncDirection = ref<"to_client" | "to_server">("to_client");
+const modSyncSelected = ref<string[]>([]);
+const modSyncBusy = ref(false);
+const modSyncFailures = ref<string[]>([]);
+const modSyncBackupDir = ref<string | null>(null);
 const pluginsOpen = ref(false);
 const plugins = ref<ServerPlugin[]>([]);
 const pluginsBusy = ref(false);
@@ -1056,13 +1119,51 @@ function lineSeverity(line: string): "" | "warn" | "error" {
   return "";
 }
 
-const consoleLines = computed(() =>
+const consoleQuery = ref("");
+const consoleOnlyWarn = ref(false);
+const allConsoleLines = computed(() =>
   (serverStatus.value?.log ?? []).map((line) => ({
     line,
     note: cachedNote(line),
     severity: lineSeverity(line),
   }))
 );
+const consoleFiltered = computed(
+  () => Boolean(consoleQuery.value.trim()) || consoleOnlyWarn.value
+);
+const consoleLines = computed(() => {
+  const keyword = consoleQuery.value.trim().toLowerCase();
+  return allConsoleLines.value.filter((item) => {
+    if (consoleOnlyWarn.value) {
+      const noteLevel = item.note?.level ?? "";
+      if (!item.severity && noteLevel !== "warn" && noteLevel !== "error") return false;
+    }
+    if (!keyword) return true;
+    return (
+      item.line.toLowerCase().includes(keyword) ||
+      (item.note?.text.toLowerCase().includes(keyword) ?? false)
+    );
+  });
+});
+
+async function copyConsoleLog() {
+  const source = consoleFiltered.value ? consoleLines.value : allConsoleLines.value;
+  const lines = source.map((item) => item.line);
+  if (!lines.length) {
+    notify("没有可复制的日志", "err");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    notify(
+      consoleFiltered.value
+        ? `已复制筛选结果（${lines.length} 行）`
+        : `已复制全部日志（${lines.length} 行）`
+    );
+  } catch (err) {
+    notify(`复制日志失败：${String(err)}`, "err");
+  }
+}
 
 function runNoteAction(action: NonNullable<ConsoleNote["action"]>) {
   if (action.kind === "whitelist" && action.name) {
@@ -1125,14 +1226,20 @@ function formatSize(bytes: number) {
 
 async function loadServerBackups() {
   const id = backupTargetId.value;
+  const token = ++serverBackupToken;
   if (!id) {
     serverBackups.value = [];
     return;
   }
   try {
-    serverBackups.value = await api.serverBackups(id);
+    const list = await api.serverBackups(id);
+    // 快速切换版本 / 停服状态变化时只认最后一次请求
+    if (token !== serverBackupToken || backupTargetId.value !== id) return;
+    serverBackups.value = list;
   } catch {
-    serverBackups.value = [];
+    if (token === serverBackupToken && backupTargetId.value === id) {
+      serverBackups.value = [];
+    }
   }
 }
 
@@ -1157,13 +1264,15 @@ async function backupNow() {
 }
 
 async function removeBackup(item: ServerBackup) {
+  const id = backupTargetId.value;
+  if (!id) return;
   const ok = await confirm(
     `将删除备份「${formatBackupTime(item.created)}」，无法恢复。是否继续？`,
     { title: "删除备份", kind: "warning" }
   );
-  if (!ok) return;
+  if (!ok || backupTargetId.value !== id) return;
   try {
-    await api.serverBackupDelete(backupTargetId.value, item.path);
+    await api.serverBackupDelete(id, item.path);
     await loadServerBackups();
   } catch (err) {
     notify(`删除备份失败：${String(err)}`, "err");
@@ -1180,7 +1289,7 @@ async function restoreBackup(item: ServerBackup) {
       "覆盖前会自动把现在的世界再备份一份。还原后需要重新开服。是否继续？",
     { title: "还原世界", kind: "warning" }
   );
-  if (!ok) return;
+  if (!ok || backupTargetId.value !== id) return;
   restoreBusy.value = true;
   try {
     const result = await api.serverRestoreBackup(id, item.path);
@@ -1194,13 +1303,108 @@ async function restoreBackup(item: ServerBackup) {
 }
 
 /// 对比客户端实例与服务端 mods；只提示差异，不阻止进入游戏
+const modSyncOptions = [
+  { value: "to_client", label: "以服务端为准，同步到客户端" },
+  { value: "to_server", label: "以客户端为准，同步到服务端" },
+];
+
+watch(modSyncDirection, () => {
+  if (modSyncBusy.value) return;
+  modSyncSelected.value = [];
+  modSyncFailures.value = [];
+});
+
+function modSyncDisabled(_file: string, kind: "missing" | "extra" | "changed") {
+  if (modSyncDirection.value === "to_server") return kind === "missing";
+  return kind === "extra";
+}
+
+function toggleModSyncFile(file: string, kind: "missing" | "extra" | "changed") {
+  if (modSyncBusy.value || modSyncDisabled(file, kind)) return;
+  if (modSyncSelected.value.includes(file)) {
+    modSyncSelected.value = modSyncSelected.value.filter((item) => item !== file);
+  } else {
+    modSyncSelected.value = [...modSyncSelected.value, file];
+  }
+}
+
+async function syncServerMods() {
+  const id = modCheckTargetId.value;
+  if (!id || !modCheck.value || !modSyncSelected.value.length || modSyncBusy.value) return;
+  if (backupTargetId.value !== id) {
+    notify("当前服务端已切换，请重新校验 Mod 后再同步", "err");
+    return;
+  }
+  if (serverStatus.value) {
+    notify("服务端运行中，请先停止服务端再同步 Mod", "err");
+    return;
+  }
+  const directionLabel =
+    modSyncDirection.value === "to_client" ? "服务端 → 客户端" : "客户端 → 服务端";
+  const ok = await confirm(
+    `将把 ${modSyncSelected.value.length} 个 Mod 按「${directionLabel}」同步：\n\n${modSyncSelected.value.join("\n")}\n\n目标目录中的同名文件会先备份到服务端 backups/mods-sync/，复制后校验 SHA-1。继续吗？`,
+    { title: "同步 Mod", kind: "warning" }
+  );
+  if (!ok) return;
+  modSyncBusy.value = true;
+  try {
+    const result = await api.serverModSync(
+      id,
+      modSyncDirection.value,
+      modSyncSelected.value
+    );
+    modSyncFailures.value = [...result.failed];
+    modSyncBackupDir.value = result.backup_dir;
+    const parts = [`已同步 ${result.copied} 个 Mod`];
+    if (result.failed.length) {
+      parts.push(
+        `${result.failed.length} 个失败：${result.failed.slice(0, 3).join("；")}${
+          result.failed.length > 3 ? " 等" : ""
+        }`
+      );
+    }
+    if (result.backup_dir) parts.push("旧文件已备份");
+    notify(parts.join("，"), result.failed.length ? "err" : undefined);
+    if (result.failed.length) {
+      // 只保留失败文件的勾选，方便修正后直接重试；
+      // 不按「：」切分，避免文件名本身含全角冒号时被截断
+      const failedNames = new Set(
+        modSyncSelected.value.filter((file) =>
+          result.failed.some((item) => item === file || item.startsWith(`${file}：`))
+        )
+      );
+      modSyncSelected.value = modSyncSelected.value.filter((file) => failedNames.has(file));
+    } else {
+      modSyncSelected.value = [];
+    }
+    try {
+      modCheck.value = await api.serverModCheck(id);
+    } catch {
+      // 同步已经完成，刷新差异失败不覆盖同步结果
+    }
+  } catch (err) {
+    modSyncFailures.value = [String(err)];
+    notify(`同步失败：${String(err)}`, "err");
+  } finally {
+    modSyncBusy.value = false;
+  }
+}
+
 async function checkServerMods() {
   if (modCheckBusy.value) return;
   const id = backupTargetId.value;
   if (!id) return;
   modCheckBusy.value = true;
   try {
-    modCheck.value = await api.serverModCheck(id);
+    const result = await api.serverModCheck(id);
+    // 校验期间切换了服务端：丢弃旧结果，避免把 A 的差异同步到 B
+    if (backupTargetId.value !== id) return;
+    modCheck.value = result;
+    modCheckTargetId.value = id;
+    modSyncDirection.value = "to_client";
+    modSyncSelected.value = [];
+    modSyncFailures.value = [];
+    modSyncBackupDir.value = null;
     modCheckOpen.value = true;
   } catch (err) {
     notify(`校验 Mod 失败：${String(err)}`, "err");
@@ -1546,7 +1750,7 @@ async function retryTc() {
 }
 
 watch(
-  () => serverStatus.value?.log.length,
+  () => [serverStatus.value?.log.length, consoleQuery.value, consoleOnlyWarn.value],
   async () => {
     await nextTick();
     const el = consoleEl.value;
@@ -1589,6 +1793,8 @@ onMounted(() => {
   loadRecents();
   // 默认就停在局域网页：首次扫描失败也要显示错误和「反馈」入口
   if (tab.value === "lan") lanErrorArmed.value = true;
+  if (tab.value === "recent") void pingAll();
+  if (tab.value === "room") void syncTc();
   void refreshLan();
   void loadServerVersions();
   void refreshServer();
@@ -2230,14 +2436,21 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="mp-address">
-          <button class="mp-address__item" @click="copyAddress(serverStatus.lan_address)">
-            <span class="muted small">局域网</span>
-            <strong class="mono">{{ serverStatus.lan_address }}</strong>
-          </button>
-          <button class="mp-address__item" @click="copyAddress(serverStatus.local_address)">
-            <span class="muted small">本机</span>
-            <strong class="mono">{{ serverStatus.local_address }}</strong>
-          </button>
+          <div class="mp-address__group">
+            <button
+              v-for="addr in lanAddressList"
+              :key="addr"
+              class="mp-address__item"
+              @click="copyAddress(addr)"
+            >
+              <span class="muted small">局域网</span>
+              <strong class="mono">{{ addr }}</strong>
+            </button>
+            <button class="mp-address__item" @click="copyAddress(serverStatus.local_address)">
+              <span class="muted small">本机</span>
+              <strong class="mono">{{ serverStatus.local_address }}</strong>
+            </button>
+          </div>
           <span class="muted small">
             {{
               serverStatus.attached
@@ -2245,6 +2458,55 @@ onBeforeUnmount(() => {
                 : "点地址复制；关闭启动器不会停止服务端"
             }}
           </span>
+        </div>
+
+        <div class="mp-public">
+          <div class="mp-public__head">
+            <div class="mp-public__title">
+              <strong>公网联机</strong>
+              <span class="muted small">
+                同一局域网直接连上面的地址；朋友不在同一网络时需要公网地址与端口转发
+              </span>
+            </div>
+            <WoodButton
+              v-if="!publicIp"
+              variant="soft"
+              size="sm"
+              :disabled="publicIpLoading"
+              @click="lookupPublicIp"
+            >
+              {{ publicIpLoading ? "查询中…" : "获取公网地址" }}
+            </WoodButton>
+          </div>
+          <template v-if="publicIp">
+            <button
+              class="mp-address__item mp-public__addr"
+              @click="copyAddress(publicIpAddress)"
+            >
+              <span class="muted small">公网地址（点击复制）</span>
+              <strong class="mono">{{ publicIpAddress }}</strong>
+            </button>
+            <p class="muted small mp-public__guide">
+              1. 在路由器管理页把 TCP 端口
+              <strong>{{ serverStatus.port }}</strong> 转发到本机局域网 IP
+              <strong v-if="primaryLanAddress" class="mono">
+                {{ addressHost(primaryLanAddress) }}
+              </strong>
+              <strong v-else>（未检测到局域网 IP）</strong>
+              （外部端口与内部端口相同）。<br />
+              2. 在 Windows 防火墙放行 Java 或 TCP 端口 {{ serverStatus.port }}。<br />
+              3. 公网地址可能随宽带重拨变化；路由器开启 UPnP 时也可能需要手动确认转发规则。
+              <template v-if="!serverStatus.online_mode">
+                <br />当前为离线模式，公网开放前请确认正版验证与白名单风险。
+              </template>
+            </p>
+          </template>
+          <p v-else-if="publicIpFailed" class="muted small mp-public__fail">
+            暂时获取不到公网地址，可搜索「IP 查询」查看本机公网 IP。
+          </p>
+          <p v-else class="muted small">
+            点击「获取公网地址」查询出口 IP（短超时，不会影响服务端运行）。
+          </p>
         </div>
 
         <div class="mp-ready">
@@ -2322,9 +2584,23 @@ onBeforeUnmount(() => {
         <template v-else>
           <div class="mp-console__bar">
             <span class="muted small">控制台只接受服务端指令，Java 参数请到设置里填写</span>
-            <WoodButton variant="ghost" size="sm" :disabled="reportBusy" @click="makeReport">
-              {{ reportBusy ? "生成中…" : "生成诊断报告" }}
-            </WoodButton>
+            <div class="row mp-console__tools">
+              <WoodInput v-model="consoleQuery" placeholder="筛选日志关键词" />
+              <label class="mp-console__only">
+                <input v-model="consoleOnlyWarn" type="checkbox" />
+                <span>只看警告/错误</span>
+              </label>
+              <WoodButton variant="ghost" size="sm" @click="copyConsoleLog">
+                {{
+                  consoleFiltered
+                    ? `复制筛选结果（${consoleLines.length}）`
+                    : `复制全部日志（${allConsoleLines.length}）`
+                }}
+              </WoodButton>
+              <WoodButton variant="ghost" size="sm" :disabled="reportBusy" @click="makeReport">
+                {{ reportBusy ? "生成中…" : "生成诊断报告" }}
+              </WoodButton>
+            </div>
           </div>
           <div class="mp-console__quick">
             <span class="muted small">常用指令</span>
@@ -2339,6 +2615,13 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div ref="consoleEl" class="mp-console">
+            <p v-if="!consoleLines.length" class="muted small mp-console__empty">
+              {{
+                allConsoleLines.length
+                  ? "没有匹配当前筛选条件的日志"
+                  : "服务端还没有输出日志"
+              }}
+            </p>
             <template v-for="(item, index) in consoleLines" :key="index">
               <div
                 class="mp-console__line"
@@ -2409,7 +2692,7 @@ onBeforeUnmount(() => {
         </div>
 
         <p class="muted small mp-hint">
-          支持原版与 Fabric / Forge / NeoForge；首次开服会下载服务端或运行加载器安装器，端口被占用会自动向后顺延。
+          支持原版与 Fabric / Quilt / Forge / NeoForge；首次开服会下载服务端或运行加载器安装器，端口被占用会自动向后顺延。
         </p>
 
         <div v-if="!serverVersions.length" class="mp-empty">
@@ -2531,10 +2814,7 @@ onBeforeUnmount(() => {
             已开启白名单但没填「你的游戏 ID」，空白的白名单会让所有人都进不来。填上后开服会自动加入，注意大小写要和游戏内登录名完全一致。
           </p>
 
-          <p v-if="selectedServerLoader === 'quilt'" class="muted small mp-hint">
-            Quilt 服务端暂未支持，请改用 Fabric / Forge / NeoForge。
-          </p>
-          <p v-else-if="selectedServerLoader !== 'vanilla'" class="muted small mp-hint">
+          <p v-if="selectedServerLoader !== 'vanilla'" class="muted small mp-hint">
             当前选择的是 {{ loaderLabels[selectedServerLoader] ?? selectedServerLoader }} 版本，首次开服会运行加载器安装器，耗时取决于网络。
           </p>
 
@@ -2571,6 +2851,15 @@ onBeforeUnmount(() => {
               @click="openPlugins"
             >
               插件管理
+            </WoodButton>
+            <WoodButton
+              v-if="serverVersionId && !selectedServerIsPack"
+              variant="ghost"
+              size="md"
+              :disabled="modCheckBusy"
+              @click="checkServerMods"
+            >
+              {{ modCheckBusy ? "校验中…" : "校验客户端 Mod" }}
             </WoodButton>
             <WoodButton
               variant="ghost"
@@ -2610,17 +2899,53 @@ onBeforeUnmount(() => {
     <div class="mp-modcheck">
       <div v-if="modCheck.missing.length" class="mp-modcheck__group">
         <strong>客户端缺少（{{ modCheck.missing.length }}）</strong>
-        <p class="mono small">{{ modCheck.missing.join("、") }}</p>
+        <label
+          v-for="file in modCheck.missing"
+          :key="file"
+          class="mp-modcheck__item"
+          :class="{ 'mp-modcheck__item--off': modSyncDisabled(file, 'missing') }"
+        >
+          <input
+            type="checkbox"
+            :checked="modSyncSelected.includes(file)"
+            :disabled="modSyncBusy || modSyncDisabled(file, 'missing')"
+            @change="toggleModSyncFile(file, 'missing')"
+          />
+          <span class="mono small">{{ file }}</span>
+        </label>
       </div>
       <div v-if="modCheck.extra.length" class="mp-modcheck__group">
         <strong>客户端多出（{{ modCheck.extra.length }}）</strong>
-        <p class="mono small">{{ modCheck.extra.join("、") }}</p>
+        <label
+          v-for="file in modCheck.extra"
+          :key="file"
+          class="mp-modcheck__item"
+          :class="{ 'mp-modcheck__item--off': modSyncDisabled(file, 'extra') }"
+        >
+          <input
+            type="checkbox"
+            :checked="modSyncSelected.includes(file)"
+            :disabled="modSyncBusy || modSyncDisabled(file, 'extra')"
+            @change="toggleModSyncFile(file, 'extra')"
+          />
+          <span class="mono small">{{ file }}</span>
+        </label>
       </div>
       <div v-if="modCheck.changed.length" class="mp-modcheck__group">
         <strong>同名但版本不同（{{ modCheck.changed.length }}）</strong>
-        <p v-for="item in modCheck.changed" :key="item.file" class="mono small">
-          {{ item.file }}
-        </p>
+        <label
+          v-for="item in modCheck.changed"
+          :key="item.file"
+          class="mp-modcheck__item"
+        >
+          <input
+            type="checkbox"
+            :checked="modSyncSelected.includes(item.file)"
+            :disabled="modSyncBusy"
+            @change="toggleModSyncFile(item.file, 'changed')"
+          />
+          <span class="mono small">{{ item.file }}</span>
+        </label>
       </div>
       <p
         v-if="!modCheck.missing.length && !modCheck.extra.length && !modCheck.changed.length"
@@ -2629,8 +2954,32 @@ onBeforeUnmount(() => {
         两边 Mod 完全一致，可以放心进入。
       </p>
     </div>
+    <div class="mp-modcheck__sync">
+      <WoodSelect v-model="modSyncDirection" :options="modSyncOptions" :disabled="modSyncBusy" />
+      <span class="muted small">
+        勾选要同步的文件（默认不勾选）；覆盖前会备份旧文件并校验 SHA-1。失败的文件不会破坏旧文件，会继续留在上面的差异列表里，可修正后重试。
+        <template v-if="serverStatus">服务端运行中，停止服务端后才能同步。</template>
+      </span>
+    </div>
+    <div v-if="modSyncFailures.length" class="mp-modcheck__failed">
+      <strong>上次同步有 {{ modSyncFailures.length }} 个文件未成功</strong>
+      <ul>
+        <li v-for="item in modSyncFailures" :key="item" class="mono small">{{ item }}</li>
+      </ul>
+      <span v-if="modSyncBackupDir" class="muted small">
+        已覆盖的旧文件备份在：<span class="mono">{{ modSyncBackupDir }}</span>
+      </span>
+    </div>
     <template #footer>
-      <WoodButton variant="primary" size="sm" @click="modCheckOpen = false">关闭</WoodButton>
+      <WoodButton
+        variant="primary"
+        size="sm"
+        :disabled="modSyncBusy || !modSyncSelected.length || !!serverStatus"
+        @click="syncServerMods"
+      >
+        {{ modSyncBusy ? "同步中…" : `同步所选（${modSyncSelected.length}）` }}
+      </WoodButton>
+      <WoodButton variant="ghost" size="sm" @click="modCheckOpen = false">关闭</WoodButton>
     </template>
   </WoodModal>
 
@@ -3458,6 +3807,54 @@ onBeforeUnmount(() => {
   background: var(--panel-2);
 }
 
+.mp-address__group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.mp-public {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  background: var(--panel-2);
+}
+
+.mp-public__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mp-public__title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mp-public__title strong {
+  font-size: var(--text-base);
+}
+
+.mp-public__addr {
+  justify-self: start;
+  border: 1px solid var(--line);
+  background: var(--paper-2);
+}
+
+.mp-public__guide,
+.mp-public__fail {
+  margin: 0;
+  line-height: 1.65;
+}
+
+.mp-public__fail {
+  color: var(--ink-soft);
+}
+
 .mp-address__item {
   display: flex;
   flex-direction: column;
@@ -3599,8 +3996,38 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-5);
+  flex-wrap: wrap;
+  gap: 8px 12px;
   margin: 12px 0 6px;
+}
+
+.mp-console__tools {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mp-console__tools :deep(.input) {
+  width: 170px;
+}
+
+.mp-console__only {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mp-console__only input {
+  accent-color: var(--moss);
+}
+
+.mp-console__empty {
+  margin: 0;
+  line-height: 1.6;
 }
 
 .mp-console__hint {
@@ -3762,6 +4189,53 @@ onBeforeUnmount(() => {
   margin: 0;
   line-height: 1.5;
   word-break: break-all;
+}
+
+.mp-modcheck__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px dashed var(--line);
+  background: var(--paper-2);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.mp-modcheck__item input {
+  accent-color: var(--moss);
+  flex: none;
+}
+
+.mp-modcheck__item--off {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mp-modcheck__sync {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+
+.mp-modcheck__failed {
+  display: grid;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--paper-2));
+  font-size: var(--text-sm);
+}
+
+.mp-modcheck__failed ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
 }
 
 .mp-report {

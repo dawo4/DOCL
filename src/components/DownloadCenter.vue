@@ -495,8 +495,8 @@ onBeforeUnmount(() => {
 }
 
 .dl-panel {
-  width: min(880px, 94vw);
-  max-height: 84vh;
+  width: min(880px, calc(94vw / var(--ui-scale, 1)));
+  max-height: calc(84vh / var(--ui-scale, 1));
   background: var(--panel);
   border: 2px solid var(--frame);
   border-top-color: color-mix(in srgb, var(--frame) 66%, #fff);

@@ -60,6 +60,14 @@ pub struct CustomTheme {
     pub line: String,
 }
 
+/// 启动台组件栏第三版布局项：组件 ID 与固定尺寸档位
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HomeWidgetLayoutItem {
+    pub id: String,
+    #[serde(default)]
+    pub size: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -154,6 +162,9 @@ pub struct Config {
     #[serde(default)]
     pub bt_up_limit: u32,
     pub animations: bool,
+    /// 界面动效是否跟随系统「减少动态效果」设置
+    #[serde(default = "default_true")]
+    pub animations_follow_system: bool,
     pub version_isolation: bool,
     pub selected_version: Option<String>,
     pub selected_account: Option<String>,
@@ -188,6 +199,30 @@ pub struct Config {
     pub ui_font: String,
     /// compact / normal / comfy
     pub ui_density: String,
+    /// 启动台简洁模式：只保留当前版本、启动按钮与版本切换，隐藏动态流和次要信息
+    #[serde(default)]
+    pub home_simple: bool,
+    /// 启动台右侧组件栏：按顺序保存启用的组件 ID（兼容旧版本读取）
+    #[serde(default = "default_home_widgets")]
+    pub home_widgets: Vec<String>,
+    /// 启动台组件栏布局（第三版）：保存尺寸与顺序；为空时由前端按 home_widgets 兼容迁移
+    #[serde(default)]
+    pub home_widget_layout: Vec<HomeWidgetLayoutItem>,
+    /// 启动台便签组件的内容
+    #[serde(default)]
+    pub home_note: String,
+    /// 界面缩放百分比：90 / 100 / 110 / 120
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u32,
+    /// 背景木纹强度（0-100）
+    #[serde(default = "default_wood_grain")]
+    pub wood_grain: u32,
+    /// 阴影强度（0-100）
+    #[serde(default = "default_shadow_strength")]
+    pub shadow_strength: u32,
+    /// 高对比度模式：提高次要文字与边框对比度
+    #[serde(default)]
+    pub high_contrast: bool,
     /// Windows Acrylic：窗口毛玻璃化，透出桌面实时画面
     pub window_vibrancy: bool,
     /// 低内存模式：降低 WebView2 缓存与 JS 堆上限，并关闭毛玻璃/动效（重启后生效）
@@ -212,6 +247,9 @@ pub struct Config {
     /// 可选：MyMemory 免费接口联系邮箱，填写后匿名额度约 5000 字符/天提升到 50000 字符/天
     #[serde(default)]
     pub translate_mymemory_email: String,
+    /// 本地崩溃规则命中统计（只记规则 id / 置信度 / 是否被忽略，默认关闭）
+    #[serde(default)]
+    pub crash_rule_stats: bool,
     /// 可选：官方免费额度翻译接口：""（不启用）/ baidu / tencent / xunfei
     #[serde(default)]
     pub translate_official: String,
@@ -264,6 +302,22 @@ fn default_link_segments() -> u32 {
     4
 }
 
+fn default_home_widgets() -> Vec<String> {
+    vec!["news".into(), "terracotta".into()]
+}
+
+fn default_ui_scale() -> u32 {
+    100
+}
+
+fn default_wood_grain() -> u32 {
+    50
+}
+
+fn default_shadow_strength() -> u32 {
+    50
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -311,6 +365,7 @@ impl Default for Config {
             bt_down_limit: 0,
             bt_up_limit: 0,
             animations: true,
+            animations_follow_system: true,
             version_isolation: true,
             selected_version: None,
             selected_account: None,
@@ -329,6 +384,14 @@ impl Default for Config {
             ui_radius: "default".into(),
             ui_font: "default".into(),
             ui_density: "normal".into(),
+            home_simple: false,
+            home_widgets: default_home_widgets(),
+            home_widget_layout: Vec::new(),
+            home_note: String::new(),
+            ui_scale: 100,
+            wood_grain: 50,
+            shadow_strength: 50,
+            high_contrast: false,
             // 便携版默认透出桌面：配合外带场景的玻璃质感；安装版保持实心
             window_vibrancy: is_portable(),
             low_memory: false,
@@ -339,6 +402,7 @@ impl Default for Config {
             translate_model: String::new(),
             translate_priority: "model".into(),
             translate_mymemory_email: String::new(),
+            crash_rule_stats: false,
             translate_official: String::new(),
             translate_baidu_app_id: String::new(),
             translate_baidu_secret: String::new(),
@@ -542,6 +606,8 @@ pub fn load() -> Config {
     config.rebase_paths();
     config.heal_paths();
     config.sync_game_dirs();
+    // 统一校正数值范围与互斥项（旧配置可能带着缩放 0 等异常值）
+    config.normalize();
     config.portable_root = portable_anchor();
     config
 }
@@ -551,6 +617,7 @@ pub fn save(cfg: &Config) -> Result<()> {
     crate::sources::apply(cfg);
     // 锚点永远以当前 exe 位置为准，避免把别处的路径带进配置文件
     let mut snapshot = cfg.clone();
+    snapshot.normalize();
     snapshot.portable_root = portable_anchor();
     encrypt_secrets(&mut snapshot)?;
     fs::create_dir_all(data_dir())?;
@@ -563,11 +630,15 @@ pub fn save(cfg: &Config) -> Result<()> {
 /// 写到一半崩溃也不会留下半截文件被当成「已安装」。
 /// Windows 上 rename 不能覆盖已有文件，先删旧文件；被占用时退回复制。
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // 并发写入同一路径时固定 `.part` 会互相截断，带上进程号与序号保证临时文件唯一
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".part");
+    tmp.push(format!(".{}.{}.part", std::process::id(), seq));
     let tmp = PathBuf::from(tmp);
     if let Err(error) = fs::write(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
@@ -588,8 +659,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Config {
+    /// 校正配置里的数值范围与互斥项：加载、保存、导入都走这里，
+    /// 避免异常配置（例如缩放为 0）导致界面白屏或把脏数据写进配置文件。
+    pub fn normalize(&mut self) {
+        // 背景图与窗口毛玻璃互斥：两者同时开启时以背景图为准
+        if self.has_background() {
+            self.window_vibrancy = false;
+        }
+        self.ui_scale = self.ui_scale.clamp(80, 140);
+        self.wood_grain = self.wood_grain.min(100);
+        self.shadow_strength = self.shadow_strength.min(100);
+        // 「组件栏」管理小组件已下线，旧配置里残留的条目一并清理
+        self.home_widgets.retain(|id| id != "manage");
+        self.home_widget_layout.retain(|item| item.id != "manage");
+    }
+
     pub fn game_root(&self) -> PathBuf {
         PathBuf::from(&self.game_dir)
+    }
+
+    /// 是否设置了页面背景图（单图或文件夹）
+    pub fn has_background(&self) -> bool {
+        self.background_image
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .background_dir
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
     }
 
     /// 便携包换位置后，把以上次的根目录开头的绝对路径改写到当前根目录。
@@ -763,7 +860,8 @@ impl Config {
 mod tests {
     use super::{
         decrypt_secrets, default_game_dir, encrypt_secrets, protect_secret, rebase_path,
-        unprotect_secret, AiProviderConfig, Config, CustomTheme, SECRET_PREFIX,
+        unprotect_secret, AiProviderConfig, Config, CustomTheme, HomeWidgetLayoutItem,
+        SECRET_PREFIX,
     };
 
     fn theme() -> CustomTheme {
@@ -791,8 +889,53 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":1}");
         super::write_atomic(&path, b"{\"a\":2}").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"a\":2}");
-        assert!(!path.with_file_name("version.json.part").exists());
+        // 临时文件名带进程号与序号，检查目录里不能残留任何 .part 文件
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 加载 / 保存 / 导入统一归一化：缩放与材质强度回到合法范围，背景图与毛玻璃互斥
+    #[test]
+    fn normalize_clamps_ranges_and_keeps_background_exclusive() {
+        let mut cfg = Config::default();
+        cfg.ui_scale = 0;
+        cfg.wood_grain = 300;
+        cfg.shadow_strength = 999;
+        cfg.background_image = Some("builtin:forest".into());
+        cfg.window_vibrancy = true;
+        cfg.normalize();
+        assert_eq!(cfg.ui_scale, 80);
+        assert_eq!(cfg.wood_grain, 100);
+        assert_eq!(cfg.shadow_strength, 100);
+        assert!(!cfg.window_vibrancy);
+
+        cfg.ui_scale = 500;
+        cfg.background_image = None;
+        cfg.window_vibrancy = true;
+        cfg.home_widgets = vec!["news".into(), "manage".into()];
+        cfg.home_widget_layout = vec![
+            HomeWidgetLayoutItem {
+                id: "manage".into(),
+                size: "wide".into(),
+            },
+            HomeWidgetLayoutItem {
+                id: "notes".into(),
+                size: "tall".into(),
+            },
+        ];
+        cfg.normalize();
+        assert_eq!(cfg.ui_scale, 140);
+        assert!(cfg.window_vibrancy);
+        // 已下线的「组件栏」管理组件从旧配置中清理
+        assert_eq!(cfg.home_widgets, vec!["news"]);
+        assert_eq!(cfg.home_widget_layout.len(), 1);
+        assert_eq!(cfg.home_widget_layout[0].id, "notes");
     }
 
     /// API 密钥落盘前用 DPAPI 加密，读回时还原，并且兼容旧版明文配置
@@ -929,5 +1072,59 @@ mod tests {
         cfg.heal_paths();
         assert_eq!(cfg.game_dir, existing.to_string_lossy());
         let _ = std::fs::remove_dir_all(&existing);
+    }
+
+    /// 启动台简洁模式：旧配置缺字段时默认关闭，新配置能正常保存与读回
+    #[test]
+    fn home_simple_defaults_to_false_and_roundtrips() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.home_simple);
+
+        let mut cfg = Config::default();
+        assert!(!cfg.home_simple);
+        cfg.home_simple = true;
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.home_simple);
+    }
+
+    /// 启动台组件栏：旧配置缺字段时使用默认组件列表，自定义列表与便签能读回
+    #[test]
+    fn home_widgets_and_note_defaults_and_roundtrip() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.home_widgets, vec!["news", "terracotta"]);
+        assert!(legacy.home_widget_layout.is_empty());
+        assert!(legacy.home_note.is_empty());
+
+        let mut cfg = Config::default();
+        cfg.home_widgets = vec!["notes".into(), "downloads".into()];
+        cfg.home_widget_layout = vec![
+            HomeWidgetLayoutItem {
+                id: "notes".into(),
+                size: "tall".into(),
+            },
+            HomeWidgetLayoutItem {
+                id: "downloads".into(),
+                size: "wide".into(),
+            },
+        ];
+        cfg.home_note = "先装 Java".into();
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.home_widgets, vec!["notes", "downloads"]);
+        assert_eq!(
+            decoded.home_widget_layout,
+            vec![
+                HomeWidgetLayoutItem {
+                    id: "notes".into(),
+                    size: "tall".into(),
+                },
+                HomeWidgetLayoutItem {
+                    id: "downloads".into(),
+                    size: "wide".into(),
+                },
+            ]
+        );
+        assert_eq!(decoded.home_note, "先装 Java");
     }
 }
