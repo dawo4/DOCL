@@ -28,6 +28,12 @@
    - jsDelivr：`https://cdn.jsdelivr.net/gh/dawo4/DOCL@main/update.json`
    - Release 资产文件名与 `update.json` 里的 `url` / `portable_url` 完全对应
 
+## Release 文案格式（固定沿用 1.8.0 风格）
+
+- GitHub Release 正文统一写成：`## DOCL <version>` 标题，按功能分组 `### 分类（新 / 升级）`，每组用简短 `- ` 条目（每条尽量一两行，不堆长段落）。
+- 末尾固定附：`完整更新日志：https://github.com/dawo4/DOCL/blob/main/docs/changelog/<version>.md`
+- 不要把 `docs/changelog/<version>.md` 的 `## 新增` + `[标签]` 长条目原样贴成 Release 文案；详细日志留在仓库文档，Release 只放精简分组版。
+
 ## 备注
 
 - jsDelivr 只代理仓库内文本文件，不代理 Release 附件；安装包下载仍走 GitHub 直链。
