@@ -1,4 +1,10 @@
-# DOCL
+<p align="center">
+  <img src="docs/banner.png" alt="DOCL · Minecraft Java 版启动器" width="100%">
+</p>
+
+<h1 align="center">DOCL</h1>
+
+<p align="center">Minecraft Java 版启动器 · 把联机、下载、整合包都装进一个启动器。</p>
 
 Minecraft 第三方启动器，面向 Windows，采用 Tauri 2 + Vue 3 + Rust 构建。
 
@@ -84,6 +90,14 @@ docs/changelog/        各版本详细更新日志
 update.json            更新清单
 sponsors.json          关于页赞助者留言墙数据
 ```
+
+## 赞助本项目
+
+DOCL 免费开源，如果它帮到了你，欢迎通过爱发电支持后续开发与维护：
+
+- 爱发电：[https://afdian.com/a/dawo4RyOKnmjj](https://afdian.com/a/dawo4RyOKnmjj)
+
+赞助属于自愿赞赏，不影响任何功能的免费使用。
 
 ## 许可证
 
