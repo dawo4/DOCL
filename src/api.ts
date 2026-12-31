@@ -225,6 +225,99 @@ export interface TcStatus {
   state: TcState | null;
 }
 
+export interface SakuraGroup {
+  name: string;
+  level: number;
+  expires: number;
+}
+
+export interface SakuraSign {
+  signed: boolean;
+  days: number;
+  traffic: number;
+}
+
+export interface SakuraBan {
+  title: string;
+  reason: string;
+  expires: number;
+  expires_text: string;
+}
+
+export interface SakuraAccount {
+  id: number;
+  name: string;
+  avatar: string;
+  speed: string;
+  tunnels: number;
+  realname: number;
+  group: SakuraGroup;
+  traffic_today: number;
+  traffic_left: number;
+  sign: SakuraSign;
+  ban: SakuraBan | null;
+}
+
+export interface SakuraNode {
+  id: number;
+  name: string;
+  host: string;
+  description: string;
+  vip: number;
+  flag: number;
+  online: boolean;
+  load: number;
+  uptime: number;
+  is_cn: boolean;
+  can_create: boolean;
+  is_private: boolean;
+  allow_public_game: boolean;
+  allow_udp: boolean;
+  force_auth: boolean;
+  beta: boolean;
+}
+
+export interface SakuraTunnelLocks {
+  edit: boolean;
+  delete: boolean;
+  migrate: boolean;
+}
+
+export interface SakuraTunnel {
+  id: number;
+  name: string;
+  type: string;
+  node: number;
+  online: boolean;
+  status: number;
+  status_reason: string;
+  note: string;
+  extra: string;
+  local_ip: string;
+  local_port: number;
+  remote: string;
+  node_name: string;
+  node_host: string;
+  managed: boolean;
+  locks: SakuraTunnelLocks;
+}
+
+export interface SakuraStatus {
+  running: boolean;
+  connected: boolean;
+  tunnel_id: number | null;
+  node_id: number | null;
+  node_name: string;
+  local_port: number | null;
+  public_address: string;
+  detected_lan_port: number | null;
+  frpc_version: string;
+  warning: string | null;
+  notice: string | null;
+  error: string | null;
+  logs: string[];
+}
+
 export interface HallRoom {
   room: string;
   name: string;
@@ -347,6 +440,12 @@ export interface Config {
   background_blur: number;
   glass_opacity: number;
   glass_blur: number;
+  /// 启动台主卡片的独立玻璃参数；null 表示跟随全局
+  home_glass_blur: number | null;
+  home_glass_opacity: number | null;
+  /// 组件栏的独立玻璃参数；null 表示跟随全局
+  widgets_glass_blur: number | null;
+  widgets_glass_opacity: number | null;
   background_dim: number;
   /// 版本页「游玩档案」卡片底图，空表示内置
   profile_hero_image: string | null;
@@ -376,6 +475,13 @@ export interface Config {
   /// 高对比度模式
   high_contrast: boolean;
   window_vibrancy: boolean;
+  /// XyeBBS 开发者 API 凭证（用户自行创建，不内置密钥）
+  xyebbs_api_key: string;
+  xyebbs_api_secret: string;
+  /// SakuraFrp 访问密钥（用户自行填写，落盘 DPAPI 加密）
+  sakurafrp_token: string;
+  /// DOCL 创建并复用的 SakuraFrp 隧道 ID
+  sakurafrp_tunnel_id: number | null;
   /// 从 MC 百科补全模组中文名
   mcmod_names: boolean;
   /// 详情页简介正文与更新日志自动翻译为中文
@@ -1077,11 +1183,23 @@ export interface ProjectionModStatus {
   litematica: string | null;
   malilib: string | null;
   worldedit: string | null;
+  forgematica: boolean;
 }
 
 export interface MaterialCount {
   name: string;
+  display_name: string | null;
   count: number;
+  color: string;
+}
+
+export interface BlockTexture {
+  name: string;
+  top: string | null;
+  side: string | null;
+  bottom: string | null;
+  icon: string | null;
+  cross: boolean;
 }
 
 export interface SchematicMaterials {
@@ -1097,6 +1215,8 @@ export interface SchematicScene {
   blocks: number[];
   /// 调色板颜色，#rrggbb
   palette: string[];
+  /// 调色板对应的方块名（与 palette 下标一致）
+  palette_names: string[];
   visible: number;
   total: number;
   truncated: boolean;
@@ -1216,6 +1336,10 @@ export interface UpdateInfo {
   available: boolean;
   url: string;
   portable_url: string;
+  /// 安装包 SHA256，清单未提供时为空字符串
+  sha256: string;
+  /// 便携包 SHA256，清单未提供时为空字符串
+  portable_sha256: string;
   notes: string;
 }
 
@@ -1315,11 +1439,6 @@ export interface LauncherImportApplied {
   preview: LauncherImportPreview;
   applied: string[];
   skipped: string[];
-}
-
-export interface UpdateProgress {
-  downloaded: number;
-  total: number;
 }
 
 export interface PackFilePreview {
@@ -1620,6 +1739,15 @@ export interface Favorite {
   added_at: number;
 }
 
+export interface ExternalLink {
+  /// 平台标识：DIRECT / QUARK / BAIDU_PAN / PAN123 / LAN_ZOU / XUN_LEI / GITHUB / CF / MR / OTHER
+  platform: string;
+  url: string;
+  info: string;
+  /// URL / URL_QR_CODE / QR_CODE
+  display: string;
+}
+
 export interface CfFileView {
   id: string;
   name: string;
@@ -1635,6 +1763,18 @@ export interface CfFileView {
   server_pack_file_id: string | null;
   /// 必需前置的项目 ID
   dependencies: string[];
+  /// 版本只提供网盘等外部链接（BBSMC 的 disk_only 整合包）
+  disk_only: boolean;
+  /// 网盘平台标识（quark / baidu / pan123 / lanzou / xunlei）
+  disk_platform: string | null;
+  /// 网盘跳转地址
+  disk_url: string | null;
+  /// 外部链接展示方式（BBSMC 的 disk_urls[].display，例如 qrcode）
+  disk_display: string | null;
+  /// 站内文件：点击下载时再向后端申请临时地址（XyeBBS）
+  needs_link: boolean;
+  /// 版本附带的外部下载链接（XyeBBS links）
+  links: ExternalLink[];
 }
 
 /// 详情页作者
@@ -1809,11 +1949,31 @@ export interface ProgressSnapshot {
   overall: number;
   active: boolean;
   paused: boolean;
+  /// 分段下载的各连接明细；单连接或非分段任务为空
+  segments: SegmentProgress[];
+  /// 目标磁盘可用空间（字节），0 表示未知
+  disk_free: number;
+  /// 当前全局下载限速（字节/秒），0 表示不限速
+  speed_limit: number;
+}
+
+/// 分段下载的单个连接进度：区间固定，已下载字节与速度实时更新
+export interface SegmentProgress {
+  index: number;
+  start: number;
+  /// 结束字节（含）
+  end: number;
+  /// 该分段已写入的字节数（含续传前已有的部分）
+  done: number;
+  /// 该分段窗口采样算出的瞬时速度（字节/秒）
+  speed: number;
 }
 
 export interface LinkMeta {
   url: string;
   final_url: string;
+  /// 最终下载地址的域名
+  host: string;
   file_name: string;
   size: number;
   content_type: string;
@@ -1821,6 +1981,25 @@ export interface LinkMeta {
   /// 按扩展名给出的初步分类；压缩包要下载后再细判
   kind: string;
   label: string;
+  /// 来源平台标识：modrinth / curseforge / github / bbsmc / xyebbs / netdisk / direct / magnet
+  source: string;
+  source_label: string;
+  /// 项目页解析出的项目信息；普通直链为空
+  project_name: string;
+  project_author: string;
+  project_summary: string;
+  project_icon: string;
+  project_url: string;
+  /// 版本信息（项目页解析才有）
+  version_name: string;
+  game_versions: string[];
+  loaders: string[];
+  /// 1 正式版 / 2 Beta / 3 Alpha / 0 未知
+  release_type: number;
+  file_date: string;
+  dependencies: number;
+  /// 磁力链接 info hash
+  info_hash: string;
 }
 
 export interface LinkResult {
@@ -2012,6 +2191,8 @@ export const api = {
   ) => invoke<number>("schematics_export_materials", { versionId, subdir, name, target }),
   schematicsScene: (versionId: string, subdir: string, name: string) =>
     invoke<SchematicScene>("schematics_scene", { versionId, subdir, name }),
+  schematicsTextures: (versionId: string, names: string[]) =>
+    invoke<BlockTexture[]>("schematics_textures", { versionId, names }),
   schematicsDuplicates: (versionId: string, subdir: string) =>
     invoke<SchematicDuplicateGroup[]>("schematics_duplicates", { versionId, subdir }),
   installProjectionMods: (versionId: string, jobId?: string) =>
@@ -2091,11 +2272,22 @@ export const api = {
       includeLog,
     }),
   updateCheck: (url: string) => invoke<UpdateInfo>("update_check", { url }),
-  updateDownload: (url: string, version: string) =>
-    invoke<string>("update_download", { url, version }),
-  updateInstall: (path: string) => invoke<void>("update_install", { path }),
-  portableUpdateInstall: (path: string) =>
-    invoke<void>("portable_update_install", { path }),
+  updateDownload: (
+    url: string,
+    version: string,
+    sha256?: string | null,
+    jobId?: string | null
+  ) =>
+    invoke<string>("update_download", {
+      url,
+      version,
+      sha256: sha256 ?? null,
+      jobId: jobId ?? null,
+    }),
+  updateInstall: (path: string, sha256?: string | null) =>
+    invoke<void>("update_install", { path, sha256: sha256 ?? null }),
+  portableUpdateInstall: (path: string, sha256?: string | null) =>
+    invoke<void>("portable_update_install", { path, sha256: sha256 ?? null }),
   exportSettings: (path: string) => invoke<void>("export_settings", { path }),
   importSettings: (path: string) => invoke<Config>("import_settings", { path }),
   cleanJunk: () => invoke<JunkReport>("clean_junk"),
@@ -2154,8 +2346,12 @@ export const api = {
     invoke<MmcImportOutcome>("mmc_import", { path, instanceId, instanceName, jobId }),
   modpackDownload: (url: string, fileName: string, jobId?: string) =>
     invoke<string>("modpack_download", { url, fileName, jobId }),
-  linkProbe: (url: string, versionId?: string | null) =>
-    invoke<LinkMeta>("link_probe", { url, versionId: versionId ?? null }),
+  linkProbe: (url: string, versionId?: string | null, forceSmart?: boolean) =>
+    invoke<LinkMeta>("link_probe", {
+      url,
+      versionId: versionId ?? null,
+      forceSmart: forceSmart ?? false,
+    }),
   linkDownload: (
     url: string,
     fileName?: string,
@@ -2249,6 +2445,58 @@ export const api = {
     }),
   modrinthCategories: (kind: string) =>
     invoke<string[]>("modrinth_categories", { kind }),
+  bbsmcSearch: (
+    kind: string,
+    query: string,
+    gameVersion?: string | null,
+    loader?: string | null,
+    index = 0,
+    sortField = 2,
+    category?: string | null
+  ) =>
+    invoke<CfSearchResult>("bbsmc_search", {
+      kind,
+      query,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+      category: category ?? null,
+      index,
+      sortField,
+    }),
+  bbsmcCategories: (kind: string) => invoke<string[]>("bbsmc_categories", { kind }),
+  bbsmcFiles: (projectId: string, gameVersion?: string | null, loader?: string | null) =>
+    invoke<CfFileView[]>("bbsmc_files", {
+      projectId,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+    }),
+  xyebbsSearch: (
+    kind: string,
+    query: string,
+    gameVersion?: string | null,
+    loader?: string | null,
+    index = 0,
+    sortField = 2,
+    category?: string | null
+  ) =>
+    invoke<CfSearchResult>("xyebbs_search", {
+      kind,
+      query,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+      category: category ?? null,
+      index,
+      sortField,
+    }),
+  xyebbsFiles: (resourceId: string, gameVersion?: string | null, loader?: string | null) =>
+    invoke<CfFileView[]>("xyebbs_files", {
+      resourceId,
+      gameVersion: gameVersion ?? null,
+      loader: loader ?? null,
+    }),
+  xyebbsFileLink: (resourceId: string, releaseId: string) =>
+    invoke<string>("xyebbs_file_link", { resourceId, releaseId }),
+  xyebbsTestCredential: () => invoke<boolean>("xyebbs_test_credential"),
   ftbSearch: (
     query: string,
     gameVersion?: string | null,
@@ -2501,6 +2749,42 @@ export const api = {
     invoke<void>("terracotta_join", { room, player }),
   terracottaReset: () => invoke<void>("terracotta_reset"),
   terracottaShutdown: () => invoke<void>("terracotta_shutdown"),
+  sakurafrpTestToken: (token: string) =>
+    invoke<SakuraAccount>("sakurafrp_test_token", { token }),
+  sakurafrpAccount: () => invoke<SakuraAccount>("sakurafrp_account"),
+  sakurafrpNodes: (publicOnly: boolean) =>
+    invoke<SakuraNode[]>("sakurafrp_nodes", { publicOnly }),
+  sakurafrpTunnels: () => invoke<SakuraTunnel[]>("sakurafrp_tunnels"),
+  sakurafrpStart: (
+    nodeId: number | null,
+    localPort: number | null,
+    publicServer: boolean
+  ) =>
+    invoke<SakuraStatus>("sakurafrp_start", {
+      nodeId,
+      localPort,
+      publicServer,
+    }),
+  sakurafrpStatus: () => invoke<SakuraStatus>("sakurafrp_status"),
+  sakurafrpStop: () => invoke<SakuraStatus>("sakurafrp_stop"),
+  sakurafrpDeleteTunnel: (id?: number | null) =>
+    invoke<SakuraStatus>("sakurafrp_delete_tunnel", { id: id ?? null }),
+  sakurafrpDeleteTunnels: (ids: number[]) =>
+    invoke<SakuraTunnel[]>("sakurafrp_delete_tunnels", { ids }),
+  sakurafrpBindTunnel: (id: number | null) =>
+    invoke<SakuraTunnel[]>("sakurafrp_bind_tunnel", { id }),
+  sakurafrpEditTunnel: (
+    id: number,
+    localPort: number,
+    note: string,
+    nodeId: number | null
+  ) =>
+    invoke<SakuraTunnel[]>("sakurafrp_edit_tunnel", {
+      id,
+      localPort,
+      note,
+      nodeId,
+    }),
   rememberServer: (address: string) => invoke<Config>("remember_server", { address }),
   forgetServer: (address: string) => invoke<Config>("forget_server", { address }),
   serverPing: (address: string) => invoke<ServerPingResult>("server_ping", { address }),

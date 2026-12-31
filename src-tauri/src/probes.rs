@@ -61,6 +61,66 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
         "https://mirrors.cernet.edu.cn/bmclapi/net/minecraftforge/forge/maven-metadata.xml",
     ),
     (
+        "fabric_maven",
+        "Fabric Maven 官方",
+        "mojang",
+        "https://maven.fabricmc.net/net/fabricmc/fabric-loader/maven-metadata.xml",
+    ),
+    (
+        "bmclapi_fabric_meta",
+        "BMCLAPI Fabric Meta",
+        "mojang",
+        "https://bmclapi2.bangbang93.com/fabric-meta/v2/versions",
+    ),
+    (
+        "neoforge_maven",
+        "NeoForge Maven 官方",
+        "mojang",
+        "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml",
+    ),
+    (
+        "bmclapi_neoforge_maven",
+        "BMCLAPI NeoForge Maven",
+        "mojang",
+        "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/maven-metadata.xml",
+    ),
+    (
+        "quilt_maven",
+        "Quilt Maven 官方",
+        "mojang",
+        "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-loader/maven-metadata.xml",
+    ),
+    (
+        "bmclapi_quilt_meta",
+        "BMCLAPI Quilt Meta",
+        "mojang",
+        "https://bmclapi2.bangbang93.com/quilt-meta/v3/versions/loader",
+    ),
+    (
+        "mojang_runtime",
+        "Mojang Java 运行时清单",
+        "runtime",
+        "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json",
+    ),
+    (
+        "adoptium",
+        "Eclipse Temurin（Adoptium）",
+        "runtime",
+        "https://api.adoptium.net/v3/info/available_releases",
+    ),
+    (
+        "zulu",
+        "Azul Zulu",
+        "runtime",
+        "https://api.azul.com/metadata/v1/zulu/packages/?os=windows&arch=x64&java_package_type=jdk&archive_type=zip&release_status=ga&availability_types=CA&latest=true&page_size=1",
+    ),
+    (
+        "corretto",
+        "Amazon Corretto",
+        "runtime",
+        "https://corretto.github.io/corretto-downloads/latest_links/indexmap_with_checksum.json",
+    ),
+    (
         "aliyun_maven",
         "阿里云 Maven（Maven Central 镜像）",
         "mirror",
@@ -120,6 +180,30 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
         "mod",
         "https://cursemaven.com/test/238222/2724420",
     ),
+    (
+        "bbsmc_api",
+        "BBSMC API",
+        "community",
+        "https://api.bbsmc.net/v2/search?limit=1",
+    ),
+    (
+        "bbsmc_cdn",
+        "BBSMC 文件 CDN",
+        "community",
+        "https://cdn.bbsmc.net/",
+    ),
+    (
+        "xyebbs_api",
+        "XyeBBS 开发者 API",
+        "community",
+        "https://resource-api.xyeidc.com/api/class_type/tags",
+    ),
+    (
+        "xyebbs_site",
+        "XyeBBS 官网",
+        "community",
+        "https://www.xyebbs.com/",
+    ),
 ];
 
 async fn probe_one(client: &reqwest::Client, source: &(&str, &str, &str, &str)) -> SourceProbe {
@@ -148,7 +232,12 @@ async fn probe_one(client: &reqwest::Client, source: &(&str, &str, &str, &str)) 
     match result {
         Ok(response) => {
             let status = response.status();
-            if status.is_success() {
+            // BBSMC CDN 根路径本身返回 403/404；XyeBBS 开发者 API 未带凭证时返回 401/403/404，
+            // 只要服务有响应就说明节点可达
+            let reachable = status.is_success()
+                || (id == "bbsmc_cdn" && matches!(status.as_u16(), 403 | 404))
+                || (id == "xyebbs_api" && matches!(status.as_u16(), 401 | 403 | 404));
+            if reachable {
                 match response.bytes().await {
                     Ok(body) => {
                         probe.ok = true;
@@ -170,4 +259,22 @@ pub async fn probe_download_sources(state: State<'_, AppState>) -> Result<Vec<So
     let client = state.client.clone();
     let results = join_all(SOURCES.iter().map(|source| probe_one(&client, source))).await;
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCES;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sources_have_unique_ids_and_https_urls() {
+        let mut ids = HashSet::new();
+        for (id, name, group, url) in SOURCES {
+            assert!(ids.insert(*id), "duplicate probe id: {id}");
+            assert!(!name.is_empty(), "{id} has empty name");
+            assert!(!group.is_empty(), "{id} has empty group");
+            assert!(url.starts_with("https://"), "{id} url is not https");
+        }
+        assert!(SOURCES.len() >= 30);
+    }
 }

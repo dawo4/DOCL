@@ -1683,17 +1683,13 @@ pub async fn run(
 
     progress.set_message("正在核对游戏核心与依赖库…");
 
-    // 2) 启动 jar：只有版本自身清单带 client 下载时才补，
-    // 加载器的补丁 jar 由安装器产出，拿原版 jar 顶上会直接崩
+    // 2) 启动 jar：版本自身清单带 client 下载时校验并补回原版客户端。
+    // 加载器子清单通常不写 client 下载，版本 jar 继承自原版或由启动时复制，不算缺失
     let mut tasks: Vec<FileTask> = Vec::new();
     let mut natives: Vec<(PathBuf, Vec<String>)> = Vec::new();
     let jar_dest = version_dir.join(format!("{version_id}.jar"));
     if let Some(dl) = own.downloads.as_ref().and_then(|item| item.client.as_ref()) {
         push_library_task(&mut tasks, &mut natives, jar_dest.clone(), dl, Vec::new(), false);
-    } else if own.inherits_from.is_some() && !jar_dest.exists() {
-        report
-            .issues
-            .push("加载器生成的启动 jar 缺失，请重新安装该加载器版本".into());
     }
 
     // 3) 依赖库：与安装流程一致的判定（规则、native、maven 路径）

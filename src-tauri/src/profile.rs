@@ -72,6 +72,25 @@ pub async fn install_profile(
     // 调用方可能改过版本 id（自定义 profile 安装），目录名与清单必须一致
     written.id = version_id.to_string();
     written.docl = Some(meta.clone());
+    // 补写 PCL 等外部启动器识别版本所需的 clientVersion
+    if written
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        let candidate = if !meta.game_version.trim().is_empty() {
+            meta.game_version.trim().to_string()
+        } else if written.inherits_from.is_none() {
+            install::context_from(version_id, &written, &[]).0
+        } else {
+            String::new()
+        };
+        if install::looks_like_mc_version(&candidate) {
+            written.client_version = Some(candidate);
+        }
+    }
     crate::config::write_atomic(&json_path, &serde_json::to_vec_pretty(&written)?)
         .with_context(|| format!("写入版本清单失败：{}", json_path.display()))?;
 

@@ -179,6 +179,18 @@ pub struct Config {
     pub background_blur: u32,
     pub glass_opacity: u32,
     pub glass_blur: u32,
+    /// 启动台主卡片玻璃模糊覆盖值；None 表示跟随全局 glass_blur
+    #[serde(default)]
+    pub home_glass_blur: Option<u32>,
+    /// 启动台主卡片玻璃不透明度覆盖值（12-95）；None 表示跟随全局 glass_opacity
+    #[serde(default)]
+    pub home_glass_opacity: Option<u32>,
+    /// 组件栏玻璃模糊覆盖值；None 表示跟随全局 glass_blur
+    #[serde(default)]
+    pub widgets_glass_blur: Option<u32>,
+    /// 组件栏玻璃不透明度覆盖值（12-95）；None 表示跟随全局 glass_opacity
+    #[serde(default)]
+    pub widgets_glass_opacity: Option<u32>,
     /// 背景遮罩暗度（0-60）
     pub background_dim: u32,
     /// 版本页「游玩档案」卡片底图，空表示用内置图
@@ -225,6 +237,18 @@ pub struct Config {
     pub high_contrast: bool,
     /// Windows Acrylic：窗口毛玻璃化，透出桌面实时画面
     pub window_vibrancy: bool,
+    /// XyeBBS 开发者 API 凭证：用户在 XyeBBS 账号下自行创建，不内置任何密钥
+    #[serde(default)]
+    pub xyebbs_api_key: String,
+    /// XyeBBS 开发者 API 密钥；落盘使用 DPAPI 加密
+    #[serde(default)]
+    pub xyebbs_api_secret: String,
+    /// SakuraFrp 访问密钥；由用户在管理面板复制，落盘使用 DPAPI 加密
+    #[serde(default)]
+    pub sakurafrp_token: String,
+    /// DOCL 创建并复用的 SakuraFrp 隧道 ID；非敏感信息
+    #[serde(default)]
+    pub sakurafrp_tunnel_id: Option<u64>,
     /// 低内存模式：降低 WebView2 缓存与 JS 堆上限，并关闭毛玻璃/动效（重启后生效）
     pub low_memory: bool,
     /// 从 MC 百科补全模组中文名（会访问 search.mcmod.cn，已做节流与缓存）
@@ -299,7 +323,7 @@ fn default_translate_priority() -> String {
 }
 
 fn default_link_segments() -> u32 {
-    4
+    8
 }
 
 fn default_home_widgets() -> Vec<String> {
@@ -357,7 +381,7 @@ impl Default for Config {
             speed_limit: 0,
             link_download_dir: String::new(),
             link_smart_detect: false,
-            link_segments: 4,
+            link_segments: 8,
             link_max_size_mb: 0,
             link_domain_blacklist: String::new(),
             bt_enabled: false,
@@ -376,6 +400,10 @@ impl Default for Config {
             background_blur: 4,
             glass_opacity: 62,
             glass_blur: 18,
+            home_glass_blur: None,
+            home_glass_opacity: None,
+            widgets_glass_blur: None,
+            widgets_glass_opacity: None,
             background_dim: 0,
             profile_hero_image: None,
             profile_card_image: None,
@@ -394,6 +422,10 @@ impl Default for Config {
             high_contrast: false,
             // 便携版默认透出桌面：配合外带场景的玻璃质感；安装版保持实心
             window_vibrancy: is_portable(),
+            xyebbs_api_key: String::new(),
+            xyebbs_api_secret: String::new(),
+            sakurafrp_token: String::new(),
+            sakurafrp_tunnel_id: None,
             low_memory: false,
             mcmod_names: true,
             translate_detail: true,
@@ -579,6 +611,8 @@ pub(crate) fn encrypt_secrets(cfg: &mut Config) -> Result<()> {
     cfg.translate_tencent_secret_key = protect_secret(&cfg.translate_tencent_secret_key)?;
     cfg.translate_xunfei_api_key = protect_secret(&cfg.translate_xunfei_api_key)?;
     cfg.translate_xunfei_api_secret = protect_secret(&cfg.translate_xunfei_api_secret)?;
+    cfg.xyebbs_api_secret = protect_secret(&cfg.xyebbs_api_secret)?;
+    cfg.sakurafrp_token = protect_secret(&cfg.sakurafrp_token)?;
     for provider in &mut cfg.ai_providers {
         provider.api_key = protect_secret(&provider.api_key)?;
     }
@@ -591,6 +625,8 @@ pub(crate) fn decrypt_secrets(cfg: &mut Config) {
     cfg.translate_tencent_secret_key = unprotect_secret(&cfg.translate_tencent_secret_key);
     cfg.translate_xunfei_api_key = unprotect_secret(&cfg.translate_xunfei_api_key);
     cfg.translate_xunfei_api_secret = unprotect_secret(&cfg.translate_xunfei_api_secret);
+    cfg.xyebbs_api_secret = unprotect_secret(&cfg.xyebbs_api_secret);
+    cfg.sakurafrp_token = unprotect_secret(&cfg.sakurafrp_token);
     for provider in &mut cfg.ai_providers {
         provider.api_key = unprotect_secret(&provider.api_key);
     }
@@ -669,6 +705,22 @@ impl Config {
         self.ui_scale = self.ui_scale.clamp(80, 140);
         self.wood_grain = self.wood_grain.min(100);
         self.shadow_strength = self.shadow_strength.min(100);
+        // 启动台 / 组件栏的独立玻璃参数与全局滑块保持同一范围
+        if let Some(value) = self.home_glass_blur {
+            self.home_glass_blur = Some(value.min(24));
+        }
+        if let Some(value) = self.home_glass_opacity {
+            self.home_glass_opacity = Some(value.clamp(12, 95));
+        }
+        if let Some(value) = self.widgets_glass_blur {
+            self.widgets_glass_blur = Some(value.min(24));
+        }
+        if let Some(value) = self.widgets_glass_opacity {
+            self.widgets_glass_opacity = Some(value.clamp(12, 95));
+        }
+        self.xyebbs_api_key = self.xyebbs_api_key.trim().to_string();
+        self.xyebbs_api_secret = self.xyebbs_api_secret.trim().to_string();
+        self.sakurafrp_token = self.sakurafrp_token.trim().to_string();
         // 「组件栏」管理小组件已下线，旧配置里残留的条目一并清理
         self.home_widgets.retain(|id| id != "manage");
         self.home_widget_layout.retain(|item| item.id != "manage");
@@ -957,6 +1009,7 @@ mod tests {
         cfg.translate_tencent_secret_key = "tencent-secret".into();
         cfg.translate_xunfei_api_key = "xunfei-key".into();
         cfg.translate_xunfei_api_secret = "xunfei-secret".into();
+        cfg.sakurafrp_token = "sakura-token-123".into();
         cfg.ai_providers = vec![AiProviderConfig {
             id: "deepseek".into(),
             api_key: "sk-provider".into(),
@@ -971,6 +1024,8 @@ mod tests {
             assert!(cfg.translate_tencent_secret_key.starts_with(SECRET_PREFIX));
             assert!(cfg.translate_xunfei_api_key.starts_with(SECRET_PREFIX));
             assert!(cfg.translate_xunfei_api_secret.starts_with(SECRET_PREFIX));
+            assert!(cfg.sakurafrp_token.starts_with(SECRET_PREFIX));
+            assert!(!cfg.sakurafrp_token.contains("sakura-token-123"));
             assert!(!cfg.translate_api_key.contains("legacy-key"));
             assert!(!cfg.ai_providers[0].api_key.contains("sk-provider"));
         }
@@ -980,6 +1035,7 @@ mod tests {
         assert_eq!(cfg.translate_tencent_secret_key, "tencent-secret");
         assert_eq!(cfg.translate_xunfei_api_key, "xunfei-key");
         assert_eq!(cfg.translate_xunfei_api_secret, "xunfei-secret");
+        assert_eq!(cfg.sakurafrp_token, "sakura-token-123");
         assert_eq!(cfg.ai_providers[0].api_key, "sk-provider");
     }
 

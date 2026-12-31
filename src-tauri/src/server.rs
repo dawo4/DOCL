@@ -2290,28 +2290,39 @@ fn infer_from_mods(dir: &Path) -> (String, String, String) {
                 }
             }
         }
-        if let Ok(mut entry) = zip.by_name("META-INF/mods.toml") {
+        for toml_name in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+            let Ok(mut entry) = zip.by_name(toml_name) else {
+                continue;
+            };
             let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
-                if loader.is_empty() {
+            if entry.read_to_string(&mut text).is_err() {
+                continue;
+            }
+            let neoforge_toml = toml_name.ends_with("neoforge.mods.toml")
+                || toml_has_dependency(&text, "neoforge");
+            if neoforge_toml {
+                // 带 neoforge.mods.toml 或依赖 neoforge 的 jar 就是 NeoForge Mod
+                // （1.20.1 / 1.20.4 的 NeoForge Mod 仍用 mods.toml），modLoader 写 javafml 也不能判成 Forge
+                loader = "neoforge".into();
+            } else if loader.is_empty() {
+                loader = "forge".into();
+            }
+            if game_version.is_empty() {
+                if let Some(value) = toml_dependency_version(&text, "minecraft") {
+                    game_version = value;
+                }
+            }
+            if loader_version.is_empty() {
+                if let Some(value) = toml_value_of(&text, "loaderVersion") {
+                    loader_version = first_version_number(&value).unwrap_or_default();
+                }
+            }
+            if let Some(value) = toml_value_of(&text, "modLoader") {
+                if neoforge_toml || value.to_lowercase().contains("neoforge") {
+                    loader = "neoforge".into();
+                } else if value.eq_ignore_ascii_case("javafml") && loader != "neoforge" {
+                    // 已识别出 NeoForge 时不要被后续仅含 mods.toml 的 Mod 改回 Forge
                     loader = "forge".into();
-                }
-                if game_version.is_empty() {
-                    if let Some(value) = toml_dependency_version(&text, "minecraft") {
-                        game_version = value;
-                    }
-                }
-                if loader_version.is_empty() {
-                    if let Some(value) = toml_value_of(&text, "loaderVersion") {
-                        loader_version = first_version_number(&value).unwrap_or_default();
-                    }
-                }
-                if let Some(value) = toml_value_of(&text, "modLoader") {
-                    if value.eq_ignore_ascii_case("javafml") {
-                        loader = "forge".into();
-                    } else if value.to_lowercase().contains("neoforge") {
-                        loader = "neoforge".into();
-                    }
                 }
             }
         }
@@ -2378,14 +2389,18 @@ fn first_version_number(text: &str) -> Option<String> {
     None
 }
 
-/// 读 toml 里某个 key 的字符串值（不处理多行）。
+/// 读 toml 里某个 key 的字符串值（去掉行内注释，不处理多行）。
 fn toml_value_of(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with(key) {
+        let cleaned = crate::moddeps::strip_toml_comment(line);
+        let trimmed = cleaned.trim();
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        if !rest.starts_with(|ch: char| ch.is_whitespace() || ch == '=') {
             continue;
         }
-        let value = trimmed[key.len()..].trim_start();
+        let value = rest.trim_start();
         let Some(value) = value.strip_prefix('=') else {
             continue;
         };
@@ -2398,6 +2413,13 @@ fn toml_value_of(text: &str, key: &str) -> Option<String> {
 }
 
 /// 在 `[[dependencies.xxx]]` 段里找指定 modId 的 versionRange。
+/// 依赖列表里是否声明了指定 modId（不要求带 versionRange）
+fn toml_has_dependency(text: &str, mod_id: &str) -> bool {
+    let needle = format!("\"{mod_id}\"");
+    text.lines()
+        .any(|line| line.contains("modId") && line.contains(&needle))
+}
+
 fn toml_dependency_version(text: &str, mod_id: &str) -> Option<String> {
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
@@ -4145,6 +4167,66 @@ mod tests {
         let (game, loader, _) = infer_from_mods(&dir);
         assert_eq!(game, "1.12.2");
         assert_eq!(loader, "forge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// NeoForge 1.20.1 的 Mod 仍用 mods.toml + modLoader="javafml"，靠依赖 neoforge 区分；
+    /// 新版则直接带 neoforge.mods.toml
+    #[test]
+    fn infers_neoforge_from_mod_metadata() {
+        let dir = std::env::temp_dir().join(format!("docl-neoforge-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        {
+            let file = std::fs::File::create(dir.join("mods/neoforge-early.jar")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/mods.toml", options).unwrap();
+            zip.write_all(
+                br#"modLoader="javafml"
+loaderVersion="[1,)"
+[[mods]]
+modId="early"
+version="1.0"
+[[dependencies.early]]
+modId="minecraft"
+versionRange="[1.20.1,1.20.2)"
+[[dependencies.early]]
+modId="neoforge"
+versionRange="[47,)"
+"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let (game, loader, _) = infer_from_mods(&dir);
+        assert_eq!(game, "1.20.1");
+        assert_eq!(loader, "neoforge");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        {
+            let file = std::fs::File::create(dir.join("mods/neoforge-new.jar")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("META-INF/neoforge.mods.toml", options).unwrap();
+            zip.write_all(
+                br#"modLoader="javafml"
+loaderVersion="[4,)"
+[[mods]]
+modId="newer"
+version="1.0"
+[[dependencies.newer]]
+modId="minecraft"
+versionRange="[1.21.1,1.22)"
+"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let (game, loader, _) = infer_from_mods(&dir);
+        assert_eq!(game, "1.21.1");
+        assert_eq!(loader, "neoforge");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

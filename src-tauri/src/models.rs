@@ -72,6 +72,11 @@ pub struct VersionDetail {
     // 自包含清单不能留 "inheritsFrom": null，启动器与外部工具都会把它当成继承
     #[serde(rename = "inheritsFrom", skip_serializing_if = "Option::is_none")]
     pub inherits_from: Option<String>,
+    /// 保留原始发布时间，PCL 等外部启动器用它排序与识别老版本
+    #[serde(rename = "releaseTime", default, skip_serializing_if = "Option::is_none")]
+    pub release_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
     #[serde(rename = "_docl", default, skip_serializing_if = "Option::is_none")]
     pub docl: Option<DoclMeta>,
 }

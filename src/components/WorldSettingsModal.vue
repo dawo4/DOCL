@@ -171,7 +171,7 @@ onMounted(load);
     </div>
 
     <div v-else-if="!settings" class="world-error">
-      <AppIcon name="alert" :size="16" />
+      <AppIcon name="error" :size="16" />
       <span>{{ error || "读取世界设置失败" }}</span>
       <WoodButton variant="ghost" size="sm" @click="load">重试</WoodButton>
     </div>

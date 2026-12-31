@@ -6,6 +6,7 @@ export type HomeWidgetId =
   | "account"
   | "notes"
   | "terracotta"
+  | "sakura"
   | "servers"
   | "playtime"
   | "favorites"
@@ -72,6 +73,14 @@ export const HOME_WIDGETS: HomeWidgetDefinition[] = [
     // 内置创建 / 加入房间表单，需要纵向空间，不提供过扁的 square / wide
     allowedSizes: ["tall", "large"],
     component: defineAsyncComponent(() => import("./components/home/TerracottaWidget.vue")),
+  },
+  {
+    id: "sakura",
+    name: "樱花联机",
+    description: "查看樱花联机状态，快速开始 / 停止并复制公网地址",
+    defaultSize: "tall",
+    allowedSizes: ["square", "tall", "large"],
+    component: defineAsyncComponent(() => import("./components/home/SakuraWidget.vue")),
   },
   {
     id: "servers",

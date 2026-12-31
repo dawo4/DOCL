@@ -251,7 +251,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
               </span>
             </button>
             <div class="cover__quick">
-              <IconButton icon="folder" label="打开游戏目录" variant="soft" :size="36" @click="openGameDir" />
+              <IconButton icon="folder-open" label="打开游戏目录" variant="soft" :size="36" @click="openGameDir" />
               <IconButton icon="layers" label="版本管理" variant="soft" :size="36" @click="store.page = 'versions'" />
               <IconButton icon="download" label="下载中心" variant="soft" :size="36" @click="store.page = 'download'" />
               <IconButton icon="settings" label="设置" variant="soft" :size="36" @click="store.page = 'settings'" />
@@ -345,25 +345,25 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   gap: var(--space-4);
   min-height: 0;
   padding: var(--space-6);
-  /* 半透明毛玻璃主卡：沿用主题的玻璃色、模糊与透明度 */
+  /* 半透明毛玻璃主卡：沿用主题玻璃色，模糊与透明度支持在设置里单独覆盖 */
   border: 1px solid color-mix(in srgb, var(--frame) 42%, rgba(var(--glass-rgb), 0.55));
   border-radius: var(--radius);
   background: linear-gradient(
     155deg,
-    rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) + 0.12)),
-    rgba(var(--glass-rgb), var(--glass-alpha, 0.62)) 55%,
-    rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) - 0.04))
+    rgba(var(--glass-rgb), calc(var(--home-glass-alpha, 0.62) + 0.12)),
+    rgba(var(--glass-rgb), var(--home-glass-alpha, 0.62)) 55%,
+    rgba(var(--glass-rgb), calc(var(--home-glass-alpha, 0.62) - 0.04))
   );
-  backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.25);
-  -webkit-backdrop-filter: blur(var(--glass-blur, 18px)) saturate(1.25);
+  backdrop-filter: blur(var(--home-glass-blur, 18px)) saturate(1.25);
+  -webkit-backdrop-filter: blur(var(--home-glass-blur, 18px)) saturate(1.25);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.5),
     inset 0 0 0 1px rgba(255, 255, 255, 0.12),
     0 18px 42px rgba(36, 24, 12, 0.24);
   overflow: hidden;
   /* 卡片内控件沿用同一组玻璃参数，随磨砂透明度一起变化 */
-  --cover-control-bg: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.72));
-  --cover-control-hover: rgba(var(--glass-rgb), calc(var(--glass-alpha, 0.62) * 0.92));
+  --cover-control-bg: rgba(var(--glass-rgb), calc(var(--home-glass-alpha, 0.62) * 0.72));
+  --cover-control-hover: rgba(var(--glass-rgb), calc(var(--home-glass-alpha, 0.62) * 0.92));
   --cover-control-border: color-mix(in srgb, var(--line) 70%, rgba(var(--glass-rgb), 0.45));
 }
 

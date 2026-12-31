@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { api, type DroppedItem, type MmcPreview, type PackPreview } from "../api";
 import { loaderLabel } from "../utils";
 import AppIcon from "./AppIcon.vue";
+import type { IconName } from "../icons";
 import WoodButton from "./WoodButton.vue";
 import WoodModal from "./WoodModal.vue";
 import WoodInput from "./WoodInput.vue";
@@ -22,12 +23,12 @@ import {
 const props = defineProps<{ items: DroppedItem[] }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "done"): void }>();
 
-const ICONS: Record<string, string> = {
+const ICONS: Record<string, IconName> = {
   mods: "grid",
-  resourcepacks: "image",
-  shaderpacks: "sun",
+  resourcepacks: "resourcepack",
+  shaderpacks: "shader",
   datapacks: "database",
-  saves: "cube",
+  saves: "world",
   schematics: "layers",
   modpack: "package",
   mmcinstance: "package",

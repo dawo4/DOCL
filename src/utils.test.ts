@@ -11,6 +11,7 @@ import {
   loaderLabel,
   matchVersionFilter,
   pageItems,
+  parseLanPortFromLog,
   sortGameVersionsNewestFirst,
 } from "./utils";
 
@@ -63,6 +64,20 @@ describe("formatDuration", () => {
 
   it("超过一分钟拆成分与秒", () => {
     expect(formatDuration(65000)).toBe("1 分 5 秒");
+  });
+});
+
+describe("parseLanPortFromLog", () => {
+  it("解析简中与英文局域网提示", () => {
+    expect(parseLanPortFromLog("[CHAT] 本地游戏已在端口 61259 上开启")).toBe(61259);
+    expect(parseLanPortFromLog("Local game hosted on port 54321")).toBe(54321);
+    expect(parseLanPortFromLog("Started on port 25566")).toBe(25566);
+  });
+
+  it("忽略无关日志与越界端口", () => {
+    expect(parseLanPortFromLog("Joined world")).toBeNull();
+    expect(parseLanPortFromLog("本地游戏已在端口 70000 上开启")).toBeNull();
+    expect(parseLanPortFromLog("Local game hosted on port 0")).toBeNull();
   });
 });
 

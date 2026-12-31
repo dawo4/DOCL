@@ -15,7 +15,9 @@ import {
   openExternal,
   type CfFileView,
   type CfProject,
+  type CfSearchResult,
   type DetailVersion,
+  type ExternalLink,
   type InstanceContext,
   type PackPreview,
   type ProjectDetail,
@@ -28,9 +30,11 @@ import PaginationBar from "../components/PaginationBar.vue";
 import ProxyImage from "../components/ProxyImage.vue";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
+import WoodModal from "../components/WoodModal.vue";
 import WoodSelect from "../components/WoodSelect.vue";
 import WoodToggle from "../components/WoodToggle.vue";
 import {
+  downloadLink,
   downloadModpack,
   importFtbModpack,
   importModpack,
@@ -41,6 +45,7 @@ import {
   notify,
   refreshFavorites,
   refreshVersions,
+  saveConfig,
   store,
   toggleFavorite,
 } from "../store";
@@ -62,7 +67,7 @@ const RichContent = defineAsyncComponent(
 
 const preset = store.communityContext;
 
-type SourceKey = "curseforge" | "modrinth" | "ftb";
+type SourceKey = "curseforge" | "modrinth" | "ftb" | "bbsmc" | "xyebbs";
 
 interface Bucket {
   items: CfProject[];
@@ -89,6 +94,7 @@ const CLASS_LABELS: Record<string, string> = {
   modpacks: "整合包",
   datapacks: "数据包",
   worlds: "地图",
+  languages: "汉化",
 };
 
 const CLASS_IDS: Record<string, number> = {
@@ -273,30 +279,139 @@ function zhCategory(name: string) {
   return CATEGORY_ZH[name.toLowerCase()] ?? name;
 }
 
-/// 地图只有 CurseForge 收录，Modrinth 没有对应类型；FTB 只有整合包
-const sourceOptions = computed(() => {
-  if (props.kind === "worlds") return [{ value: "curseforge", label: "CurseForge" }];
-  const options = [
-    { value: "all", label: "全部来源" },
+/// 社区资源来源：CurseForge / Modrinth / BBSMC 为免凭证站内来源，
+/// FTB 只有整合包，XyeBBS 需要用户自行填写开发者凭证（未配置时显示引导与跳转）
+/// 当前分类真正可用的来源：不同站点收录的类型不同，不显示点了会报错的来源
+const sourceOptions = computed<{ value: SourceKey; label: string }[]>(() => {
+  if (props.kind === "languages") {
+    return [
+      { value: "bbsmc", label: "BBSMC" },
+      { value: "xyebbs", label: "XyeBBS" },
+    ];
+  }
+  const options: { value: SourceKey; label: string }[] = [
     { value: "curseforge", label: "CurseForge" },
-    { value: "modrinth", label: "Modrinth" },
   ];
+  // Modrinth 没有地图类型；BBSMC 没有数据包类型（搜索 datapack 会错误返回 mod）
+  if (props.kind !== "worlds") options.push({ value: "modrinth", label: "Modrinth" });
+  if (props.kind !== "datapacks") options.push({ value: "bbsmc", label: "BBSMC" });
   if (props.kind === "modpacks") options.push({ value: "ftb", label: "FTB" });
+  options.push({ value: "xyebbs", label: "XyeBBS" });
   return options;
 });
+
+/// 默认只选两个最快的来源，避免一进页面就并发请求全部站点；其余来源由用户按需勾选
+function defaultSources(): SourceKey[] {
+  if (props.kind === "languages") return ["bbsmc"];
+  if (props.kind === "worlds") return ["curseforge"];
+  return ["curseforge", "modrinth"];
+}
+
+const hasXyebbsOption = computed(() =>
+  sourceOptions.value.some((item) => item.value === "xyebbs")
+);
+
+/// XyeBBS 凭证由用户在设置里自行填写；未配置时只做浏览器跳转
+const xyebbsConfigured = computed(
+  () =>
+    !!store.config?.xyebbs_api_key?.trim() &&
+    !!store.config?.xyebbs_api_secret?.trim()
+);
 
 function emptyBuckets(): Record<SourceKey, Bucket> {
   return {
     curseforge: { items: [], total: 0, next: 0, done: false },
     modrinth: { items: [], total: 0, next: 0, done: false },
     ftb: { items: [], total: 0, next: 0, done: false },
+    bbsmc: { items: [], total: 0, next: 0, done: false },
+    xyebbs: { items: [], total: 0, next: 0, done: false },
   };
 }
 
 const instanceId = ref<string>("");
 const context = ref<InstanceContext | null>(null);
 const query = ref("");
-const source = ref<"all" | SourceKey>("all");
+/// 多选来源按分类保存到本地，切页面/跳转回来仍保持上次选择
+const SOURCES_STORAGE_KEY = "docl.communitySources";
+
+function readSavedSources(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(SOURCES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, string[]> = {};
+    for (const [kind, value] of Object.entries(parsed)) {
+      if (Array.isArray(value)) {
+        result[kind] = value.filter((item): item is string => typeof item === "string");
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedSources(kind: string): SourceKey[] {
+  const saved = readSavedSources()[kind];
+  if (Array.isArray(saved) && saved.length) {
+    const allowed = new Set(sourceOptions.value.map((item) => item.value));
+    const filtered = saved.filter((item): item is SourceKey => allowed.has(item as SourceKey));
+    if (filtered.length) return filtered;
+  }
+  return defaultSources();
+}
+
+function saveSources(kind: string, list: SourceKey[]) {
+  try {
+    const saved = readSavedSources();
+    saved[kind] = list;
+    localStorage.setItem(SOURCES_STORAGE_KEY, JSON.stringify(saved));
+  } catch {
+    // 本地存储不可用时忽略，不影响本次浏览
+  }
+}
+
+/// 多选来源：可同时勾选多个站点，结果合并排序
+const selectedSources = ref<SourceKey[]>(loadSavedSources(props.kind));
+
+/// 仅选中一个来源时才启用类型筛选（不同站点分类体系不通用）
+const singleSource = computed<SourceKey | null>(() =>
+  selectedSources.value.length === 1 ? selectedSources.value[0] : null
+);
+
+function isSourceSelected(key: SourceKey) {
+  return selectedSources.value.includes(key);
+}
+
+function toggleSource(key: SourceKey) {
+  const next = selectedSources.value.includes(key)
+    ? selectedSources.value.filter((item) => item !== key)
+    : [...selectedSources.value, key];
+  // 至少保留一个来源，避免空选后没有任何结果
+  if (!next.length) return;
+  selectedSources.value = next;
+  saveSources(props.kind, next);
+  category.value = "";
+  void loadCategories();
+  void search(true);
+}
+
+function selectAllSources() {
+  selectedSources.value = sourceOptions.value.map((item) => item.value);
+  saveSources(props.kind, selectedSources.value);
+  category.value = "";
+  void loadCategories();
+  void search(true);
+}
+
+function resetSources() {
+  selectedSources.value = defaultSources();
+  saveSources(props.kind, selectedSources.value);
+  category.value = "";
+  void loadCategories();
+  void search(true);
+}
 const versionMode = ref("all");
 const sortField = ref("2");
 const category = ref("");
@@ -309,6 +424,7 @@ let scrollContainer: HTMLElement | null = null;
 const versions = ref<string[]>([]);
 const cfCategories = ref<{ id: number; name: string }[]>([]);
 const mrCategories = ref<string[]>([]);
+const bbsmcCategories = ref<string[]>([]);
 const buckets = ref<Record<SourceKey, Bucket>>(emptyBuckets());
 const loading = ref(false);
 const error = ref("");
@@ -407,7 +523,11 @@ const projectLinks = computed(() => {
           ? "转到 Modrinth"
           : project.source === "ftb"
             ? "转到 FTB 官网"
-            : "转到 CurseForge",
+            : project.source === "bbsmc"
+              ? "转到 BBSMC"
+              : project.source === "xyebbs"
+                ? "转到 XyeBBS"
+                : "转到 CurseForge",
       url: project.website_url,
     });
   }
@@ -853,34 +973,45 @@ const sortOptions = [
   { value: "6", label: "总下载量" },
 ];
 const typeOptions = computed(() => {
-  if (source.value === "curseforge") {
+  if (singleSource.value === "curseforge") {
     return cfCategories.value.map((item) => ({
       value: String(item.id),
       label: zhCategory(item.name),
     }));
   }
-  if (source.value === "modrinth") {
+  if (singleSource.value === "modrinth") {
     return mrCategories.value.map((name) => ({
       value: name,
       label: zhCategory(name),
     }));
   }
+  if (singleSource.value === "bbsmc") {
+    return bbsmcCategories.value.map((name) => ({
+      value: name,
+      label: name,
+    }));
+  }
   return [];
 });
-/// 两个来源的分类体系不同，聚合浏览时不提供类型筛选；FTB 也没有分类接口
+/// 不同来源分类体系不同：多选来源时不提供类型筛选；FTB / XyeBBS 暂不支持类型筛选
 const typeDisabled = computed(
   () =>
-    source.value === "all" ||
-    source.value === "ftb" ||
+    selectedSources.value.length !== 1 ||
+    singleSource.value === "ftb" ||
+    singleSource.value === "xyebbs" ||
     typeOptions.value.length === 0
 );
 const typeSelectOptions = computed(() => [
   {
     value: "",
     label: typeDisabled.value
-      ? source.value === "ftb"
-        ? "FTB 暂不支持类型筛选"
-        : "选择来源后可筛选"
+      ? selectedSources.value.length !== 1
+        ? "单选来源后可筛选"
+        : singleSource.value === "ftb"
+          ? "FTB 暂不支持类型筛选"
+          : singleSource.value === "xyebbs"
+            ? "XyeBBS 暂不支持类型筛选"
+            : "该来源暂无可筛选类型"
       : "全部类型",
   },
   ...typeOptions.value,
@@ -929,8 +1060,13 @@ function pickLoader(value: string) {
   void search(true);
 }
 
+/// 实际发起请求的来源：过滤掉当前分类不支持或未配置凭证的 XyeBBS
 const activeSources = computed<SourceKey[]>(() =>
-  source.value === "all" ? ["curseforge", "modrinth"] : [source.value]
+  selectedSources.value.filter((key) => {
+    if (!sourceOptions.value.some((option) => option.value === key)) return false;
+    if (key === "xyebbs" && !xyebbsConfigured.value) return false;
+    return true;
+  })
 );
 const items = computed(() => {
   const list = activeSources.value.flatMap((key) => buckets.value[key].items);
@@ -986,8 +1122,17 @@ onBeforeUnmount(() => {
 
 onMounted(async () => {
   void refreshFavorites();
-  // 地图只有 CurseForge 收录，直接锁定来源
-  if (props.kind === "worlds") source.value = "curseforge";
+  selectedSources.value = loadSavedSources(props.kind);
+  // 从收藏/详情带进来的项目如果来自其他来源，自动把它勾选上
+  if (preset?.project) {
+    const sourceKey = preset.project.source as SourceKey;
+    if (
+      sourceOptions.value.some((option) => option.value === sourceKey) &&
+      !selectedSources.value.includes(sourceKey)
+    ) {
+      selectedSources.value = [...selectedSources.value, sourceKey];
+    }
+  }
   const fromPreset =
     preset?.instanceId &&
     store.installed.some((v) => v.id === preset.instanceId)
@@ -1005,17 +1150,24 @@ onMounted(async () => {
   if (preset?.query) query.value = preset.query;
   loadVersions();
   void loadCategories();
-  await loadContext();
-  await search(true);
-  // 版本 tab 需要与官方版本表求交集，确保 manifest 已加载
-  if (!store.versions.length) void refreshVersions();
   if (preset?.project) {
+    // 从收藏 / 外部入口进来：直接展开详情，不等待「加载全部资源」的列表搜索；
+    // 列表在后台加载，关闭详情后即可看到。
+    void loadContext();
     openProject(preset.project);
-  } else if (preset?.projectId) {
-    const hit =
-      items.value.find((project) => project.id === preset.projectId) ??
-      items.value[0];
-    if (hit) openProject(hit);
+    void search(true);
+    if (!store.versions.length) void refreshVersions();
+  } else {
+    await loadContext();
+    await search(true);
+    // 版本 tab 需要与官方版本表求交集，确保 manifest 已加载
+    if (!store.versions.length) void refreshVersions();
+    if (preset?.projectId) {
+      const hit =
+        items.value.find((project) => project.id === preset.projectId) ??
+        items.value[0];
+      if (hit) openProject(hit);
+    }
   }
   store.communityContext = null;
 });
@@ -1035,8 +1187,7 @@ watch(
     resetDetail();
     category.value = "";
     currentPage.value = 1;
-    if (props.kind === "worlds") source.value = "curseforge";
-    if (props.kind !== "modpacks" && source.value === "ftb") source.value = "all";
+    selectedSources.value = loadSavedSources(props.kind);
     void loadCategories();
     await search(true);
   }
@@ -1055,15 +1206,15 @@ async function loadVersions() {
   }
 }
 
-/// 类型下拉数据：CurseForge 按 classId 拉分类，Modrinth 拉官方标签
+/// 类型下拉数据：只有单选来源时才加载该来源的分类标签
 async function loadCategories() {
-  if (source.value === "ftb") {
-    cfCategories.value = [];
-    mrCategories.value = [];
-    return;
-  }
+  cfCategories.value = [];
+  mrCategories.value = [];
+  bbsmcCategories.value = [];
+  const only = singleSource.value;
+  if (!only || only === "ftb" || only === "xyebbs") return;
   const tasks: Promise<void>[] = [];
-  if (source.value !== "modrinth") {
+  if (only === "curseforge") {
     const classId = CLASS_IDS[props.kind] ?? 6;
     tasks.push(
       api
@@ -1075,8 +1226,7 @@ async function loadCategories() {
           cfCategories.value = [];
         })
     );
-  }
-  if (source.value !== "curseforge") {
+  } else if (only === "modrinth") {
     tasks.push(
       api
         .modrinthCategories(props.kind)
@@ -1085,6 +1235,17 @@ async function loadCategories() {
         })
         .catch(() => {
           mrCategories.value = [];
+        })
+    );
+  } else if (only === "bbsmc") {
+    tasks.push(
+      api
+        .bbsmcCategories(props.kind)
+        .then((list) => {
+          bbsmcCategories.value = list;
+        })
+        .catch(() => {
+          bbsmcCategories.value = [];
         })
     );
   }
@@ -1168,6 +1329,8 @@ async function loadChineseNames(list: CfProject[]) {
   for (const project of list) {
     const key = `${project.source}-${project.id}`;
     if (mcNames.value[key] || queued.has(key)) continue;
+    // BBSMC / XyeBBS 本身就是中文站，不再走 MC 百科查询
+    if (project.source === "bbsmc" || project.source === "xyebbs") continue;
     // 源站本身就写中文的不用查
     if (/[\u4e00-\u9fff]/.test(project.name)) continue;
     queued.add(key);
@@ -1187,39 +1350,64 @@ async function loadChineseNames(list: CfProject[]) {
 async function fetchBucket(key: SourceKey, offset: number, token: number, force = false) {
   const version = queryGameVersion.value;
   const selected = category.value;
+  const only = singleSource.value;
   const cfCategory =
-    source.value === "curseforge" && selected ? Number(selected) : null;
+    only === "curseforge" && selected ? Number(selected) : null;
   const mrCategory =
-    source.value === "modrinth" && selected ? selected : null;
-  const result =
-    key === "curseforge"
-      ? await api.cfSearch(
-          CLASS_IDS[props.kind] ?? 6,
-          query.value,
-          version,
-          searchLoader.value,
-          offset,
-          Number(sortField.value),
-          cfCategory
-        )
-      : key === "modrinth"
-        ? await api.modrinthSearch(
-            props.kind,
-            query.value,
-            version,
-            searchLoader.value,
-            offset,
-            Number(sortField.value),
-            mrCategory
-          )
-        : await api.ftbSearch(
-            query.value,
-            version,
-            searchLoader.value,
-            offset,
-            Number(sortField.value),
-            force
-          );
+    only === "modrinth" && selected ? selected : null;
+  const bbsmcCategory =
+    only === "bbsmc" && selected ? selected : null;
+  let result: CfSearchResult;
+  if (key === "curseforge") {
+    result = await api.cfSearch(
+      CLASS_IDS[props.kind] ?? 6,
+      query.value,
+      version,
+      searchLoader.value,
+      offset,
+      Number(sortField.value),
+      cfCategory
+    );
+  } else if (key === "modrinth") {
+    result = await api.modrinthSearch(
+      props.kind,
+      query.value,
+      version,
+      searchLoader.value,
+      offset,
+      Number(sortField.value),
+      mrCategory
+    );
+  } else if (key === "bbsmc") {
+    result = await api.bbsmcSearch(
+      props.kind,
+      query.value,
+      version,
+      searchLoader.value,
+      offset,
+      Number(sortField.value),
+      bbsmcCategory
+    );
+  } else if (key === "xyebbs") {
+    result = await api.xyebbsSearch(
+      props.kind,
+      query.value,
+      version,
+      searchLoader.value,
+      offset,
+      Number(sortField.value),
+      null
+    );
+  } else {
+    result = await api.ftbSearch(
+      query.value,
+      version,
+      searchLoader.value,
+      offset,
+      Number(sortField.value),
+      force
+    );
+  }
   if (token !== searchToken) return;
   buckets.value = {
     ...buckets.value,
@@ -1255,20 +1443,11 @@ async function loadTranslations(list: CfProject[]) {
 
 function resetSearch() {
   query.value = "";
-  source.value = props.kind === "worlds" ? "curseforge" : "all";
+  // 来源选择由用户手动勾选并自动保存，重置条件时不覆盖
   versionMode.value = instanceId.value ? "instance" : "all";
   sortField.value = "2";
   category.value = "";
   loaderFilter.value = filterableLoader.value;
-  void search(true);
-}
-
-function switchSource(value: string) {
-  const next = value as "all" | SourceKey;
-  if (source.value === next) return;
-  source.value = next;
-  // 分类 id 在两个来源之间互不通用，切来源时重置
-  category.value = "";
   void loadCategories();
   void search(true);
 }
@@ -1343,42 +1522,515 @@ async function toggleDeps(file: CfFileView) {
   }
 }
 
+let filesToken = 0;
+
 async function loadFiles(project: CfProject) {
+  const token = ++filesToken;
   filesLoading.value = true;
+  filesError.value = "";
   depFile.value = null;
   try {
     const loaderParam = props.kind === "mods" ? searchLoader.value : null;
-    files.value =
+    const list =
       project.source === "modrinth"
         ? await api.modrinthFiles(project.id, queryGameVersion.value, loaderParam)
-        : project.source === "ftb"
-          ? await api.ftbFiles(project.id, queryGameVersion.value, searchLoader.value)
-          : await api.cfFiles(project.id, queryGameVersion.value, loaderParam);
+        : project.source === "bbsmc"
+          ? await api.bbsmcFiles(project.id, queryGameVersion.value, loaderParam)
+          : project.source === "xyebbs"
+            ? await api.xyebbsFiles(project.id, queryGameVersion.value, loaderParam)
+            : project.source === "ftb"
+              ? await api.ftbFiles(project.id, queryGameVersion.value, searchLoader.value)
+              : await api.cfFiles(project.id, queryGameVersion.value, loaderParam);
+    // 快速切换项目时旧请求晚返回，不能覆盖当前项目的版本列表
+    if (token !== filesToken || active.value?.id !== project.id || active.value?.source !== project.source) {
+      return;
+    }
+    files.value = list;
   } catch (err) {
+    if (token !== filesToken || active.value?.id !== project.id || active.value?.source !== project.source) {
+      return;
+    }
     filesError.value = String(err);
   } finally {
-    filesLoading.value = false;
+    if (token === filesToken) filesLoading.value = false;
   }
 }
 
-function install(project: CfProject, file: CfFileView) {
-  if (!file.download_url || !instanceId.value) return;
-  if (props.kind === "worlds") {
-    installWorld(
-      instanceId.value,
-      file.download_url,
-      file.file_name,
-      `${project.name} ${file.name}`
+/// 网盘域名判断：BBSMC / XyeBBS 的整合包很多只提供网盘链接，不能当直链下载
+function isNetdiskUrl(url?: string | null) {
+  if (!url) return false;
+  const lower = url.toLowerCase();
+  return [
+    "pan.quark.cn",
+    "pan.baidu.com",
+    "yun.baidu.com",
+    "123pan.com",
+    "lanzou",
+    "pan.xunlei.com",
+    "cloud.189.cn",
+  ].some((host) => lower.includes(host));
+}
+
+function isNetdiskFile(file: CfFileView) {
+  return file.disk_only || isNetdiskUrl(file.disk_url) || isNetdiskUrl(file.download_url);
+}
+
+/// 是否可以直接交给启动器下载 / 安装：网盘与纯外链版本只做跳转
+function canDownloadFile(file: CfFileView) {
+  if (isNetdiskFile(file)) return false;
+  if (file.links.length > 0 && !file.needs_link) return false;
+  return !!file.download_url || file.needs_link;
+}
+
+function diskLabel(platform?: string | null) {
+  switch ((platform || "").toLowerCase()) {
+    case "quark":
+      return "夸克网盘";
+    case "baidu":
+    case "baidu_pan":
+      return "百度网盘";
+    case "pan123":
+      return "123 云盘";
+    case "lanzou":
+    case "lan_zou":
+      return "蓝奏云";
+    case "xunlei":
+    case "xun_lei":
+      return "迅雷网盘";
+    case "tianyi":
+      return "天翼云盘";
+    case "curseforge":
+    case "cf":
+      return "CurseForge";
+    case "modrinth":
+    case "mr":
+      return "Modrinth";
+    case "github":
+      return "GitHub";
+    case "direct":
+      return "直接下载";
+    default:
+      return "外部链接";
+  }
+}
+
+function hasQrDisplay(display?: string | null) {
+  return (display || "").toLowerCase().includes("qr");
+}
+
+/* ---------- 外部链接二维码（XyeBBS URL_QR_CODE / QR_CODE、BBSMC qrcode） ---------- */
+const qrOpen = ref(false);
+const qrBusy = ref(false);
+const qrUrl = ref("");
+const qrTitle = ref("");
+const qrDataUrl = ref("");
+/// 二维码请求序号：快速切换链接时只接受最后一次结果
+let qrToken = 0;
+
+/* ---------- XyeBBS 凭证小弹窗（不跳设置页） ---------- */
+const credOpen = ref(false);
+const credBusy = ref(false);
+const credKey = ref("");
+const credSecret = ref("");
+const credError = ref("");
+const credOk = ref("");
+
+function openCredDialog() {
+  credKey.value = store.config?.xyebbs_api_key ?? "";
+  credSecret.value = store.config?.xyebbs_api_secret ?? "";
+  credError.value = "";
+  credOk.value = "";
+  credOpen.value = true;
+}
+
+async function saveCredential(close = true): Promise<boolean> {
+  const key = credKey.value.trim();
+  const secret = credSecret.value.trim();
+  if (!key || !secret) {
+    credError.value = "请同时填写 Api-Key 与 Api-Secret";
+    credOk.value = "";
+    return false;
+  }
+  credBusy.value = true;
+  credError.value = "";
+  credOk.value = "";
+  try {
+    const saved = await saveConfig(
+      { xyebbs_api_key: key, xyebbs_api_secret: secret },
+      false
     );
+    if (!saved) {
+      credError.value = "保存失败，请稍后重试";
+      return false;
+    }
+    credKey.value = key;
+    credSecret.value = secret;
+    credOk.value = "凭证已保存";
+    if (close) {
+      credOpen.value = false;
+      notify("XyeBBS 凭证已保存");
+    }
+    if (selectedSources.value.includes("xyebbs")) void search(true);
+    return true;
+  } finally {
+    credBusy.value = false;
+  }
+}
+
+async function testCredential() {
+  const saved = await saveCredential(false);
+  if (!saved) return;
+  credBusy.value = true;
+  try {
+    await api.xyebbsTestCredential();
+    credOk.value = "凭证有效，可以站内搜索与获取下载地址";
+    credError.value = "";
+  } catch (err) {
+    credError.value = String(err);
+    credOk.value = "";
+  } finally {
+    credBusy.value = false;
+  }
+}
+
+async function clearCredential() {
+  credBusy.value = true;
+  try {
+    const saved = await saveConfig({ xyebbs_api_key: "", xyebbs_api_secret: "" }, false);
+    if (!saved) {
+      credError.value = "清除凭证失败，请稍后重试";
+      return;
+    }
+    credKey.value = "";
+    credSecret.value = "";
+    credError.value = "";
+    credOk.value = "已清除凭证";
+    if (selectedSources.value.includes("xyebbs")) void search(true);
+    notify("已清除 XyeBBS 凭证");
+  } finally {
+    credBusy.value = false;
+  }
+}
+
+async function openQrCode(url: string, title: string) {
+  const value = url.trim();
+  if (!isHttpUrl(value)) {
+    notify("该链接不是有效的 http(s) 地址", "err");
     return;
   }
-  installCfFile(
-    instanceId.value,
-    preset?.installKind ?? props.kind,
-    file.download_url,
-    file.file_name,
-    `${project.name} ${file.name}`
-  );
+  const token = ++qrToken;
+  qrUrl.value = value;
+  qrTitle.value = title;
+  qrDataUrl.value = "";
+  qrOpen.value = true;
+  qrBusy.value = true;
+  try {
+    // qrcode 只在打开二维码弹窗时按需加载，不进入首屏包
+    const QRCode = (await import("qrcode")).default;
+    const dataUrl = await QRCode.toDataURL(value, {
+      width: 220,
+      margin: 1,
+      color: { dark: "#2b2118", light: "#fffaf0" },
+    });
+    if (token !== qrToken) return;
+    qrDataUrl.value = dataUrl;
+  } catch (err) {
+    if (token !== qrToken) return;
+    notify(`生成二维码失败：${String(err)}`, "err");
+    qrOpen.value = false;
+  } finally {
+    if (token === qrToken) qrBusy.value = false;
+  }
+}
+
+/// 直链直接返回；XyeBBS 站内文件在用户点击下载时才申请临时地址
+async function resolveFileUrl(
+  project: CfProject,
+  file: CfFileView
+): Promise<string | null> {
+  if (file.download_url && !file.disk_only) return file.download_url;
+  if (project.source === "xyebbs" && file.needs_link) {
+    try {
+      return await api.xyebbsFileLink(project.id, file.id);
+    } catch (err) {
+      notify(`获取 XyeBBS 下载地址失败：${String(err)}`, "err");
+      return null;
+    }
+  }
+  return null;
+}
+
+/* ---------- 统一的资源下载 / 安装弹窗 ---------- */
+interface FileActionTarget {
+  project: CfProject;
+  file: CfFileView;
+}
+
+const fileAction = ref<FileActionTarget | null>(null);
+const fileActionMode = ref<"instance" | "download">("download");
+const fileActionInstance = ref("");
+const fileActionDir = ref("");
+const fileActionBusy = ref(false);
+const fileActionError = ref("");
+/// 解析外链后可能得到与当前分类不同的类型（例如 Mod 分类里解析出资源包）
+const fileActionKindOverride = ref("");
+
+function currentFileActionKind() {
+  return fileActionKindOverride.value || props.kind;
+}
+
+const fileActionInstanceOptions = computed(() =>
+  store.installed
+    .filter((item) => !item.dependency)
+    .map((item) => ({ value: item.id, label: item.id }))
+);
+
+const fileActionKindLabel = computed(() => {
+  if (!fileAction.value) return "";
+  const kind = currentFileActionKind();
+  if (kind === "languages") return "汉化包";
+  return CLASS_LABELS[kind] ?? "";
+});
+
+/// 安装到实例时说明会放进哪个目录；汉化包额外提示安装方式不固定
+const fileActionTargetHint = computed(() => {
+  if (!fileAction.value) return "";
+  const kind = currentFileActionKind();
+  if (kind === "worlds") return "将解压到所选实例的 saves 存档目录。";
+  if (kind === "languages") {
+    return "汉化包会作为资源包放入所选实例的 resourcepacks 目录；如果这个汉化包的安装方式不同，建议选择「仅下载文件」后按说明自行放置。";
+  }
+  const folder =
+    kind === "mods"
+      ? "mods"
+      : kind === "shaders"
+        ? "shaderpacks"
+        : kind === "datapacks"
+          ? "datapacks"
+          : "resourcepacks";
+  return `将放入所选实例的 ${folder} 目录。`;
+});
+
+function openFileAction(project: CfProject, file: CfFileView, kindOverride = "") {
+  fileActionKindOverride.value = kindOverride;
+  fileAction.value = { project, file };
+  const preferred =
+    instanceId.value ||
+    store.installed.find((item) => !item.dependency)?.id ||
+    "";
+  fileActionInstance.value = preferred;
+  // 没有实例时默认仅下载，避免强迫用户先建实例
+  fileActionMode.value = preferred ? "instance" : "download";
+  fileActionDir.value = store.config?.link_download_dir ?? "";
+  fileActionError.value = "";
+  fileActionBusy.value = false;
+}
+
+function closeFileAction() {
+  if (fileActionBusy.value) return;
+  fileAction.value = null;
+  fileActionKindOverride.value = "";
+}
+
+async function chooseFileActionDir() {
+  const picked = await openDialog({
+    directory: true,
+    multiple: false,
+    title: "选择下载保存目录",
+  });
+  if (typeof picked === "string") fileActionDir.value = picked;
+}
+
+async function runFileAction() {
+  const target = fileAction.value;
+  if (!target || fileActionBusy.value) return;
+  if (fileActionMode.value === "instance" && !fileActionInstance.value) {
+    fileActionError.value = "请选择要安装到的实例，或改为「仅下载文件」";
+    return;
+  }
+  fileActionBusy.value = true;
+  fileActionError.value = "";
+  try {
+    const url = await resolveFileUrl(target.project, target.file);
+    if (!url) {
+      fileActionError.value = "没有可用的下载地址";
+      return;
+    }
+    const title = `${target.project.name} ${target.file.name}`;
+    if (fileActionMode.value === "download") {
+      // 仅下载：走通用链接下载队列，保存到指定目录或启动器默认下载目录
+      void downloadLink(
+        url,
+        target.file.file_name,
+        fileActionDir.value.trim() || undefined,
+        null
+      );
+      notify(`已开始下载 ${target.file.file_name}`);
+      fileAction.value = null;
+      return;
+    }
+    const kind = currentFileActionKind();
+    if (kind === "worlds") {
+      installWorld(fileActionInstance.value, url, target.file.file_name, title);
+    } else {
+      installCfFile(
+        fileActionInstance.value,
+        preset?.installKind ?? (kind === "languages" ? "resourcepacks" : kind),
+        url,
+        target.file.file_name,
+        title
+      );
+    }
+    fileAction.value = null;
+    fileActionKindOverride.value = "";
+  } finally {
+    fileActionBusy.value = false;
+  }
+}
+
+/* ---------- 国内资源外链下载弹窗（网盘 / 外部平台链接） ---------- */
+const externalDialog = ref<FileActionTarget | null>(null);
+const externalFileId = ref("");
+const externalResolving = ref("");
+const externalError = ref("");
+
+const externalKindLabel = computed(() => {
+  if (props.kind === "languages") return "汉化包";
+  return CLASS_LABELS[props.kind] ?? "";
+});
+
+/// 该项目所有提供外部链接的版本，供弹窗里的版本下拉切换
+const externalVersions = computed<CfFileView[]>(() => {
+  const list = files.value.filter((file) => isNetdiskFile(file) || file.links.length > 0);
+  const current = externalDialog.value?.file;
+  if (current && !list.some((file) => file.id === current.id)) {
+    return [current, ...list];
+  }
+  return list;
+});
+
+const externalFile = computed<CfFileView | null>(() => {
+  const current = externalDialog.value?.file ?? null;
+  if (!current) return null;
+  return externalVersions.value.find((file) => file.id === externalFileId.value) ?? current;
+});
+
+const externalVersionOptions = computed(() =>
+  externalVersions.value.map((file) => ({
+    value: file.id,
+    label: [file.name, releaseTag(file.release_type), shortVersions(file.game_versions) || "全部版本"]
+      .filter(Boolean)
+      .join(" · "),
+  }))
+);
+
+/// 当前版本的平台链接：XyeBBS 用 links；BBSMC 用 disk_url 合成一条
+const externalLinks = computed<ExternalLink[]>(() => {
+  const file = externalFile.value;
+  if (!file) return [];
+  if (file.links.length) return file.links.filter((link) => isHttpUrl(link.url));
+  if (isNetdiskFile(file)) {
+    const url = file.disk_url || file.download_url || "";
+    if (!isHttpUrl(url)) return [];
+    return [
+      {
+        platform: file.disk_platform || "other",
+        url,
+        info: "",
+        display: file.disk_display || "",
+      },
+    ];
+  }
+  return [];
+});
+
+const externalHint = computed(() => {
+  if (props.kind === "modpacks") return "在浏览器中下载后，可在「实例」中导入整合包。";
+  if (props.kind === "worlds") return "在浏览器中下载后，可解压到实例的 saves 目录或导入存档。";
+  if (props.kind === "languages") {
+    return "在浏览器中下载后，请按汉化包说明安装（资源包格式可放到 resourcepacks）。";
+  }
+  return "在浏览器中下载后，可在实例页手动导入或安装到实例。";
+});
+
+function openExternalDialog(project: CfProject, file: CfFileView) {
+  externalDialog.value = { project, file };
+  externalFileId.value = file.id;
+  externalError.value = "";
+  externalResolving.value = "";
+}
+
+function closeExternalDialog() {
+  externalDialog.value = null;
+  externalError.value = "";
+  externalResolving.value = "";
+}
+
+/// 只有 Modrinth / CurseForge 链接可以直接解析成具体文件
+function canResolveLink(link: ExternalLink) {
+  const platform = link.platform.toUpperCase();
+  if (["MR", "CF", "MODRINTH", "CURSEFORGE"].includes(platform)) return true;
+  return /modrinth\.com|curseforge\.com/i.test(link.url);
+}
+
+/// 解析 Modrinth / CurseForge 外链：后端按当前实例选出适配文件，再走直链下载/导入弹窗
+async function resolveExternalLink(link: ExternalLink) {
+  const dialog = externalDialog.value;
+  if (!dialog || externalResolving.value) return;
+  externalResolving.value = link.url;
+  externalError.value = "";
+  try {
+    const meta = await api.linkProbe(link.url, instanceId.value || null, true);
+    const isModrinth = /modrinth\.com/i.test(link.url);
+    const source = isModrinth ? "modrinth" : /curseforge\.com/i.test(link.url) ? "curseforge" : dialog.project.source;
+    const resolvedProject: CfProject = {
+      ...dialog.project,
+      source,
+      id: link.url,
+      slug: dialog.project.slug || "",
+      website_url: link.url,
+      name: dialog.project.name,
+    };
+    const resolvedFile: CfFileView = {
+      id: `resolved-${link.url}`,
+      name: meta.label || "解析结果",
+      file_name: meta.file_name || `${dialog.project.name}.jar`,
+      file_date: "",
+      size: meta.size,
+      download_url: meta.url,
+      game_versions: [],
+      release_type: 1,
+      is_server_pack: false,
+      server_pack_file_id: null,
+      dependencies: [],
+      disk_only: false,
+      disk_platform: null,
+      disk_url: null,
+      disk_display: null,
+      needs_link: false,
+      links: [],
+    };
+    const resolvedKind =
+      meta.kind === "mods"
+        ? "mods"
+        : meta.kind === "resourcepacks"
+          ? "resourcepacks"
+          : meta.kind === "shaderpacks"
+            ? "shaders"
+            : meta.kind === "datapacks"
+              ? "datapacks"
+              : "";
+    closeExternalDialog();
+    if (meta.kind === "archive" || meta.kind === "modpacks") {
+      installPack(resolvedProject, resolvedFile);
+    } else {
+      openFileAction(resolvedProject, resolvedFile, resolvedKind);
+    }
+  } catch (err) {
+    externalError.value = `解析失败：${String(err)}`;
+  } finally {
+    externalResolving.value = "";
+  }
 }
 
 /// 进入光影包详情时自动检测实例的光影加载器，缺了就给出推荐项
@@ -1445,6 +2097,8 @@ function releaseTag(type: number) {
 function sourceLabel(value: string) {
   if (value === "modrinth") return "Modrinth";
   if (value === "ftb") return "FTB";
+  if (value === "bbsmc") return "BBSMC";
+  if (value === "xyebbs") return "XyeBBS";
   return "CurseForge";
 }
 
@@ -1602,7 +2256,9 @@ async function runPackImport(job: PackImportJob) {
 }
 
 async function installPack(project: CfProject, file: CfFileView) {
-  if (!file.download_url || inspecting.value) return;
+  if (inspecting.value) return;
+  const url = await resolveFileUrl(project, file);
+  if (!url) return;
   const slug =
     project.slug ||
     project.name
@@ -1611,12 +2267,19 @@ async function installPack(project: CfProject, file: CfFileView) {
       .replace(/^-+|-+$/g, "") ||
     project.name;
   pendingPack.value = {
-    url: file.download_url,
+    url,
     fileName: file.file_name,
     title: `${project.name} ${file.name}`,
     name: project.name,
     suggestedId: slug,
-    sourceLabel: project.source === "curseforge" ? "CurseForge 整合包" : "Modrinth 整合包",
+    sourceLabel:
+      project.source === "curseforge"
+        ? "CurseForge 整合包"
+        : project.source === "bbsmc"
+          ? "BBSMC 整合包"
+          : project.source === "xyebbs"
+            ? "XyeBBS 整合包"
+            : "Modrinth 整合包",
     iconUrl: project.logo_url || "",
   };
   importForm.name = project.name;
@@ -1841,20 +2504,39 @@ async function confirmImport() {
       </div>
 
       <div class="cf-fields">
-        <label v-if="sourceOptions.length > 1" class="cf-field cf-field--source">
-          <span class="cf-field__label">来源</span>
-          <div class="cf-source-tabs">
+        <div v-if="sourceOptions.length > 1" class="cf-field cf-field--source">
+          <div class="cf-field__head">
+            <span class="cf-field__label">
+              来源（可多选，已选 {{ selectedSources.length }} 个）
+            </span>
+            <div class="cf-source-actions">
+              <button type="button" class="cf-link" @click="selectAllSources">全选</button>
+              <button type="button" class="cf-link" @click="resetSources">默认</button>
+              <button v-if="hasXyebbsOption" type="button" class="cf-link" @click="openCredDialog">
+                {{ xyebbsConfigured ? "XyeBBS 凭证" : "配置 XyeBBS 凭证" }}
+              </button>
+            </div>
+          </div>
+          <div class="cf-source-tabs" role="group" aria-label="资源来源（可多选）">
             <button
               v-for="option in sourceOptions"
               :key="option.value"
+              type="button"
               class="cf-source-tab"
-              :class="{ 'cf-source-tab--on': source === option.value }"
-              @click="switchSource(option.value)"
+              :class="{ 'cf-source-tab--on': isSourceSelected(option.value) }"
+              :aria-pressed="isSourceSelected(option.value)"
+              @click="toggleSource(option.value)"
             >
               {{ option.label }}
+              <span
+                v-if="option.value === 'xyebbs' && !xyebbsConfigured"
+                class="cf-source-tab__note"
+              >
+                需凭证
+              </span>
             </button>
           </div>
-        </label>
+        </div>
 
         <label class="cf-field cf-field--wide">
           <span class="cf-field__label">名称</span>
@@ -2207,8 +2889,8 @@ async function confirmImport() {
                 <span v-else class="cf-file__size mono">—</span>
                 <span class="cf-file__date mono">{{ formatDate(file.file_date) }}</span>
                 <IconButton
-                  v-if="file.download_url && kind === 'modpacks' && !file.is_server_pack"
-                  icon="download"
+                  v-if="canDownloadFile(file) && kind === 'modpacks' && !file.is_server_pack"
+                  icon="install"
                   :label="`安装 ${file.name}`"
                   variant="soft"
                   :size="30"
@@ -2218,17 +2900,27 @@ async function confirmImport() {
                   "
                 />
                 <IconButton
-                  v-else-if="file.download_url && instanceId"
+                  v-else-if="canDownloadFile(file)"
                   icon="download"
                   :label="`下载 ${file.name}`"
                   variant="soft"
                   :size="30"
-                  @click="install(active, file)"
+                  @click="openFileAction(active, file)"
                 />
-                <span v-else-if="!file.download_url" class="muted small cf-file__hint">
+                <IconButton
+                  v-else-if="isNetdiskFile(file) || file.links.length"
+                  icon="download"
+                  :label="`下载 ${file.name}`"
+                  variant="soft"
+                  :size="30"
+                  @click="openExternalDialog(active, file)"
+                />
+                <span
+                  v-else
+                  class="muted small cf-file__hint"
+                >
                   无下载地址
                 </span>
-                <span v-else class="muted small cf-file__hint">先安装一个实例</span>
 
                 <div v-if="depFile?.id === file.id" class="cf-deps">
                   <span v-if="depLoading" class="cf-deps__state muted small">正在读取前置资源…</span>
@@ -2247,15 +2939,13 @@ async function confirmImport() {
                         :title="`查看 ${displayName(dep)}`"
                         @click="openProject(dep)"
                       >
-                        <img v-if="dep.logo_url" :src="dep.logo_url" alt="" class="cf-dep__logo" />
+                        <ProxyImage v-if="dep.logo_url" :src="dep.logo_url" alt="" class="cf-dep__logo" />
                         <span v-else class="cf-dep__logo cf-dep__logo--empty" />
                         <div class="cf-dep__text">
                           <strong>{{ displayName(dep) }}</strong>
                           <span>{{ displaySummary(dep) }}</span>
                         </div>
-                        <span class="tag">
-                          {{ dep.source === "modrinth" ? "Modrinth" : "CurseForge" }}
-                        </span>
+                        <span class="tag">{{ sourceLabel(dep.source) }}</span>
                         <AppIcon class="cf-dep__go" name="chevron-left" :size="12" />
                       </button>
                     </div>
@@ -2531,11 +3221,43 @@ async function confirmImport() {
       </div>
 
       <div v-else-if="!items.length && !error" class="card card-pad cf-state">
-        <AppIcon name="package" :size="30" />
-        <div>
-          <p class="cf-state__title">没有匹配的{{ label }}</p>
-          <p class="muted small">换个关键词，或者把版本切换为「全部版本」再试。</p>
-        </div>
+        <template
+          v-if="selectedSources.includes('xyebbs') && !xyebbsConfigured && !activeSources.length"
+        >
+          <AppIcon name="settings" :size="30" />
+          <div>
+            <p class="cf-state__title">XyeBBS 需要开发者凭证</p>
+            <p class="muted small">
+              在 XyeBBS 的「开发者 → API 管理」创建 Api-Key 与 Api-Secret，点「配置凭证」在弹窗里填写后即可站内搜索与下载。
+            </p>
+            <div class="row cf-state__actions">
+              <WoodButton variant="soft" size="sm" @click="openCredDialog">
+                配置凭证
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                @click="openExternal('https://www.xyebbs.com/members/apis')"
+              >
+                获取凭证
+              </WoodButton>
+              <WoodButton
+                variant="ghost"
+                size="sm"
+                @click="openExternal('https://www.xyebbs.com/')"
+              >
+                打开 XyeBBS
+              </WoodButton>
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <AppIcon name="package" :size="30" />
+          <div>
+            <p class="cf-state__title">没有匹配的{{ label }}</p>
+            <p class="muted small">换个关键词，或者把版本切换为「全部版本」再试。</p>
+          </div>
+        </template>
       </div>
 
       <div v-else-if="items.length" class="cf-list">
@@ -2549,12 +3271,11 @@ async function confirmImport() {
           @click="openProject(project)"
           @keydown.enter.prevent="openProject(project)"
         >
-          <img
+          <ProxyImage
             v-if="project.logo_url"
             class="cf-row__logo"
             :src="project.logo_url"
             alt=""
-            loading="lazy"
           />
           <span v-else class="cf-row__logo cf-row__logo--empty">
             {{ project.name.slice(0, 1) }}
@@ -2622,7 +3343,7 @@ async function confirmImport() {
         >
           <div class="cf-translate-float__head">
             <span v-if="!item.error" class="cf-translate-float__spinner" />
-            <AppIcon v-else name="alert" :size="13" />
+            <AppIcon v-else name="error" :size="13" />
             <span class="cf-translate-float__label">{{ item.label }}</span>
             <span v-if="!item.error && item.total > 0" class="mono cf-translate-float__count">
               {{ Math.min(item.done, item.total) }}/{{ item.total }}
@@ -2821,7 +3542,7 @@ async function confirmImport() {
                   :disabled="packPreview?.format === 'generic' && !importForm.parentVersion"
                   @click="confirmImport"
                 >
-                  <AppIcon name="download" :size="15" />
+                  <AppIcon name="import" :size="15" />
                   {{ pendingPack ? "下载并导入" : "开始导入" }}
                 </WoodButton>
               </div>
@@ -2892,6 +3613,264 @@ async function confirmImport() {
         />
       </div>
     </Transition>
+
+    <WoodModal
+      v-if="externalDialog"
+      :title="`下载${externalKindLabel}`"
+      :width="540"
+      @close="closeExternalDialog"
+    >
+      <div class="cf-external">
+        <div class="cf-external__head">
+          <ProxyImage
+            v-if="externalDialog.project.logo_url"
+            class="cf-action__logo"
+            :src="externalDialog.project.logo_url"
+            alt=""
+          />
+          <div class="cf-action__meta">
+            <strong>{{ externalDialog.project.name }}</strong>
+            <span class="muted small">{{ sourceLabel(externalDialog.project.source) }}</span>
+          </div>
+        </div>
+        <label class="cf-action__field">
+          <span>版本</span>
+          <WoodSelect v-model="externalFileId" :options="externalVersionOptions" />
+        </label>
+        <p class="muted small cf-action__hint">{{ externalHint }}</p>
+        <div class="cf-external__links">
+          <div
+            v-for="link in externalLinks"
+            :key="`${link.platform}-${link.url}`"
+            class="cf-external__link"
+          >
+            <div class="cf-external__link-main">
+              <strong>{{ diskLabel(link.platform) }}</strong>
+              <span v-if="link.info" class="muted small">{{ link.info }}</span>
+            </div>
+            <div class="cf-external__link-actions">
+              <WoodButton
+                v-if="canResolveLink(link)"
+                variant="soft"
+                size="sm"
+                :disabled="!!externalResolving"
+                @click="resolveExternalLink(link)"
+              >
+                {{ externalResolving === link.url ? "解析中…" : "解析安装" }}
+              </WoodButton>
+              <WoodButton variant="ghost" size="sm" @click="openExternal(link.url)">
+                打开 {{ diskLabel(link.platform) }}
+              </WoodButton>
+              <WoodButton
+                v-if="hasQrDisplay(link.display)"
+                variant="ghost"
+                size="sm"
+                @click="
+                  openQrCode(
+                    link.url,
+                    `${externalDialog?.project.name ?? ''} · ${diskLabel(link.platform)}`
+                  )
+                "
+              >
+                二维码
+              </WoodButton>
+            </div>
+          </div>
+          <p v-if="!externalLinks.length" class="muted small cf-action__hint">
+            这个版本没有可用的外部链接。
+          </p>
+        </div>
+        <p v-if="externalError" class="cf-cred__error">{{ externalError }}</p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="closeExternalDialog">关闭</WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="fileAction"
+      :title="`下载${fileActionKindLabel}`"
+      :width="520"
+      @close="closeFileAction"
+    >
+      <div class="cf-action">
+        <div class="cf-action__head">
+          <ProxyImage
+            v-if="fileAction.project.logo_url"
+            class="cf-action__logo"
+            :src="fileAction.project.logo_url"
+            alt=""
+          />
+          <div class="cf-action__meta">
+            <strong>{{ fileAction.project.name }}</strong>
+            <span class="muted small">
+              {{ fileAction.file.name }} · {{ fileAction.file.file_name }}
+            </span>
+            <span class="muted small">
+              {{ sourceLabel(fileAction.project.source) }} ·
+              {{ fileAction.file.size ? formatBytes(fileAction.file.size) : "大小未知" }}
+            </span>
+          </div>
+        </div>
+
+        <div class="cf-action__modes" role="group" aria-label="处理方式">
+          <button
+            type="button"
+            class="cf-source-tab"
+            :class="{ 'cf-source-tab--on': fileActionMode === 'instance' }"
+            :aria-pressed="fileActionMode === 'instance'"
+            @click="fileActionMode = 'instance'"
+          >
+            安装到实例
+          </button>
+          <button
+            type="button"
+            class="cf-source-tab"
+            :class="{ 'cf-source-tab--on': fileActionMode === 'download' }"
+            :aria-pressed="fileActionMode === 'download'"
+            @click="fileActionMode = 'download'"
+          >
+            仅下载文件
+          </button>
+        </div>
+
+        <template v-if="fileActionMode === 'instance'">
+          <label class="cf-action__field">
+            <span>目标实例</span>
+            <WoodSelect
+              v-if="fileActionInstanceOptions.length"
+              v-model="fileActionInstance"
+              :options="fileActionInstanceOptions"
+            />
+            <span v-else class="muted small">
+              还没有安装实例，请选择「仅下载文件」，或先创建一个实例。
+            </span>
+          </label>
+          <p class="muted small cf-action__hint">{{ fileActionTargetHint }}</p>
+        </template>
+
+        <template v-else>
+          <label class="cf-action__field">
+            <span>保存目录</span>
+            <div class="cf-action__dir">
+              <WoodInput v-model="fileActionDir" mono placeholder="留空使用默认下载目录" />
+              <WoodButton variant="ghost" size="sm" @click="chooseFileActionDir">
+                选择目录
+              </WoodButton>
+            </div>
+          </label>
+          <p class="muted small cf-action__hint">
+            {{
+              fileActionDir.trim()
+                ? `将保存到：${fileActionDir.trim()}`
+                : "将保存到启动器默认下载目录（设置里的链接下载目录；未设置时为启动器的 downloads 目录）。仅下载不会自动安装。"
+            }}
+          </p>
+          <p v-if="kind === 'languages'" class="muted small cf-action__hint">
+            不同汉化包的安装方式可能不同：资源包格式可以再安装到实例的 resourcepacks，其他格式请按汉化包说明自行放置。
+          </p>
+        </template>
+
+        <p v-if="fileActionError" class="cf-cred__error">{{ fileActionError }}</p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" :disabled="fileActionBusy" @click="closeFileAction">
+          取消
+        </WoodButton>
+        <WoodButton variant="primary" size="sm" :disabled="fileActionBusy" @click="runFileAction">
+          {{
+            fileActionBusy
+              ? "处理中…"
+              : fileActionMode === "instance"
+                ? "安装到实例"
+                : "开始下载"
+          }}
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal
+      v-if="credOpen"
+      title="配置 XyeBBS 凭证"
+      :width="480"
+      @close="credOpen = false"
+    >
+      <div class="cf-cred">
+        <p class="muted small cf-cred__hint">
+          在 XyeBBS 登录后进入「开发者 → API 管理」创建 Api-Key 与 Api-Secret，填到这里即可站内搜索、查看版本并获取下载地址。
+          凭证只保存在本机，Api-Secret 使用系统 DPAPI 加密，不会写入日志。
+        </p>
+        <label class="cf-cred__field">
+          <span>Api-Key</span>
+          <WoodInput v-model="credKey" mono placeholder="XyeBBS Api-Key" />
+        </label>
+        <label class="cf-cred__field">
+          <span>Api-Secret</span>
+          <WoodInput
+            v-model="credSecret"
+            type="password"
+            mono
+            placeholder="XyeBBS Api-Secret"
+          />
+        </label>
+        <p v-if="credError" class="cf-cred__error">{{ credError }}</p>
+        <p v-else-if="credOk" class="cf-cred__ok">{{ credOk }}</p>
+        <div class="row cf-cred__links">
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            @click="openExternal('https://www.xyebbs.com/members/apis')"
+          >
+            获取凭证
+          </WoodButton>
+          <WoodButton
+            variant="ghost"
+            size="sm"
+            @click="openExternal('https://www.xyebbs.com/')"
+          >
+            打开 XyeBBS
+          </WoodButton>
+        </div>
+      </div>
+      <template #footer>
+        <WoodButton
+          v-if="store.config?.xyebbs_api_key || store.config?.xyebbs_api_secret"
+          variant="ghost"
+          size="sm"
+          :disabled="credBusy"
+          @click="clearCredential"
+        >
+          清除凭证
+        </WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="credOpen = false">取消</WoodButton>
+        <WoodButton variant="soft" size="sm" :disabled="credBusy" @click="testCredential">
+          {{ credBusy ? "测试中…" : "测试并保存" }}
+        </WoodButton>
+        <WoodButton
+          variant="primary"
+          size="sm"
+          :disabled="credBusy"
+          @click="saveCredential(true)"
+        >
+          保存
+        </WoodButton>
+      </template>
+    </WoodModal>
+
+    <WoodModal v-if="qrOpen" title="扫码打开" :width="400" @close="qrOpen = false">
+      <div class="cf-qr">
+        <p class="muted small cf-qr__title">{{ qrTitle }}</p>
+        <div class="cf-qr__frame">
+          <img v-if="qrDataUrl" :src="qrDataUrl" alt="二维码" class="cf-qr__img" />
+          <span v-else class="muted small">{{ qrBusy ? "正在生成二维码…" : "二维码生成失败" }}</span>
+        </div>
+        <p class="mono small cf-qr__url">{{ qrUrl }}</p>
+      </div>
+      <template #footer>
+        <WoodButton variant="ghost" size="sm" @click="qrOpen = false">关闭</WoodButton>
+        <WoodButton variant="primary" size="sm" @click="openExternal(qrUrl)">在浏览器打开</WoodButton>
+      </template>
+    </WoodModal>
   </div>
 </template>
 
@@ -2927,6 +3906,11 @@ async function confirmImport() {
   display: grid;
   grid-template-columns: minmax(230px, 1fr) minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--space-5);
+}
+
+/* 来源选项较多（全部 / CF / MR / BBSMC / XyeBBS），独占一整行避免被输入框挤截断 */
+.cf-field--source {
+  grid-column: 1 / -1;
 }
 
 /* 类型筛选独占第三行，宽度与单个下拉对齐 */
@@ -3095,12 +4079,15 @@ async function confirmImport() {
   transform: translate(-50%, 8px);
 }
 
-/* 来源切换 */
+/* 来源切换：宽度跟随按钮内容，窄窗口自动换行，不裁切标签文字 */
 .cf-source-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  height: 38px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 38px;
   padding: 3px;
   border: 1px solid var(--line);
   border-radius: 2px;
@@ -3110,9 +4097,9 @@ async function confirmImport() {
 /* 分段按键：未选中平面，悬停带浮雕边浮起，选中压进凹槽 */
 .cf-source-tab {
   --face: var(--panel-2);
-  flex: 1;
+  flex: 0 0 auto;
   height: 30px;
-  padding: 0 8px;
+  padding: 0 10px;
   border-radius: 2px;
   border-style: solid;
   border-width: 1px 1px 2px;
@@ -3365,6 +4352,239 @@ async function confirmImport() {
 
 .cf-state--error {
   color: var(--danger);
+}
+
+/* 来源多选：标题行 + 全选/默认/凭证入口 + 可换行按钮组 */
+.cf-field__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.cf-source-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cf-source-tab__note {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+/* 国内资源外链下载弹窗：版本选择 + 平台链接 */
+.cf-external {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cf-external__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cf-external__links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cf-external__link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+}
+
+.cf-external__link-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cf-external__link-main strong {
+  color: var(--walnut-deep);
+  font-size: var(--text-base);
+}
+
+.cf-external__link-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 统一资源下载/安装弹窗 */
+.cf-action {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cf-action__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cf-action__logo {
+  flex: 0 0 auto;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+  object-fit: cover;
+}
+
+.cf-action__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cf-action__meta strong {
+  color: var(--walnut-deep);
+  font-size: var(--text-lg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-action__modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.cf-action__modes .cf-source-tab {
+  height: 30px;
+  padding: 0 12px;
+}
+
+.cf-action__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-action__field > span {
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+
+.cf-action__dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cf-action__dir > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.cf-action__hint {
+  margin: 0;
+  line-height: 1.5;
+}
+
+/* XyeBBS 凭证小弹窗 */
+.cf-cred {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cf-cred__hint {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.cf-cred__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-cred__field > span {
+  color: var(--ink-soft);
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+
+.cf-cred__error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.cf-cred__ok {
+  margin: 0;
+  color: var(--moss);
+  font-size: var(--text-sm);
+}
+
+.cf-cred__links {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cf-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.cf-qr__title {
+  margin: 0;
+}
+
+.cf-qr__frame {
+  display: grid;
+  place-items: center;
+  width: 236px;
+  height: 236px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+}
+
+.cf-qr__img {
+  width: 220px;
+  height: 220px;
+  image-rendering: pixelated;
+}
+
+.cf-qr__url {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: var(--text-xs);
+  word-break: break-all;
 }
 
 .cf-state__title {

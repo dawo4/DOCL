@@ -1,12 +1,19 @@
 use crate::config;
+use crate::download::{self, FileTask, ProgressState};
 use crate::http;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 小于这个体积的更新包一律视为下载不完整
+const MIN_UPDATE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
@@ -16,6 +23,10 @@ pub struct UpdateInfo {
     pub url: String,
     /// 便携版压缩包地址，留空表示只发安装包
     pub portable_url: String,
+    /// 安装包 SHA256，留空表示清单未提供（跳过校验）
+    pub sha256: String,
+    /// 便携包 SHA256，留空表示清单未提供（跳过校验）
+    pub portable_sha256: String,
     pub notes: String,
 }
 
@@ -26,13 +37,11 @@ struct Manifest {
     #[serde(default)]
     portable_url: String,
     #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    portable_sha256: String,
+    #[serde(default)]
     notes: String,
-}
-
-#[derive(Clone, Serialize)]
-pub struct UpdateProgress {
-    pub downloaded: u64,
-    pub total: u64,
 }
 
 fn version_numbers(raw: &str) -> Vec<u64> {
@@ -60,10 +69,20 @@ fn validate_url(url: &str) -> Result<&str> {
     if url.is_empty() {
         bail!("还没有配置更新清单地址");
     }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        bail!("更新清单地址必须以 http:// 或 https:// 开头");
+    let parsed = reqwest::Url::parse(url).context("更新清单地址格式不正确")?;
+    match parsed.scheme() {
+        "https" => Ok(url),
+        // 仅放行本机调试地址，其余 http 一律拒绝，避免更新源被降级成明文
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+                Ok(url)
+            } else {
+                bail!("更新清单地址必须使用 https（本机调试地址除外）")
+            }
+        }
+        _ => bail!("更新清单地址必须以 https:// 开头"),
     }
-    Ok(url)
 }
 
 /// 更新包候选地址：官方优先，直连失败再依次试加速镜像（download_stream 会逐个尝试并续传）
@@ -143,6 +162,8 @@ pub async fn check(url: &str) -> Result<UpdateInfo> {
             latest: manifest.version,
             url: manifest.url,
             portable_url: manifest.portable_url,
+            sha256: manifest.sha256,
+            portable_sha256: manifest.portable_sha256,
             notes: manifest.notes,
         });
     }
@@ -176,33 +197,101 @@ fn download_name(url: &str, version: &str) -> String {
     format!("DOCL-{version}-setup.exe")
 }
 
-pub async fn download(app: &AppHandle, url: &str, version: &str) -> Result<PathBuf> {
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("读取文件失败：{}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn sha256_matches(path: &Path, expected: &str) -> Result<bool> {
+    Ok(sha256_file(path)?.eq_ignore_ascii_case(expected.trim()))
+}
+
+/// 清单给了 SHA256 就必须匹配；没给（旧清单 / 自建源）时跳过校验。
+fn verify_optional_sha256(path: &Path, expected: Option<&str>, label: &str) -> Result<()> {
+    let Some(expected) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if !sha256_matches(path, expected)? {
+        bail!("{label}校验失败（SHA256 不匹配），已阻止安装");
+    }
+    Ok(())
+}
+
+/// 已下载的更新包是否可以直接复用：优先校验 SHA256；清单未给哈希时按体积下限判断。
+fn existing_download_ok(path: &Path, expected_sha256: Option<&str>) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < MIN_UPDATE_BYTES {
+        return false;
+    }
+    match expected_sha256.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(expected) => sha256_matches(path, expected).unwrap_or(false),
+        None => true,
+    }
+}
+
+pub async fn download(
+    app: &AppHandle,
+    url: &str,
+    version: &str,
+    sha256: Option<&str>,
+    progress: Arc<ProgressState>,
+) -> Result<PathBuf> {
     let url = validate_url(url)?;
     let dir = config::data_dir().join("updates");
     tokio::fs::create_dir_all(&dir).await?;
     let target = dir.join(download_name(url, version));
 
-    let client = http::client();
-    // 官方 + 加速镜像一起交给 download_stream：逐个试、支持断点续传
-    let urls = download_candidates(url);
-    let mut on_progress = |downloaded: u64, total: u64| {
-        let _ = app.emit(
-            "update-progress",
-            UpdateProgress {
-                downloaded,
-                total,
-            },
-        );
+    // 已经下载完整就直接复用，避免 auto 模式每次启动重复下载
+    if existing_download_ok(&target, sha256) {
+        return Ok(target);
+    }
+    if target.exists() {
+        let _ = tokio::fs::remove_file(&target).await;
+    }
+
+    let mut urls = download_candidates(url);
+    let primary = urls.remove(0);
+    let label = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "DOCL-update".to_string());
+    let task = FileTask {
+        url: primary,
+        alternates: urls,
+        dest: target.clone(),
+        sha1: None,
+        size: 0,
+        label,
     };
-    crate::download::download_stream(&client, &urls, &target, &mut on_progress)
+    let client = http::client();
+    // 走统一下载层：分段下载、GitHub 加速候选、暂停/取消与任务进度都复用现有能力
+    download::run_tasks(app, &client, vec![task], 1, false, progress)
         .await
         .with_context(|| format!("更新包下载失败，可以手动下载：{url}"))?;
 
     // 加速镜像偶尔会把错误页当成 200 返回，太小的一律当失败，避免装到半个包
     let size = tokio::fs::metadata(&target).await.map(|m| m.len()).unwrap_or(0);
-    if size < 1024 * 1024 {
+    if size < MIN_UPDATE_BYTES {
         let _ = tokio::fs::remove_file(&target).await;
         bail!("更新包不完整（只有 {size} 字节），请重试或手动下载：{url}");
+    }
+    if let Some(expected) = sha256.map(str::trim).filter(|value| !value.is_empty()) {
+        if !sha256_matches(&target, expected)? {
+            let _ = tokio::fs::remove_file(&target).await;
+            bail!("更新包校验失败（SHA256 不匹配），请重试或手动下载：{url}");
+        }
     }
     Ok(target)
 }
@@ -243,15 +332,84 @@ mod tests {
         let url = "https://example.com/docl-setup.exe";
         assert_eq!(download_candidates(url), vec![url.to_string()]);
     }
+
+    #[test]
+    fn rejects_plain_http_update_source() {
+        assert!(validate_url("http://example.com/update.json").is_err());
+        assert!(validate_url("https://example.com/update.json").is_ok());
+        assert!(validate_url("http://127.0.0.1:8080/update.json").is_ok());
+        assert!(validate_url("http://localhost:8080/update.json").is_ok());
+        assert!(validate_url("").is_err());
+    }
+
+    #[test]
+    fn parses_manifest_hashes() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{
+              "version": "1.8.3",
+              "url": "https://example.com/DOCL_1.8.3_x64-setup.exe",
+              "sha256": "abc123",
+              "portable_url": "https://example.com/DOCL_1.8.3_portable.zip",
+              "portable_sha256": "def456",
+              "notes": "notes"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.sha256, "abc123");
+        assert_eq!(manifest.portable_sha256, "def456");
+    }
+
+    #[test]
+    fn installer_uses_passive_update_and_relaunch_flags() {
+        let command = installer_command(Path::new("DOCL_1.8.3_x64-setup.exe"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["/P", "/UPDATE", "/R"]);
+    }
+
+    #[test]
+    fn verifies_sha256_and_reuses_complete_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "docl-update-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("update.exe");
+        let body = vec![7u8; MIN_UPDATE_BYTES as usize + 1];
+        std::fs::write(&path, &body).unwrap();
+        let expected = sha256_file(&path).unwrap();
+        assert!(existing_download_ok(&path, Some(&expected)));
+        assert!(!existing_download_ok(&path, Some("0000")));
+        assert!(existing_download_ok(&path, None));
+        assert!(verify_optional_sha256(&path, Some(&expected), "安装包").is_ok());
+        assert!(verify_optional_sha256(&path, Some("0000"), "安装包").is_err());
+        assert!(verify_optional_sha256(&path, None, "安装包").is_ok());
+
+        let small = dir.join("small.exe");
+        std::fs::write(&small, b"tiny").unwrap();
+        assert!(!existing_download_ok(&small, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
-/// 启动完整安装包，随后关闭启动器让安装程序接管。
-pub fn install(app: &AppHandle, path: &str) -> Result<()> {
+/// 安装版更新参数：/P 被动模式只显示进度条（跳过欢迎、目录、完成等向导页），
+/// /UPDATE 跳过卸载旧版本询问与 WebView2 安装并保留快捷方式，/R 安装完自动重启。
+fn installer_command(path: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(path);
+    command.args(["/P", "/UPDATE", "/R"]);
+    command
+}
+
+/// 启动安装包（被动模式 + 更新模式 + 自动重启），随后关闭启动器让安装程序接管。
+pub fn install(app: &AppHandle, path: &str, sha256: Option<&str>) -> Result<()> {
     let target = PathBuf::from(path);
     if !target.is_file() {
         bail!("安装包不存在：{path}");
     }
-    std::process::Command::new(&target)
+    verify_optional_sha256(&target, sha256, "安装包")?;
+    installer_command(&target)
         .spawn()
         .context("启动安装程序失败")?;
     app.exit(0);
@@ -261,14 +419,19 @@ pub fn install(app: &AppHandle, path: &str) -> Result<()> {
 /// 便携版原地更新：解压更新包、替换自身、重启。
 /// 运行中的 exe 允许改名不允许删除，因此先备份为 .old 再落新文件，
 /// 落新失败立即回滚；.old 由新进程启动时清理。
-pub fn portable_install(app: &AppHandle, zip_path: &str) -> Result<()> {
+pub fn portable_install(app: &AppHandle, zip_path: &str, sha256: Option<&str>) -> Result<()> {
     if !crate::config::is_portable() {
         bail!("仅便携版支持原地更新");
     }
+    let zip = PathBuf::from(zip_path);
+    if !zip.is_file() {
+        bail!("更新包不存在：{zip_path}");
+    }
+    verify_optional_sha256(&zip, sha256, "更新包")?;
     let current = std::env::current_exe().context("无法定位当前程序")?;
     let backup = current.with_extension("exe.old");
     let zip_file =
-        std::fs::File::open(zip_path).with_context(|| format!("无法读取更新包：{zip_path}"))?;
+        std::fs::File::open(&zip).with_context(|| format!("无法读取更新包：{zip_path}"))?;
     let mut archive = zip::ZipArchive::new(zip_file).context("更新包格式不正确")?;
 
     // 解压到临时目录，确认包内有新的 DOCL.exe 再动当前程序

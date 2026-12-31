@@ -1,9 +1,8 @@
 use crate::curseforge::{CfFileView, CfProject, CfSearchResult};
-use crate::download;
 use crate::projectdetail::{
     DetailVersion, GalleryImage, ProjectAuthor, ProjectDetail, ProjectLink,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 const BASE: &str = "https://api.modrinth.com/v2";
@@ -13,13 +12,64 @@ async fn get_api<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     path: &str,
 ) -> Result<T> {
+    get_api_timeout(client, path, 12).await
+}
+
+/// 单源超时可调的版本：官方源被墙时不能拖满底层 45 秒 × 2 次重试，
+/// 与 CurseForge 接口保持一致，超时后尽快回退到 MCIM 镜像。
+async fn get_api_timeout<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    path: &str,
+    per_source_secs: u64,
+) -> Result<T> {
+    get_api_from_bases(client, &crate::sources::modrinth_api_bases(), path, per_source_secs).await
+}
+
+async fn get_api_from_bases<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    bases: &[&str],
+    path: &str,
+    per_source_secs: u64,
+) -> Result<T> {
     let mut last_error: Option<anyhow::Error> = None;
-    for base in crate::sources::modrinth_api_bases() {
+    for base in bases {
         let url = format!("{base}{path}");
-        match download::get_json::<T>(client, &url, false).await {
-            Ok(value) => return Ok(value),
-            Err(err) => last_error = Some(err),
+        // 每个源只发一次请求：不要再经 get_bytes 展开候选，
+        // 否则「镜像优先」模式下镜像挂掉时第二个源还会先撞同一个镜像
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(per_source_secs),
+            async {
+                let resp = client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(per_source_secs))
+                    .send()
+                    .await
+                    .with_context(|| format!("请求失败：{url}"))?;
+                if !resp.status().is_success() {
+                    bail!("HTTP {}：{url}", resp.status());
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .with_context(|| format!("读取响应失败：{url}"))?;
+                serde_json::from_slice::<T>(&bytes).context("解析 JSON 失败")
+            },
+        )
+        .await;
+        match outcome {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(err)) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[modrinth] {base} 请求 {path} 失败: {err:#}");
+                last_error = Some(err);
+            }
+            Err(_) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[modrinth] {base} 请求 {path} 超时");
+                last_error = Some(anyhow!("Modrinth 接口超时"));
+            }
         }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     Err(last_error.unwrap_or_else(|| anyhow!("Modrinth 接口不可用")))
 }
@@ -141,12 +191,104 @@ fn loader_tag(loader: &str) -> Option<&'static str> {
     }
 }
 
-/// facets 只接受字母数字、点、下划线与连字符，够覆盖版本号和加载器名。
+/// 筛选值只接受字母数字、点、下划线与连字符，够覆盖版本号和分类名，
+/// 拼进筛选表达式前先过滤掉引号等特殊字符，避免注入或语法错误。
 fn clean(value: &str) -> String {
     value
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
         .collect()
+}
+
+/// 构造 Modrinth 官方接口的搜索筛选表达式（`new_filters`）。
+/// 旧 `facets` 索引对 MC 1.20 返回 0 条结果，官方网页已改用 `game_versions` 新筛选。
+fn search_filters(
+    kind: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+) -> Result<String> {
+    let mut filters = vec![format!(
+        "project_types IN [\"{}\"]",
+        project_type(kind)?
+    )];
+    if let Some(version) = game_version.filter(|v| !v.is_empty()) {
+        filters.push(format!("game_versions IN [\"{}\"]", clean(version)));
+    }
+    if let Some(loader) = loader.and_then(loader_tag) {
+        filters.push(format!("categories IN [\"{loader}\"]"));
+    }
+    if let Some(category) = category.filter(|c| !c.is_empty()) {
+        filters.push(format!("categories IN [\"{}\"]", clean(category)));
+    }
+    Ok(filters.join(" AND "))
+}
+
+/// 旧版 `facets` 参数：MCIM 镜像不识别 `new_filters`（会忽略筛选返回全部项目），
+/// 所以镜像请求只能继续用旧参数，其余版本结果与官方一致。
+fn search_facets(
+    kind: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+) -> Result<String> {
+    let mut facets: Vec<String> = vec![format!(
+        "[\"project_type:{}\"]",
+        project_type(kind)?
+    )];
+    if let Some(version) = game_version.filter(|v| !v.is_empty()) {
+        facets.push(format!("[\"versions:{}\"]", clean(version)));
+    }
+    if let Some(loader) = loader.and_then(loader_tag) {
+        facets.push(format!("[\"categories:{loader}\"]"));
+    }
+    if let Some(category) = category.filter(|c| !c.is_empty()) {
+        facets.push(format!("[\"categories:{}\"]", clean(category)));
+    }
+    Ok(format!("[{}]", facets.join(",")))
+}
+
+/// 按来源构造搜索请求路径：官方用 `new_filters`，镜像用旧 `facets`。
+#[allow(clippy::too_many_arguments)]
+fn search_path(
+    kind: &str,
+    query: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+    index: u32,
+    page_size: u32,
+    sort_field: u32,
+    modern: bool,
+) -> Result<String> {
+    let mut url = reqwest::Url::parse(&format!("{BASE}/search"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("query", query.trim())
+            .append_pair("limit", &page_size.to_string())
+            .append_pair("offset", &index.to_string())
+            .append_pair(
+                "index",
+                if sort_field == 3 { "updated" } else { "downloads" },
+            );
+        if modern {
+            pairs.append_pair(
+                "new_filters",
+                &search_filters(kind, game_version, loader, category)?,
+            );
+        } else {
+            pairs.append_pair(
+                "facets",
+                &search_facets(kind, game_version, loader, category)?,
+            );
+        }
+    }
+    Ok(url
+        .as_str()
+        .strip_prefix(BASE)
+        .unwrap_or("/")
+        .to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,67 +311,54 @@ pub async fn categories(client: &reqwest::Client, kind: &str) -> Result<Vec<Stri
         .to_string();
     let tags: Vec<MrTag> = get_api(client, &path).await?;
     let target = project_type(kind)?;
-    let mut names: Vec<String> = tags
-        .into_iter()
-        .filter(|tag| tag.header == "categories" && tag.project_type == target)
-        .map(|tag| tag.name)
-        .collect();
+    let mut names: Vec<String> = if target == "datapack" {
+        // Modrinth 的分类标签里没有 project_type=datapack：数据包沿用 mod 的分类体系
+        const DATAPACK_CATEGORIES: &[&str] = &[
+            "adventure",
+            "cursed",
+            "datapack",
+            "equipment",
+            "game-mechanics",
+            "mobs",
+            "technology",
+            "utility",
+            "worldgen",
+        ];
+        tags.into_iter()
+            .filter(|tag| {
+                tag.header == "categories"
+                    && tag.project_type == "mod"
+                    && DATAPACK_CATEGORIES.contains(&tag.name.as_str())
+            })
+            .map(|tag| tag.name)
+            .collect()
+    } else {
+        tags.into_iter()
+            .filter(|tag| tag.header == "categories" && tag.project_type == target)
+            .map(|tag| tag.name)
+            .collect()
+    };
     names.sort();
     Ok(names)
 }
 
-pub async fn search(
-    client: &reqwest::Client,
-    kind: &str,
-    query: &str,
-    game_version: Option<&str>,
-    loader: Option<&str>,
-    category: Option<&str>,
-    index: u32,
-    page_size: u32,
-    sort_field: u32,
-) -> Result<CfSearchResult> {
-    let mut facets: Vec<String> = vec![format!(
-        "[\"project_type:{}\"]",
-        project_type(kind)?
-    )];
-    if let Some(version) = game_version.filter(|v| !v.is_empty()) {
-        facets.push(format!("[\"versions:{}\"]", clean(version)));
-    }
-    if let Some(loader) = loader.and_then(loader_tag) {
-        facets.push(format!("[\"categories:{loader}\"]"));
-    }
-    if let Some(category) = category.filter(|c| !c.is_empty()) {
-        facets.push(format!("[\"categories:{}\"]", clean(category)));
-    }
-
-    let mut url = reqwest::Url::parse(&format!("{BASE}/search"))?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs
-            .append_pair("query", query.trim())
-            .append_pair("limit", &page_size.to_string())
-            .append_pair("offset", &index.to_string())
-            .append_pair(
-                "index",
-                if sort_field == 3 { "updated" } else { "downloads" },
-            )
-            .append_pair("facets", &format!("[{}]", facets.join(",")));
-    }
-
-    let path = url
-        .as_str()
-        .strip_prefix(BASE)
-        .unwrap_or("/")
-        .to_string();
-    let response: MrSearchResponse = get_api(client, &path).await?;
+fn map_search_response(response: MrSearchResponse, kind: &str) -> Result<CfSearchResult> {
+    let expected = project_type(kind)?;
     let items = response
         .hits
         .into_iter()
-        .filter(|hit| hit.project_type.is_empty() || hit.project_type == project_type(kind).unwrap_or(""))
+        // Modrinth 搜索接口会把数据包项目的 project_type 标成 mod（数据包是带 datapack 类别的 mod 项目），
+        // 不能按 hit.project_type == "datapack" 过滤，否则数据包结果会被全部丢掉
+        .filter(|hit| {
+            hit.project_type.is_empty()
+                || hit.project_type == expected
+                || (expected == "datapack" && hit.project_type == "mod")
+        })
         .map(|hit| {
-            let page_type = if hit.project_type.is_empty() {
-                project_type(kind).unwrap_or("mod").to_string()
+            let page_type = if expected == "datapack" {
+                "datapack".to_string()
+            } else if hit.project_type.is_empty() {
+                expected.to_string()
             } else {
                 hit.project_type.clone()
             };
@@ -259,6 +388,69 @@ pub async fn search(
         items,
         total: response.total_hits,
     })
+}
+
+pub async fn search(
+    client: &reqwest::Client,
+    kind: &str,
+    query: &str,
+    game_version: Option<&str>,
+    loader: Option<&str>,
+    category: Option<&str>,
+    index: u32,
+    page_size: u32,
+    sort_field: u32,
+) -> Result<CfSearchResult> {
+    let mut last_error: Option<anyhow::Error> = None;
+    for base in crate::sources::modrinth_api_bases() {
+        // 官方接口支持 new_filters；MCIM 镜像会忽略 new_filters 直接返回全部项目，
+        // 必须按来源选参数，否则镜像用户会看到未按版本 / 加载器筛选的结果
+        let modern = base == BASE;
+        let path = search_path(
+            kind,
+            query,
+            game_version,
+            loader,
+            category,
+            index,
+            page_size,
+            sort_field,
+            modern,
+        )?;
+        match get_api_from_bases(client, &[base], &path, 12).await {
+            Ok(response) => {
+                let result = map_search_response(response, kind)?;
+                // 镜像的旧 facets 对 MC 1.20 返回 0 条：再向官方 new_filters 试一次，
+                // 官方可达时镜像用户也能搜到 1.20 的资源
+                if !modern && result.total == 0 && game_version.map(str::trim) == Some("1.20") {
+                    let official = search_path(
+                        kind,
+                        query,
+                        game_version,
+                        loader,
+                        category,
+                        index,
+                        page_size,
+                        sort_field,
+                        true,
+                    )?;
+                    if let Ok(response) =
+                        get_api_from_bases(client, &[BASE], &official, 8).await
+                    {
+                        if let Ok(fallback) = map_search_response(response, kind) {
+                            if fallback.total > 0 {
+                                return Ok(fallback);
+                            }
+                        }
+                    }
+                }
+                return Ok(result);
+            }
+            Err(err) => last_error = Some(err),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("Modrinth 接口不可用")))
 }
 
 pub async fn files(
@@ -312,6 +504,7 @@ fn version_view(version: MrVersion) -> Option<CfFileView> {
             Some(file.url.clone())
         },
         game_versions: version.game_versions,
+        loaders: version.loaders,
         release_type: match version.version_type.as_str() {
             "release" => 1,
             "beta" => 2,
@@ -326,6 +519,12 @@ fn version_view(version: MrVersion) -> Option<CfFileView> {
             .filter(|dep| dep.dependency_type == "required")
             .filter_map(|dep| dep.project_id)
             .collect(),
+        disk_only: false,
+        disk_platform: None,
+        disk_url: None,
+        disk_display: None,
+        needs_link: false,
+        links: Vec::new(),
     })
 }
 
@@ -867,6 +1066,59 @@ fn detail_from_raw(
     }
 }
 
+/// 外链解析用的轻量项目卡片：项目名、作者、简介、图标、主页。
+/// 任何一步失败都返回 None，不阻塞文件解析。
+pub async fn project_card(client: &reqwest::Client, project_id: &str) -> Option<CfProject> {
+    let id = project_id.trim();
+    if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        return None;
+    }
+    let project: MrProjectDetail = get_api(client, &format!("/project/{id}")).await.ok()?;
+    let members: Vec<MrTeamMember> = if project.team.trim().is_empty() {
+        Vec::new()
+    } else {
+        get_api_timeout::<Vec<MrTeamMember>>(
+            client,
+            &format!("/team/{}/members", project.team),
+            6,
+        )
+        .await
+        .unwrap_or_default()
+    };
+    let author = members
+        .iter()
+        .find(|member| member.role.eq_ignore_ascii_case("owner"))
+        .or_else(|| members.first())
+        .map(|member| member.user.username.trim().to_string())
+        .unwrap_or_default();
+    let page_type = if project.project_type.is_empty() {
+        "mod".to_string()
+    } else {
+        project.project_type.clone()
+    };
+    let slug = project.slug.clone();
+    let website_url = format!("https://modrinth.com/{page_type}/{slug}");
+    let updated = if project.updated.is_empty() {
+        project.date_modified
+    } else {
+        project.updated
+    };
+    Some(CfProject {
+        source: "modrinth".into(),
+        id: project.id,
+        name: project.title,
+        slug,
+        website_url,
+        summary: project.description,
+        download_count: project.downloads,
+        class_id: 0,
+        logo_url: project.icon_url.unwrap_or_default(),
+        author,
+        updated,
+        categories: project.categories,
+    })
+}
+
 /// 获取 Modrinth 项目详情：简介 Markdown、图库、链接、作者与最近 30 个版本。
 /// 版本或团队成员接口失败时不阻塞基础详情。
 pub async fn project_detail(client: &reqwest::Client, project_id: &str) -> Result<ProjectDetail> {
@@ -879,7 +1131,7 @@ pub async fn project_detail(client: &reqwest::Client, project_id: &str) -> Resul
     let members_path = format!("/team/{}/members", project.team);
     let (versions, members) = tokio::join!(
         async {
-            get_api::<Vec<MrVersion>>(client, &versions_path)
+            get_api_timeout::<Vec<MrVersion>>(client, &versions_path, 8)
                 .await
                 .unwrap_or_default()
         },
@@ -887,7 +1139,7 @@ pub async fn project_detail(client: &reqwest::Client, project_id: &str) -> Resul
             if project.team.trim().is_empty() {
                 Vec::new()
             } else {
-                get_api::<Vec<MrTeamMember>>(client, &members_path)
+                get_api_timeout::<Vec<MrTeamMember>>(client, &members_path, 8)
                     .await
                     .unwrap_or_default()
             }
@@ -899,7 +1151,8 @@ pub async fn project_detail(client: &reqwest::Client, project_id: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::{
-        detail_from_raw, release_query, select_latest, MrProjectDetail, MrTeamMember, MrVersion,
+        detail_from_raw, release_query, search_facets, search_filters, search_path, select_latest,
+        MrProjectDetail, MrTeamMember, MrVersion,
     };
     use std::collections::HashMap;
 
@@ -924,6 +1177,55 @@ mod tests {
             dependencies: Vec::new(),
             files: Vec::new(),
         }
+    }
+
+    /// 搜索筛选必须用 new_filters 的 game_versions：旧 facets 对 MC 1.20 返回 0 条，
+    /// 且加载器 / 类型仍按 categories 过滤，与官方网页一致
+    #[test]
+    fn builds_new_search_filters() {
+        assert_eq!(
+            search_filters("mods", Some("1.20"), None, None).unwrap(),
+            "project_types IN [\"mod\"] AND game_versions IN [\"1.20\"]"
+        );
+        assert_eq!(
+            search_filters("mods", Some("1.20"), Some("forge"), Some("technology")).unwrap(),
+            "project_types IN [\"mod\"] AND game_versions IN [\"1.20\"] AND categories IN [\"forge\"] AND categories IN [\"technology\"]"
+        );
+        assert_eq!(
+            search_filters("modpacks", None, None, None).unwrap(),
+            "project_types IN [\"modpack\"]"
+        );
+        assert_eq!(
+            search_filters("datapacks", Some("1.20.1"), Some("neoforge"), None).unwrap(),
+            "project_types IN [\"datapack\"] AND game_versions IN [\"1.20.1\"] AND categories IN [\"neoforge\"]"
+        );
+        // 引号 / 方括号等特殊字符会被过滤，不能破坏筛选表达式
+        assert_eq!(
+            search_filters("mods", Some("1.20\"] OR 1"), None, None).unwrap(),
+            "project_types IN [\"mod\"] AND game_versions IN [\"1.20OR1\"]"
+        );
+        assert!(search_filters("worlds", Some("1.20"), None, None).is_err());
+    }
+
+    /// 官方用 new_filters，MCIM 镜像只能用旧 facets（镜像会忽略 new_filters）
+    #[test]
+    fn search_path_picks_params_per_source() {
+        let official =
+            search_path("mods", "", Some("1.20"), Some("forge"), None, 0, 20, 2, true).unwrap();
+        assert!(official.contains("new_filters="));
+        assert!(!official.contains("facets="));
+        assert!(official.contains("game_versions"));
+
+        let mirror =
+            search_path("mods", "", Some("1.20"), Some("forge"), None, 0, 20, 2, false).unwrap();
+        assert!(mirror.contains("facets="));
+        assert!(!mirror.contains("new_filters="));
+        assert!(mirror.contains("versions%3A1.20"));
+
+        assert_eq!(
+            search_facets("mods", Some("1.20.1"), Some("forge"), Some("technology")).unwrap(),
+            "[[\"project_type:mod\"],[\"versions:1.20.1\"],[\"categories:forge\"],[\"categories:technology\"]]"
+        );
     }
 
     #[test]
@@ -955,6 +1257,60 @@ mod tests {
             &loaders
         )
         .is_none());
+    }
+
+    /// 第一个源被墙挂起时必须在单源超时内切到下一个源，不能等底层 45 秒重试
+    #[tokio::test]
+    async fn times_out_blocked_source_and_falls_back_to_next() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 只接受连接、不回任何响应，模拟被墙后一直挂起
+        let hanging = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging_addr = hanging.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = hanging.accept().await {
+                sockets.push(socket);
+            }
+        });
+
+        let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = healthy.accept().await {
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let body = "{\"ok\":true}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        #[derive(serde::Deserialize)]
+        struct Sample {
+            ok: bool,
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let first = format!("http://{hanging_addr}");
+        let second = format!("http://{healthy_addr}");
+        let bases = [first.as_str(), second.as_str()];
+        let started = std::time::Instant::now();
+        let value: Sample = super::get_api_from_bases(&client, &bases, "/v2/test", 1)
+            .await
+            .unwrap();
+        assert!(value.ok);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "单源超时未生效，耗时 {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

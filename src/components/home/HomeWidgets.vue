@@ -385,6 +385,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .home-widgets {
+  /* 组件栏独立玻璃参数：覆盖后代的全局玻璃变量，内部条目也一起跟随 */
+  --glass-blur: var(--widgets-glass-blur, 18px);
+  --glass-alpha: var(--widgets-glass-alpha, 0.62);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -392,6 +395,12 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
   container-type: inline-size;
+}
+
+/* 卡片磨砂效果：模糊设为 0 时自然只保留半透明底色 */
+.home-widgets :deep(.card) {
+  backdrop-filter: blur(var(--widgets-glass-blur, 18px)) saturate(1.22);
+  -webkit-backdrop-filter: blur(var(--widgets-glass-blur, 18px)) saturate(1.22);
 }
 
 .home-widgets--dragging {

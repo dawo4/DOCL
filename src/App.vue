@@ -28,9 +28,13 @@ import WoodButton from "./components/WoodButton.vue";
 import { api, type DroppedItem } from "./api";
 import {
   applyTheme,
+  beginUpdateCheck,
+  cancelJob,
+  downloadLauncherUpdate,
   initApp,
   installJava,
   installJavaFromPreflight,
+  installLauncherUpdate,
   launchVersion,
   loadBackground,
   motionAllowed,
@@ -39,6 +43,7 @@ import {
   repairInstance,
   startupUpdate,
   store,
+  updateJob,
   type Page,
 } from "./store";
 
@@ -321,28 +326,98 @@ async function checkStartupUpdate() {
   try {
     const info = await api.updateCheck(config.update_url);
     if (!info.available) return;
+    // 便携版与安装版选不同的更新包，避免便携版自动模式把安装包当 zip 解压
+    const portable = await api.appPortable().catch(() => false);
+    updateBannerHidden.value = false;
+    beginUpdateCheck(info, portable);
     if (config.update_mode === "auto") {
-      const path = await api.updateDownload(info.url, info.latest);
-      startupUpdate.value = { info, path };
-      notify(`已下载新版本 v${info.latest}，可在 设置 → 更新 中安装`);
+      void downloadLauncherUpdate();
     } else {
-      startupUpdate.value = { info, path: null };
-      notify(`发现新版本 v${info.latest}，可在 设置 → 更新 中查看`);
+      notify(`发现新版本 v${info.latest}，可在主界面提示条或 设置 → 更新 中更新`);
     }
   } catch {
     // 静默检查失败交给设置页手动重试
   }
 }
 
-const appStyle = computed(
-  () =>
-    ({
-      "--bg-blur": `${store.config?.background_blur ?? 4}px`,
-      "--glass-blur": `${store.config?.glass_blur ?? 18}px`,
-      "--glass-alpha": String((store.config?.glass_opacity ?? 62) / 100),
-      "--bg-dim": String((store.config?.background_dim ?? 0) / 100),
-    }) as Record<string, string>
+/* ---------- 主界面更新提示条 ---------- */
+const updateBannerHidden = ref(false);
+// 出现新的版本提示时重新展示提示条
+watch(
+  () => startupUpdate.value?.info.latest,
+  () => {
+    updateBannerHidden.value = false;
+  }
 );
+const currentUpdateJob = computed(() => updateJob());
+const updateDownloading = computed(() => {
+  const job = currentUpdateJob.value;
+  return (
+    !!job &&
+    (job.status === "queued" || job.status === "running" || job.status === "paused")
+  );
+});
+const updateJobFailed = computed(() => currentUpdateJob.value?.status === "failed");
+const updatePercentText = computed(() => {
+  const progress = currentUpdateJob.value?.progress;
+  if (!progress) return "";
+  if (progress.bytes_total > 0) {
+    return `${Math.min(100, Math.round((progress.bytes_done / progress.bytes_total) * 100))}%`;
+  }
+  return progress.bytes_done > 0
+    ? `${(progress.bytes_done / 1048576).toFixed(1)} MB`
+    : "";
+});
+const updateActionLabel = computed(() => {
+  const current = startupUpdate.value;
+  if (!current) return "";
+  if (current.path) return "更新并重启";
+  if (updateDownloading.value) return "下载中…";
+  if (updateJobFailed.value) return "重试下载";
+  return "下载更新";
+});
+
+async function handleUpdateBannerAction() {
+  const current = startupUpdate.value;
+  if (!current) return;
+  if (current.path) {
+    try {
+      await installLauncherUpdate();
+    } catch (err) {
+      notify(`启动器更新失败：${String(err)}`, "err");
+    }
+    return;
+  }
+  void downloadLauncherUpdate();
+}
+
+function openUpdateSettings() {
+  store.settingsFocus = "update";
+  store.page = "settings";
+}
+
+async function cancelUpdateDownload() {
+  const job = currentUpdateJob.value;
+  if (job) await cancelJob(job.id);
+}
+
+const appStyle = computed(() => {
+  const config = store.config;
+  const glassBlur = config?.glass_blur ?? 18;
+  const glassOpacity = config?.glass_opacity ?? 62;
+  return {
+    "--bg-blur": `${config?.background_blur ?? 4}px`,
+    "--glass-blur": `${glassBlur}px`,
+    "--glass-alpha": String(glassOpacity / 100),
+    // 启动台主卡片独立玻璃参数；未单独设置时跟随全局
+    "--home-glass-blur": `${config?.home_glass_blur ?? glassBlur}px`,
+    "--home-glass-alpha": String((config?.home_glass_opacity ?? glassOpacity) / 100),
+    // 组件栏卡片独立玻璃参数；未单独设置时跟随全局
+    "--widgets-glass-blur": `${config?.widgets_glass_blur ?? glassBlur}px`,
+    "--widgets-glass-alpha": String((config?.widgets_glass_opacity ?? glassOpacity) / 100),
+    "--bg-dim": String((config?.background_dim ?? 0) / 100),
+  } as Record<string, string>;
+});
 
 /// 界面缩放作用在 body 上，连同 Teleport 到 body 的弹窗与下拉一起缩放；
 /// 木纹与阴影变量写到根节点，保证弹窗、提示等 Teleport 内容也能读到
@@ -522,6 +597,59 @@ const currentView = computed(() => views[store.page as Page]);
 
     <TitleBar />
 
+    <Transition name="update-banner">
+      <div
+        v-if="startupUpdate && startupUpdate.info.available && !updateBannerHidden"
+        class="update-banner"
+      >
+        <AppIcon name="update" :size="14" />
+        <span class="update-banner__text">
+          发现新版本 <strong class="mono">v{{ startupUpdate.info.latest }}</strong>
+        </span>
+        <span
+          v-if="updateDownloading && updatePercentText"
+          class="update-banner__progress muted small mono"
+        >
+          下载中 {{ updatePercentText }}
+        </span>
+        <span
+          v-else-if="startupUpdate.path"
+          class="update-banner__progress muted small"
+        >
+          已下载，可安装
+        </span>
+        <span
+          v-else-if="updateJobFailed"
+          class="update-banner__progress update-banner__progress--err small"
+        >
+          下载失败
+        </span>
+        <span class="update-banner__spacer" />
+        <WoodButton
+          v-if="updateDownloading"
+          variant="ghost"
+          size="sm"
+          @click="cancelUpdateDownload"
+        >
+          取消
+        </WoodButton>
+        <WoodButton
+          v-else
+          variant="primary"
+          size="sm"
+          @click="handleUpdateBannerAction"
+        >
+          {{ updateActionLabel }}
+        </WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="openUpdateSettings">
+          详情
+        </WoodButton>
+        <WoodButton variant="ghost" size="sm" @click="updateBannerHidden = true">
+          稍后
+        </WoodButton>
+      </div>
+    </Transition>
+
     <main class="main" :class="{ 'main--flush': store.page === 'home' }">
       <Transition name="page" mode="out-in">
         <component :is="currentView" :key="store.page" />
@@ -610,7 +738,7 @@ const currentView = computed(() => views[store.page as Page]);
           取消
         </WoodButton>
         <WoodButton variant="ghost" size="sm" @click="feedbackPreflight">
-          <AppIcon name="alert" :size="13" />
+          <AppIcon name="help" :size="13" />
           反馈
         </WoodButton>
         <WoodButton
@@ -802,6 +930,41 @@ const currentView = computed(() => views[store.page as Page]);
 
 .toast-enter-from,
 .toast-leave-to {
+  opacity: 0;
+}
+
+.update-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 16px;
+  background: var(--panel);
+  border-bottom: 2px solid var(--frame);
+  color: var(--walnut-deep);
+  position: relative;
+  z-index: 18;
+}
+
+.update-banner__text {
+  font-size: var(--text-sm);
+}
+
+.update-banner__spacer {
+  flex: 1;
+}
+
+.update-banner__progress--err {
+  color: var(--danger);
+}
+
+.update-banner-enter-active,
+.update-banner-leave-active {
+  transition: opacity var(--dur-1) ease;
+}
+
+.update-banner-enter-from,
+.update-banner-leave-to {
   opacity: 0;
 }
 </style>

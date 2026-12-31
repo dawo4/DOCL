@@ -1,6 +1,8 @@
 {
-  "version": "1.8.2",
-  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.2/DOCL_1.8.2_x64-setup.exe",
-  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.2/DOCL_1.8.2_portable.zip",
-  "notes": "启动台右侧升级为可自定义的组件栏：支持新闻、下载、账号、便签、陶瓦联机、最近服务器、游玩统计、收藏夹、最近实例、运行环境与日志组件，内联编辑可拖拽排序、调整尺寸（含动态「占满整栏」）、开关与恢复默认；新增启动台简洁模式与半透明毛玻璃启动卡片。实例管理新增重命名目录、复制实例与配置文件保存前自动备份，设置页支持从 CurseForge App 与 Prism / MultiMC 接管；联机新增 Quilt 服务端、局域网多地址与公网地址查询、服务端 Mod 勾选同步、控制台筛选与复制；Mod 检查支持一键禁用重复 / 冲突文件。新增页面按需加载、损坏 Mod 重新下载与 Embeddium / Indium 自动修复、反馈诊断包导出，全面更新 Minecraft 风格主题与内置底图并新增圣诞主题；修复显卡驱动崩溃误报，新增缺失 Mod 内容规则，同时加固配置原子写入、启动会话互斥与日志脱敏。"
+  "version": "1.8.3",
+  "url": "https://github.com/dawo4/DOCL/releases/download/v1.8.3/DOCL_1.8.3_x64-setup.exe",
+  "portable_url": "https://github.com/dawo4/DOCL/releases/download/v1.8.3/DOCL_1.8.3_portable.zip",
+  "sha256": "3c4ae84a029b269aa5c1a461493bfa232ebc14d508194f8a599fc4a8dac77fb4",
+  "portable_sha256": "328dfe64f1da10adeda27f15647a2ad9695ce64312085b5c5eb9cc8ca83ffea9",
+  "notes": "启动器更新支持一键被动安装（/P /UPDATE /R）与更新包 SHA256 校验，主界面新增更新提示条并接入统一下载队列；外链下载支持项目页元数据展示、来源识别与实时「连接详情」，分块连接上限提升至 128 并接入整合包等大文件下载；新增 BBSMC / XyeBBS 国内资源社区与「汉化」分类、多选来源记忆、二维码展示；新增樱花联机（SakuraFrp）隧道管理、签到入口与启动台小组件；投影 3D 预览改用真实方块贴图并支持逐层预览与中文材料名；启动台玻璃材质可独立设置；新增 31 个语义图标并拆分复用；修复 Modrinth 1.20 搜索无结果、旧版 Forge 版本 jar 被覆盖、Mod 前置误报、Forge / NeoForge 自包含版本 jar、下载断线续传与 BBSMC 错误提示等问题。"
 }

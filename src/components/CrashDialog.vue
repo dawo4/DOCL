@@ -497,7 +497,7 @@ onMounted(() => {
     </div>
 
     <div v-else-if="error" class="crash-error">
-      <AppIcon name="alert" :size="16" />
+      <AppIcon name="error" :size="16" />
       {{ error }}
       <WoodButton variant="ghost" size="sm" @click="load">重试</WoodButton>
     </div>
@@ -508,7 +508,7 @@ onMounted(() => {
         :class="{ 'crash-headline--ok': report.found && !report.matches.length }"
       >
         <span class="crash-headline__icon">
-          <AppIcon :name="report.matches.length ? 'alert' : 'check'" :size="18" />
+          <AppIcon :name="report.matches.length ? 'warning' : 'check'" :size="18" />
         </span>
         <div class="crash-headline__text">
           <strong>{{ report.headline }}</strong>
@@ -660,7 +660,7 @@ onMounted(() => {
             :disabled="exporting"
             @click="exportReport"
           >
-            <AppIcon name="download" :size="13" />
+            <AppIcon name="export" :size="13" />
             {{ exporting ? "导出中…" : "导出报告" }}
           </WoodButton>
           <WoodButton
@@ -673,7 +673,7 @@ onMounted(() => {
             {{ sharing ? "上传中…" : "分享日志" }}
           </WoodButton>
           <WoodButton variant="ghost" size="sm" @click="openLogDir">
-            <AppIcon name="folder" :size="13" />
+            <AppIcon name="folder-open" :size="13" />
             日志目录
           </WoodButton>
           <WoodButton
@@ -682,7 +682,7 @@ onMounted(() => {
             size="sm"
             @click="openFeedbackDialog"
           >
-            <AppIcon name="alert" :size="13" />
+            <AppIcon name="help" :size="13" />
             生成反馈内容
           </WoodButton>
           <WoodButton variant="ghost" size="sm" @click="openFeedbackDialog">

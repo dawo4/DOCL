@@ -99,7 +99,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
             </div>
             <span class="log-head__spacer" />
             <button class="log-tool" @click="openCrashDialog()">
-              <AppIcon name="alert" :size="13" />
+              <AppIcon name="warning" :size="13" />
               崩溃分析
             </button>
             <span class="log-head__divider" />

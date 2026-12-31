@@ -182,6 +182,8 @@ pub async fn detail(client: &reqwest::Client, source: &str, id: &str) -> Result<
             crate::curseforge::project_detail(client, mod_id).await
         }
         "ftb" => crate::ftb::project_detail(client, &id).await,
+        "bbsmc" => crate::bbsmc::project_detail(client, &id).await,
+        "xyebbs" => crate::xyebbs::project_detail(client, &id).await,
         other => bail!("暂不支持的资源来源：{other}"),
     };
     match fetched {

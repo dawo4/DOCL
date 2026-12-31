@@ -56,6 +56,7 @@ describe("widgetDefinition", () => {
       "account",
       "notes",
       "terracotta",
+      "sakura",
       "servers",
       "playtime",
       "favorites",
@@ -66,6 +67,10 @@ describe("widgetDefinition", () => {
     expect(widgetDefinition("notes")?.name).toBe("便签");
     expect(widgetDefinition("news")?.allowedSizes).toEqual(["tall", "large", "full"]);
     expect(widgetDefinition("terracotta")?.name).toBe("陶瓦联机");
+    expect(widgetDefinition("sakura")?.name).toBe("樱花联机");
+    expect(widgetDefinition("sakura")?.defaultSize).toBe("tall");
+    expect(normalizeHomeWidgetSize("sakura", "wide")).toBe("tall");
+    expect(normalizeHomeWidgetSize("sakura", "large")).toBe("large");
     expect(widgetDefinition("favorites")?.name).toBe("收藏夹");
     expect(widgetDefinition("runtime")?.name).toBe("运行环境");
     expect(widgetDefinition("manage" as HomeWidgetId)).toBeUndefined();

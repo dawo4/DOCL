@@ -56,3 +56,11 @@ if (Test-Path $exe) {
         Write-Host "Self check passed: user profile path not found in exe" -ForegroundColor Green
     }
 }
+
+# Print installer SHA256 for update.json (manifest sha256 field).
+$conf = Get-Content (Join-Path $repoRoot "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
+$installer = Join-Path $repoRoot ("src-tauri\target\release\bundle\nsis\DOCL_{0}_x64-setup.exe" -f $conf.version)
+if (Test-Path $installer) {
+    $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+    Write-Host ("installer sha256: {0}" -f $hash)
+}

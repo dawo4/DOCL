@@ -858,27 +858,48 @@ pub fn build(
     if fml_startup {
         jar_id = None;
     }
+    let (game_version, loader) = install::context_from(version_id, detail, &merged.chain);
+    // 只有补丁客户端留在 libraries 的加载器（Forge 1.17+ / NeoForge）才要求版本 jar
+    // 等于原版客户端；旧版 Forge 的版本 jar 本身就是补丁客户端，不能用原版 SHA1 覆盖
+    let expected_client_sha1 = if install::expects_vanilla_client_jar(&game_version, &loader) {
+        detail
+            .downloads
+            .as_ref()
+            .and_then(|downloads| downloads.client.as_ref())
+            .map(|client| client.sha1.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     if let Some(source_id) = jar_id.as_deref() {
-        if source_id != version_id {
-            let source = game_root
-                .join("versions")
-                .join(source_id)
-                .join(format!("{source_id}.jar"));
-            let dest = game_root
-                .join("versions")
-                .join(version_id)
-                .join(format!("{version_id}.jar"));
-            if source.exists() && !dest.exists() {
-                let parent = dest
-                    .parent()
-                    .ok_or_else(|| anyhow!("无效的版本路径：{}", dest.display()))?;
-                std::fs::create_dir_all(parent)?;
-                std::fs::copy(&source, &dest)
-                    .with_context(|| format!("复制游戏本体失败：{}", dest.display()))?;
+        let dest = game_root
+            .join("versions")
+            .join(version_id)
+            .join(format!("{version_id}.jar"));
+        let dest_wrong = !dest.exists()
+            || (!expected_client_sha1.is_empty()
+                && !install::sha1_file_matches(&dest, &expected_client_sha1));
+        if dest_wrong {
+            // 统一按原版 SHA1 选来源：旧版 DOCL 误复制的补丁 jar 不能继续传播，
+            // 优先使用期望来源，来源也不对时回退到 versions/<游戏版本>/<游戏版本>.jar
+            if let Some(source) = install::resolve_client_jar_source(
+                cfg,
+                source_id,
+                &expected_client_sha1,
+                &game_version,
+            ) {
+                if source != dest {
+                    let parent = dest
+                        .parent()
+                        .ok_or_else(|| anyhow!("无效的版本路径：{}", dest.display()))?;
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::copy(&source, &dest)
+                        .with_context(|| format!("复制游戏本体失败：{}", dest.display()))?;
+                }
             }
-            if dest.exists() {
-                jar_id = Some(version_id.to_string());
-            }
+        }
+        if dest.exists() {
+            jar_id = Some(version_id.to_string());
         }
     }
 
@@ -888,15 +909,28 @@ pub fn build(
     let extra_classpath = extra_classpath_entries(cfg, version_id, detail);
     let classpath_entries = {
         let mut entries = install::merged_classpath_entries(cfg, detail, jar_id.as_deref());
-        // Forge / NeoForge 的版本 jar 是补丁后的客户端，不含 version.json；
-        // CustomSkinLoader 这类按版本适配的 Mod 会退回「版本 0」并把旧补丁打到新类上直接崩。
-        // 这里补一个只含 version.json 的小包，模拟官方启动器的 classpath。
-        if let Some(root_id) = merged.chain.last() {
-            if jar_id.as_deref() != Some(root_id.as_str()) {
-                if let Some(meta) = version_meta_jar(&game_root, root_id) {
-                    if !entries.contains(&meta) {
-                        entries.push(meta);
-                    }
+        // CustomSkinLoader 这类按版本适配的 Mod 需要 classpath 上存在 version.json。
+        // 正常版本 jar 就是原版客户端、自带 version.json；但旧版 DOCL 曾把 Forge 补丁客户端
+        // 复制成版本 jar（里面没有 version.json），这里按游戏版本补一个只含 version.json 的小包。
+        let version_jar_has_meta = jar_id
+            .as_deref()
+            .map(|id| {
+                let jar = game_root
+                    .join("versions")
+                    .join(id)
+                    .join(format!("{id}.jar"));
+                version_json_from_jar(&jar).is_some()
+            })
+            .unwrap_or(false);
+        if !version_jar_has_meta {
+            let meta_id = if !game_version.is_empty() {
+                game_version.clone()
+            } else {
+                merged.chain.last().cloned().unwrap_or_default()
+            };
+            if let Some(meta) = version_meta_jar(&game_root, &meta_id) {
+                if !entries.contains(&meta) {
+                    entries.push(meta);
                 }
             }
         }
@@ -1553,6 +1587,8 @@ mod extra_classpath_tests {
             main_class: Some(main_class.into()),
             assets: None,
             client_version: None,
+            release_time: None,
+            time: None,
             asset_index: None,
             downloads: None,
             libraries: Vec::new(),

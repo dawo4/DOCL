@@ -517,7 +517,7 @@ fn known_conflicts(installed: &[InstalledModInfo], files: &[String]) -> Vec<ModC
 pub fn check(cfg: &Config, version_id: &str) -> Result<ModCheckReport> {
     let mods_dir = crate::instance::game_dir(cfg, version_id).join("mods");
     let (_, loader) = crate::install::instance_context(cfg, version_id)?;
-    let installed = crate::moddeps::installed_meta(&mods_dir);
+    let installed = crate::moddeps::installed_meta_deep(&mods_dir);
     let files = jar_files(&mods_dir);
     let dependencies = crate::moddeps::declared_dependencies(&mods_dir, &loader);
     let (missing, mismatched, unparsed) = evaluate(&installed, &dependencies);

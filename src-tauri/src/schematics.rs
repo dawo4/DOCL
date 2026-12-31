@@ -260,7 +260,11 @@ fn parse_litematic(path: &Path) -> Result<SchematicInfo> {
 #[derive(Debug, Clone, Serialize)]
 pub struct MaterialCount {
     pub name: String,
+    /// 中文显示名（没有对应翻译时为空）
+    pub display_name: Option<String>,
     pub count: i64,
+    /// 找不到贴图时前端回退用的颜色
+    pub color: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -278,6 +282,8 @@ pub struct SchematicScene {
     pub blocks: Vec<u64>,
     /// 调色板颜色，`#rrggbb`
     pub palette: Vec<String>,
+    /// 调色板对应的方块名（与 `palette` 下标一致），供解析贴图
+    pub palette_names: Vec<String>,
     pub visible: u32,
     pub total: i64,
     pub truncated: bool,
@@ -1151,6 +1157,14 @@ pub fn materials(
 ) -> Result<SchematicMaterials> {
     let path = resolve_file(cfg, version_id, subdir, name)?;
     let doc = read_doc(&path)?;
+    let names: Vec<String> = doc
+        .palette
+        .iter()
+        .zip(doc.counts.iter())
+        .filter(|(_, count)| **count > 0)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let translations = crate::blocktextures::localized_names(cfg, version_id, &names);
     let mut items: Vec<MaterialCount> = doc
         .palette
         .iter()
@@ -1158,7 +1172,9 @@ pub fn materials(
         .filter(|(_, count)| **count > 0)
         .map(|(name, count)| MaterialCount {
             name: name.clone(),
+            display_name: translations.get(name).cloned(),
             count: *count,
+            color: scene_color(name),
         })
         .collect();
     items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
@@ -1188,28 +1204,6 @@ pub fn export_materials(
     Ok(materials.items.len() as u32)
 }
 
-fn cull_blocks(blocks: &[RawBlock]) -> Vec<RawBlock> {
-    let set: HashSet<(i32, i32, i32)> = blocks.iter().map(|item| (item.x, item.y, item.z)).collect();
-    blocks
-        .iter()
-        .filter(|item| {
-            [
-                (1, 0, 0),
-                (-1, 0, 0),
-                (0, 1, 0),
-                (0, -1, 0),
-                (0, 0, 1),
-                (0, 0, -1),
-            ]
-            .iter()
-            .any(|(dx, dy, dz)| {
-                !set.contains(&(item.x + dx, item.y + dy, item.z + dz))
-            })
-        })
-        .cloned()
-        .collect()
-}
-
 fn pack_block(block: &RawBlock, scale: f64) -> u64 {
     let x = ((block.x as f64) * scale).round().clamp(0.0, 4095.0) as u64;
     let y = ((block.y as f64) * scale).round().clamp(0.0, 4095.0) as u64;
@@ -1222,11 +1216,8 @@ pub fn scene(cfg: &Config, version_id: &str, subdir: &str, name: &str) -> Result
     let path = resolve_file(cfg, version_id, subdir, name)?;
     let doc = read_doc(&path)?;
     let total = doc.total;
-    let mut blocks = if doc.blocks.len() <= 250_000 {
-        cull_blocks(&doc.blocks)
-    } else {
-        doc.blocks
-    };
+    // 不再剔除被六面包围的内部方块：逐层预览需要看到每一层的完整截面
+    let mut blocks = doc.blocks;
     let mut truncated = doc.truncated;
     if blocks.len() > MAX_SCENE_BLOCKS {
         let stride = (blocks.len() as f64 / MAX_SCENE_BLOCKS as f64).ceil() as usize;
@@ -1240,6 +1231,7 @@ pub fn scene(cfg: &Config, version_id: &str, subdir: &str, name: &str) -> Result
         1.0
     };
     let palette: Vec<String> = doc.palette.iter().map(|name| scene_color(name)).collect();
+    let palette_names = doc.palette.clone();
     let packed: Vec<u64> = blocks.iter().map(|block| pack_block(block, scale)).collect();
     Ok(SchematicScene {
         width: doc.width,
@@ -1248,6 +1240,7 @@ pub fn scene(cfg: &Config, version_id: &str, subdir: &str, name: &str) -> Result
         visible: packed.len() as u32,
         blocks: packed,
         palette,
+        palette_names,
         total,
         truncated,
     })
@@ -1622,6 +1615,8 @@ pub struct ProjectionModStatus {
     pub litematica: Option<String>,
     pub malilib: Option<String>,
     pub worldedit: Option<String>,
+    /// Forge / NeoForge 使用非官方移植 Forgematica + MaFgLib
+    pub forgematica: bool,
 }
 
 /// 只读本地 jar 元数据，返回投影相关 Mod 的版本（没有版本号时返回「已安装」）。
@@ -1649,11 +1644,37 @@ pub fn projection_mod_status(cfg: &Config, version_id: &str) -> Result<Projectio
             })
             .or_else(|| by_file(keyword))
     };
+    let forge_port = list.iter().any(|item| {
+        let file = item.file.to_ascii_lowercase();
+        let id = item.id.to_ascii_lowercase();
+        file.contains("forgematica") || id.contains("forgematica")
+    }) || by_file("forgematica").is_some();
     Ok(ProjectionModStatus {
-        litematica: version_of("litematica"),
-        malilib: version_of("malilib"),
+        litematica: version_of("litematica")
+            .or_else(|| forge_port.then(|| version_of("forgematica")).flatten()),
+        malilib: version_of("malilib")
+            .or_else(|| forge_port.then(|| version_of("mafglib")).flatten()),
         worldedit: version_of("worldedit"),
+        forgematica: forge_port,
     })
+}
+
+/// 一键安装投影 Mod 的目标：Fabric / Quilt 用官方 Litematica + MaLiLib，
+/// Forge / NeoForge 用非官方移植 Forgematica + MaFgLib（官方没有现代 Forge 构建）。
+fn projection_targets(
+    loader: &str,
+) -> Option<&'static [(&'static str, &'static str, &'static str)]> {
+    match loader {
+        "fabric" | "quilt" => Some(&[
+            ("malilib", "MaLiLib", "malilib"),
+            ("litematica", "Litematica", "litematica"),
+        ]),
+        "forge" | "neoforge" => Some(&[
+            ("mafglib", "MaFgLib", "mafglib"),
+            ("forgematica", "Forgematica", "forgematica"),
+        ]),
+        _ => None,
+    }
 }
 
 /// 一键安装 Litematica + MaLiLib；已存在的文件会被跳过，不重复下载。
@@ -1668,6 +1689,9 @@ pub async fn install_projection_mods(
     if loader.is_empty() || loader == "vanilla" {
         bail!("原版实例不能安装投影 Mod，请先安装 Fabric / Forge / NeoForge");
     }
+    let Some(targets) = projection_targets(&loader) else {
+        bail!("当前加载器 {loader} 不支持一键安装投影 Mod，请手动安装 Litematica / Forgematica");
+    };
     let mods_dir = crate::instance::content_dir(cfg, instance_id, "mods")?;
     let has_mod = |keyword: &str| -> bool {
         std::fs::read_dir(&mods_dir)
@@ -1682,10 +1706,7 @@ pub async fn install_projection_mods(
             .unwrap_or(false)
     };
     let mut ready = Vec::new();
-    for (slug, label, keyword) in [
-        ("malilib", "MaLiLib", "malilib"),
-        ("litematica", "Litematica", "litematica"),
-    ] {
+    for &(slug, label, keyword) in targets {
         // 已经装过（文件名可能随版本变化）就不再下载一份
         if !has_mod(keyword) {
             crate::moddeps::install_project(
@@ -1935,6 +1956,8 @@ mod tests {
         assert_eq!(scene.visible, 3);
         assert_eq!(scene.total, 3);
         assert!(scene.palette.iter().any(|color| color.starts_with('#')));
+        assert!(scene.palette_names.iter().any(|name| name == "stone"));
+        assert!(materials.items.iter().all(|item| item.color.starts_with('#')));
 
         let preview = preview(&cfg, "1.21.1", "", "blocks.litematic").unwrap();
         assert!(preview.unwrap().starts_with("data:image/png;base64,"));
@@ -2093,6 +2116,33 @@ mod tests {
 
         let doc = read_doc(&path).unwrap();
         assert_eq!((doc.width, doc.height, doc.length), (3, 2, 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn projection_targets_match_loader() {
+        let fabric = super::projection_targets("fabric").unwrap();
+        assert!(fabric.iter().any(|(slug, ..)| *slug == "litematica"));
+        assert!(super::projection_targets("quilt").is_some());
+        let forge = super::projection_targets("forge").unwrap();
+        assert!(forge.iter().any(|(slug, ..)| *slug == "forgematica"));
+        assert!(super::projection_targets("neoforge").is_some());
+        assert!(super::projection_targets("vanilla").is_none());
+        assert!(super::projection_targets("liteloader").is_none());
+    }
+
+    #[test]
+    fn projection_status_detects_forgematica_port() {
+        let root = temp_dir("forge-port");
+        let cfg = cfg_for(&root);
+        let mods = root.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("Forgematica-0.1.13-mc1.20.1.jar"), b"x").unwrap();
+        std::fs::write(mods.join("MaFgLib-0.1.14-mc1.20.1.jar"), b"x").unwrap();
+        let status = super::projection_mod_status(&cfg, "test").unwrap();
+        assert!(status.forgematica);
+        assert_eq!(status.litematica.as_deref(), Some("已安装"));
+        assert_eq!(status.malilib.as_deref(), Some("已安装"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

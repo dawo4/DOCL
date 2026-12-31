@@ -16,22 +16,25 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// 单个链接最多开几个连接；再高对源站和本机都没好处
-const MAX_SEGMENTS: u32 = 8;
+/// 单个链接最多允许的分块连接数；设置里的值会按这个上限截断
+pub(crate) const MAX_SEGMENTS: u32 = 128;
 /// 小于这个体积不分块：小文件的分块开销比收益大
-const SEGMENT_THRESHOLD: u64 = 4 * 1024 * 1024;
+pub(crate) const SEGMENT_THRESHOLD: u64 = 4 * 1024 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_BUFFER: usize = 256 * 1024;
-/// 单分块的速度探测窗口与下限：低于 256 KB/s 视为慢源，交给上层重试换源
+/// 速度探测窗口与任务总速度下限：总速度低于 1 MB/s 视为慢源，交给上层重试换源。
+/// 阈值会按当前段数折算到每个分块，高并发下不会因为每段分到的带宽变小而误判。
 const SLOW_PROBE_WINDOW: Duration = Duration::from_secs(6);
-const SLOW_SEGMENT_BPS: f64 = 256.0 * 1024.0;
+const SLOW_TOTAL_BPS: f64 = 1024.0 * 1024.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkMeta {
     pub url: String,
     pub final_url: String,
+    /// 最终下载地址的域名
+    pub host: String,
     pub file_name: String,
     pub size: u64,
     pub content_type: String,
@@ -42,6 +45,99 @@ pub struct LinkMeta {
     /// 按扩展名给出的初步分类；压缩包要下载后再细判
     pub kind: String,
     pub label: String,
+    /// 来源平台标识：modrinth / curseforge / github / bbsmc / xyebbs / netdisk / direct / magnet
+    pub source: String,
+    /// 来源平台展示名
+    pub source_label: String,
+    /// 项目页解析出的项目信息；普通直链为空
+    pub project_name: String,
+    pub project_author: String,
+    pub project_summary: String,
+    pub project_icon: String,
+    pub project_url: String,
+    /// 版本信息（项目页解析才有）
+    pub version_name: String,
+    pub game_versions: Vec<String>,
+    pub loaders: Vec<String>,
+    /// 1 正式版 / 2 Beta / 3 Alpha / 0 未知
+    pub release_type: i32,
+    pub file_date: String,
+    pub dependencies: u32,
+    /// 磁力链接 info hash
+    pub info_hash: String,
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|value| value.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// 直链来源平台识别：只按最终域名/已知加速域名判断，不联网。
+fn platform_for_host(host: &str) -> (&'static str, &'static str) {
+    let host = host.trim().to_ascii_lowercase();
+    let is = |suffix: &str| host == suffix || host.ends_with(&format!(".{suffix}"));
+    if is("modrinth.com") {
+        ("modrinth", "Modrinth")
+    } else if is("forgecdn.net") || is("curseforge.com") {
+        ("curseforge", "CurseForge")
+    } else if is("github.com")
+        || is("githubusercontent.com")
+        || host.contains("ghproxy")
+        || host.contains("gh-proxy")
+    {
+        ("github", "GitHub")
+    } else if is("bbsmc.net") {
+        ("bbsmc", "BBSMC")
+    } else if is("xyebbs.com") || host.contains("xyebbs") {
+        ("xyebbs", "XyeBBS")
+    } else if is_netdisk(&host) {
+        ("netdisk", "网盘")
+    } else {
+        ("direct", "直链")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_meta(
+    url: String,
+    final_url: String,
+    file_name: String,
+    size: u64,
+    content_type: String,
+    supports_range: bool,
+    validator: String,
+    kind: &str,
+    label: &str,
+) -> LinkMeta {
+    let host = host_of(&final_url);
+    LinkMeta {
+        url,
+        final_url,
+        host,
+        file_name,
+        size,
+        content_type,
+        supports_range,
+        validator,
+        kind: kind.to_string(),
+        label: label.to_string(),
+        source: "direct".into(),
+        source_label: "直链".into(),
+        project_name: String::new(),
+        project_author: String::new(),
+        project_summary: String::new(),
+        project_icon: String::new(),
+        project_url: String::new(),
+        version_name: String::new(),
+        game_versions: Vec::new(),
+        loaders: Vec::new(),
+        release_type: 0,
+        file_date: String::new(),
+        dependencies: 0,
+        info_hash: String::new(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -331,42 +427,49 @@ async fn resolve_modrinth(
             .unwrap_or_default(),
         None => (String::new(), String::new()),
     };
-    // 链接明确指向某个版本时优先按版本 ID 取，取不到再退回最新匹配文件
-    if let Some(version) = pinned_version {
-        if let Ok(Some(file)) = crate::modrinth::version_file(client, version).await {
-            let has_url = file
-                .download_url
-                .as_deref()
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            if has_url {
-                return meta_from_file(file, category, slug);
+    let project_fut = crate::modrinth::project_card(client, slug);
+    let file_fut = async {
+        // 链接明确指向某个版本时优先按版本 ID 取，取不到再退回最新匹配文件
+        if let Some(version) = pinned_version {
+            if let Ok(Some(file)) = crate::modrinth::version_file(client, version).await {
+                let has_url = file
+                    .download_url
+                    .as_deref()
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false);
+                if has_url {
+                    return Ok(file);
+                }
             }
         }
-    }
-    // 只有 Mod / 插件按加载器过滤；资源包、光影、数据包的 loader 字段不是实例加载器
-    let loader_filter = if matches!(category, "mod" | "plugin") && !loader.is_empty() {
-        Some(loader.as_str())
-    } else {
-        None
+        // 只有 Mod / 插件按加载器过滤；资源包、光影、数据包的 loader 字段不是实例加载器
+        let loader_filter = if matches!(category, "mod" | "plugin") && !loader.is_empty() {
+            Some(loader.as_str())
+        } else {
+            None
+        };
+        let files = crate::modrinth::files(
+            client,
+            slug,
+            (!game_version.is_empty()).then_some(game_version.as_str()),
+            loader_filter,
+        )
+        .await?;
+        files
+            .into_iter()
+            .find(|file| file.download_url.is_some())
+            .ok_or_else(|| anyhow!("这个项目没有适配当前实例的文件，请换一个版本或先切换实例"))
     };
-    let files = crate::modrinth::files(
-        client,
-        slug,
-        (!game_version.is_empty()).then_some(game_version.as_str()),
-        loader_filter,
-    )
-    .await?;
-    let Some(file) = files.into_iter().find(|file| file.download_url.is_some()) else {
-        bail!("这个项目没有适配当前实例的文件，请换一个版本或先切换实例");
-    };
-    meta_from_file(file, category, slug)
+    let (project, file) = tokio::join!(project_fut, file_fut);
+    let file = file?;
+    meta_from_file(file, category, slug, project.as_ref())
 }
 
 fn meta_from_file(
     file: crate::curseforge::CfFileView,
     category: &str,
     slug: &str,
+    project: Option<&crate::curseforge::CfProject>,
 ) -> Result<LinkMeta> {
     let Some(url) = file.download_url.clone().filter(|value| !value.is_empty()) else {
         bail!("项目「{slug}」没有可下载的文件");
@@ -379,17 +482,38 @@ fn meta_from_file(
         "mod" | "plugin" => ("mods", "模组"),
         _ => guess_kind(&file_name),
     };
-    Ok(LinkMeta {
-        url: url.clone(),
-        final_url: url,
+    let mut meta = new_meta(
+        url.clone(),
+        url,
         file_name,
-        size: file.size,
-        content_type: String::new(),
-        supports_range: true,
-        validator: String::new(),
-        kind: kind.to_string(),
-        label: label.to_string(),
-    })
+        file.size,
+        String::new(),
+        true,
+        String::new(),
+        kind,
+        label,
+    );
+    meta.source = "modrinth".into();
+    meta.source_label = "Modrinth".into();
+    meta.project_name = project.map(|item| item.name.clone()).unwrap_or_default();
+    meta.project_author = project.map(|item| item.author.clone()).unwrap_or_default();
+    meta.project_summary = project.map(|item| item.summary.clone()).unwrap_or_default();
+    meta.project_icon = project.map(|item| item.logo_url.clone()).unwrap_or_default();
+    meta.project_url = project
+        .map(|item| item.website_url.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("https://modrinth.com/{category}/{slug}"));
+    meta.version_name = if file.name.trim().is_empty() {
+        file.file_name.clone()
+    } else {
+        file.name.clone()
+    };
+    meta.game_versions = file.game_versions.clone();
+    meta.loaders = file.loaders.clone();
+    meta.release_type = file.release_type;
+    meta.file_date = file.file_date.clone();
+    meta.dependencies = file.dependencies.len() as u32;
+    Ok(meta)
 }
 
 fn parse_content_range_total(value: &str) -> Option<u64> {
@@ -433,10 +557,19 @@ fn raw_from_response(resp: &reqwest::Response) -> RawMeta {
             .get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string),
+        // 弱 ETag 不能用于 If-Range（服务器会忽略并返回 200），退回 Last-Modified
         validator: headers
             .get(ETAG)
-            .or_else(|| headers.get(LAST_MODIFIED))
             .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.starts_with("W/"))
+            .or_else(|| {
+                headers
+                    .get(LAST_MODIFIED)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
             .unwrap_or("")
             .to_string(),
     }
@@ -461,6 +594,44 @@ fn with_ua(builder: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuild
     match ua_for(url) {
         Some(ua) => builder.header(USER_AGENT, ua),
         None => builder,
+    }
+}
+
+/// 探测请求（HEAD / Range）被源站拒绝或连接失败时，如果 URL 本身就是常见文件直链，
+/// 返回一个“无元数据”的占位结果，让下载器直接 GET 整个文件，
+/// 避免 BBSMC 这类 CDN 对 HEAD/Range 不友好时「仅下载文件」在探测阶段就失败。
+fn direct_file_fallback(url: &str) -> Option<RawMeta> {
+    let name = file_name_from_url(url)?;
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext.is_empty()
+        || matches!(
+            ext.as_str(),
+            "html" | "htm" | "php" | "asp" | "aspx" | "jsp"
+        )
+    {
+        return None;
+    }
+    Some(RawMeta {
+        final_url: url.to_string(),
+        size: 0,
+        content_type: String::new(),
+        supports_range: false,
+        disposition: None,
+        validator: String::new(),
+    })
+}
+
+/// 给下载失败信息追加 BBSMC CDN 的友好提示；其他域名保持原样。
+fn with_bbsmc_hint(url: &str, message: String) -> String {
+    let hint = crate::download::bbsmc_cdn_hint(url);
+    if hint.is_empty() {
+        message
+    } else {
+        format!("{message}。{hint}")
     }
 }
 
@@ -495,11 +666,39 @@ async fn probe_headers(client: &reqwest::Client, url: &str) -> Result<RawMeta> {
             if let Some(meta) = head_meta {
                 return Ok(meta);
             }
-            return Err(err).with_context(|| format!("无法连接：{url}"));
+            // 部分 CDN 对 Range 请求不稳定，退一步用普通 GET 拿响应头
+            if let Ok(full) = with_ua(client.get(url), url)
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(HEAD_TIMEOUT)
+                .send()
+                .await
+            {
+                if full.status().is_success() {
+                    return Ok(raw_from_response(&full));
+                }
+            }
+            if let Some(meta) = direct_file_fallback(url) {
+                return Ok(meta);
+            }
+            return Err(err).with_context(|| with_bbsmc_hint(url, format!("无法连接：{url}")));
         }
     };
     if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
         if let Some(meta) = head_meta {
+            return Ok(meta);
+        }
+        // Range 被拒时再试普通 GET；直链文件即使拿不到响应头也允许直接下载
+        if let Ok(full) = with_ua(client.get(url), url)
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(HEAD_TIMEOUT)
+            .send()
+            .await
+        {
+            if full.status().is_success() {
+                return Ok(raw_from_response(&full));
+            }
+        }
+        if let Some(meta) = direct_file_fallback(url) {
             return Ok(meta);
         }
         bail!("服务器返回 {}", resp.status());
@@ -567,8 +766,12 @@ async fn resolve_curseforge(
     };
     let mod_id: i64 = project.id.parse().context("CurseForge 项目 ID 无效")?;
 
-    let file = if let Some(file_id) = file_id {
-        crate::curseforge::file_download(client, mod_id, file_id, true).await?
+    let (file, view) = if let Some(file_id) = file_id {
+        let (download, view) = tokio::join!(
+            crate::curseforge::file_download(client, mod_id, file_id, true),
+            crate::curseforge::file_view(client, mod_id, file_id, true)
+        );
+        (download?, view)
     } else {
         let game_version = if game_version.is_empty() {
             None
@@ -581,25 +784,51 @@ async fn resolve_curseforge(
             Some(loader.as_str())
         };
         let files = crate::curseforge::files(client, mod_id, game_version, loader).await?;
-        let Some(first) = files.into_iter().next() else {
+        let Some(view) = files.into_iter().next() else {
             bail!("这个项目没有适配当前实例的文件，请换一个版本或先切换实例");
         };
-        let file_id: i64 = first.id.parse().context("CurseForge 文件 ID 无效")?;
-        crate::curseforge::file_download(client, mod_id, file_id, true).await?
+        let file_id: i64 = view.id.parse().context("CurseForge 文件 ID 无效")?;
+        let file = crate::curseforge::file_download(client, mod_id, file_id, true).await?;
+        (file, Some(view))
     };
 
     let (kind, label) = cf_kind(class_id);
-    Ok(LinkMeta {
-        url: file.url.clone(),
-        final_url: file.url,
-        file_name: sanitize_file_name(&file.name),
-        size: file.size,
-        content_type: String::new(),
-        supports_range: true,
-        validator: String::new(),
-        kind: kind.to_string(),
-        label: label.to_string(),
-    })
+    let display_name = view
+        .as_ref()
+        .map(|item| item.file_name.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| file.name.clone());
+    let mut meta = new_meta(
+        file.url.clone(),
+        file.url.clone(),
+        sanitize_file_name(&display_name),
+        file.size,
+        String::new(),
+        true,
+        String::new(),
+        kind,
+        label,
+    );
+    meta.source = "curseforge".into();
+    meta.source_label = "CurseForge".into();
+    meta.project_name = project.name.clone();
+    meta.project_author = project.author.clone();
+    meta.project_summary = project.summary.clone();
+    meta.project_icon = project.logo_url.clone();
+    meta.project_url = project.website_url.clone();
+    if let Some(view) = view {
+        meta.version_name = if view.name.trim().is_empty() {
+            view.file_name.clone()
+        } else {
+            view.name.clone()
+        };
+        meta.game_versions = view.game_versions;
+        meta.loaders = view.loaders;
+        meta.release_type = view.release_type;
+        meta.file_date = view.file_date;
+        meta.dependencies = view.dependencies.len() as u32;
+    }
+    Ok(meta)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -652,17 +881,21 @@ pub(crate) fn parse_magnet(raw: &str) -> Result<MagnetMeta> {
 
 fn magnet_link_meta(raw: &str) -> Result<LinkMeta> {
     let magnet = parse_magnet(raw)?;
-    Ok(LinkMeta {
-        url: raw.trim().to_string(),
-        final_url: raw.trim().to_string(),
-        file_name: magnet.name,
-        size: 0,
-        content_type: "application/x-bittorrent".into(),
-        supports_range: false,
-        validator: String::new(),
-        kind: "torrent".into(),
-        label: "BT 磁力".into(),
-    })
+    let mut meta = new_meta(
+        raw.trim().to_string(),
+        raw.trim().to_string(),
+        magnet.name,
+        0,
+        "application/x-bittorrent".into(),
+        false,
+        String::new(),
+        "torrent",
+        "BT 磁力",
+    );
+    meta.source = "magnet".into();
+    meta.source_label = "磁力链接".into();
+    meta.info_hash = magnet.info_hash;
+    Ok(meta)
 }
 
 /// 需要登录 / 客户端才能取文件的网盘：只提示改用浏览器，不做账号或接口逆向。
@@ -702,20 +935,22 @@ pub async fn probe(
     ensure_allowed(cfg, parsed.host_str().unwrap_or(""))?;
 
     // 项目页不是文件；只有打开「链接智能识别」时才去解析成具体文件。
-    // 解析失败不报错，继续按普通链接探测，让后面的网页判定给出可读提示。
+    // 解析失败要保留真实原因（接口超时 / 没有适配版本），不能静默回退成
+    // 「这个链接返回的是网页」，否则用户会误以为链接填错了。
     if cfg.link_smart_detect {
-        let resolved = if let Some((category, slug, pinned)) = modrinth_page(&parsed) {
-            resolve_modrinth(client, cfg, version_id, &category, &slug, pinned.as_deref())
+        if let Some((category, slug, pinned)) = modrinth_page(&parsed) {
+            let meta =
+                resolve_modrinth(client, cfg, version_id, &category, &slug, pinned.as_deref())
+                    .await
+                    // 用 {:#} 展开错误链：前端只显示最外层消息，不能把真实原因藏掉
+                    .map_err(|err| anyhow!("解析 Modrinth 项目「{slug}」失败：{err:#}"))?;
+            check_size(cfg, meta.size)?;
+            return Ok(meta);
+        }
+        if let Some((class_id, slug, file_id)) = curseforge_page(&parsed) {
+            let meta = resolve_curseforge(client, cfg, version_id, class_id, &slug, file_id)
                 .await
-                .ok()
-        } else if let Some((class_id, slug, file_id)) = curseforge_page(&parsed) {
-            resolve_curseforge(client, cfg, version_id, class_id, &slug, file_id)
-                .await
-                .ok()
-        } else {
-            None
-        };
-        if let Some(meta) = resolved {
+                .map_err(|err| anyhow!("解析 CurseForge 项目「{slug}」失败：{err:#}"))?;
             check_size(cfg, meta.size)?;
             return Ok(meta);
         }
@@ -753,17 +988,21 @@ pub async fn probe(
 
     let (kind, label) = guess_kind(&file_name);
 
-    Ok(LinkMeta {
+    let mut meta = new_meta(
         url,
-        final_url: raw.final_url,
+        raw.final_url,
         file_name,
-        size: raw.size,
-        content_type: raw.content_type,
-        supports_range: raw.supports_range,
-        validator: raw.validator,
-        kind: kind.to_string(),
-        label: label.to_string(),
-    })
+        raw.size,
+        raw.content_type,
+        raw.supports_range,
+        raw.validator,
+        kind,
+        label,
+    );
+    let (source, source_label) = platform_for_host(&meta.host);
+    meta.source = source.to_string();
+    meta.source_label = source_label.to_string();
+    Ok(meta)
 }
 
 /// 失败原因是不是「这个源根本不支持分块」：只有这种才值得丢掉分片缓存。
@@ -988,8 +1227,13 @@ async fn download_single(
         return Ok(());
     }
 
+    // 单连接下载遇到网络抖动/连接中断时自动重试的次数；
+    // 已有 `.part` 会按 Range 续传，避免下到一半直接失败。
+    const MAX_RETRIES: u32 = 3;
+    const MAX_ATTEMPTS: u32 = MAX_RETRIES + 1;
+
     let mut attempt = 0;
-    loop {
+    'retry: loop {
         attempt += 1;
         let _permit = match download::GatePermit::acquire(progress.as_ref()).await {
             Some(permit) => permit,
@@ -1006,14 +1250,51 @@ async fn download_single(
         // 只限制「连接 + 响应头」，不能给整个请求设总超时，否则大文件会被 15 秒截断
         let resp = match tokio::time::timeout(CONNECT_TIMEOUT, request.send()).await {
             Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => bail!("连接超时"),
+            Ok(Err(err)) => {
+                if progress.is_cancelled() {
+                    bail!("下载已取消");
+                }
+                if attempt < MAX_ATTEMPTS {
+                    existing = tokio::fs::metadata(&tmp)
+                        .await
+                        .map(|meta| meta.len())
+                        .unwrap_or(existing);
+                    progress.bytes_done.store(existing, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                    continue 'retry;
+                }
+                return Err(err).with_context(|| {
+                    with_bbsmc_hint(
+                        url,
+                        format!("下载中断（已自动重试 {MAX_RETRIES} 次）：{url}"),
+                    )
+                });
+            }
+            Err(_) => {
+                if attempt < MAX_ATTEMPTS {
+                    existing = tokio::fs::metadata(&tmp)
+                        .await
+                        .map(|meta| meta.len())
+                        .unwrap_or(existing);
+                    progress.bytes_done.store(existing, Ordering::Relaxed);
+                    tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                    continue 'retry;
+                }
+                bail!(
+                    "{}",
+                    with_bbsmc_hint(
+                        url,
+                        format!("连接超时（已自动重试 {MAX_RETRIES} 次）：{url}")
+                    )
+                );
+            }
         };
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
             let _ = tokio::fs::remove_file(&tmp).await;
             existing = 0;
-            if attempt < 2 {
-                continue;
+            if attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                continue 'retry;
             }
             bail!("断点已失效，请重试");
         }
@@ -1045,6 +1326,7 @@ async fn download_single(
         let mut done = existing;
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
+        let mut stream_error: Option<anyhow::Error> = None;
         loop {
             if progress.is_cancelled() {
                 let _ = file.flush().await;
@@ -1059,11 +1341,19 @@ async fn download_single(
                 Ok(value) => value,
                 Err(_) => {
                     let _ = file.flush().await;
-                    bail!("下载超时（15 秒无数据）");
+                    stream_error = Some(anyhow::anyhow!("下载超时（15 秒无数据）"));
+                    break;
                 }
             };
             let Some(chunk) = next else { break };
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    let _ = file.flush().await;
+                    stream_error = Some(anyhow::Error::new(err));
+                    break;
+                }
+            };
             buffer.extend_from_slice(&chunk);
             if buffer.len() >= WRITE_BUFFER {
                 file.write_all(&buffer).await?;
@@ -1079,6 +1369,28 @@ async fn download_single(
             progress.bytes_done.store(done, Ordering::Relaxed);
             download::throttle_bytes(chunk.len() as u64).await;
         }
+        if let Some(err) = stream_error {
+            let _ = file.flush().await;
+            drop(file);
+            if progress.is_cancelled() {
+                bail!("下载已取消");
+            }
+            if attempt < MAX_ATTEMPTS {
+                existing = tokio::fs::metadata(&tmp)
+                    .await
+                    .map(|meta| meta.len())
+                    .unwrap_or(done);
+                progress.bytes_done.store(existing, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                continue 'retry;
+            }
+            return Err(err).with_context(|| {
+                with_bbsmc_hint(
+                    url,
+                    format!("下载中断（已自动重试 {MAX_RETRIES} 次）：{url}"),
+                )
+            });
+        }
         if !buffer.is_empty() {
             file.write_all(&buffer).await?;
         }
@@ -1091,9 +1403,10 @@ async fn download_single(
             .unwrap_or(0);
         if total > 0 && actual != total {
             let _ = tokio::fs::remove_file(&tmp).await;
-            if attempt < 2 {
+            if attempt < MAX_ATTEMPTS {
                 existing = 0;
-                continue;
+                tokio::time::sleep(std::time::Duration::from_millis(700 * attempt as u64)).await;
+                continue 'retry;
             }
             bail!("文件大小不符（预期 {total} 字节，实际 {actual}）");
         }
@@ -1109,11 +1422,14 @@ async fn download_segment(
     client: &reqwest::Client,
     url: &str,
     path: &Path,
+    index: u32,
     start: u64,
     end: u64,
     validator: &str,
-    progress: &Arc<ProgressState>,
+    slow_threshold_bps: f64,
+    ledger: &Arc<download::ByteLedger>,
 ) -> Result<()> {
+    let progress = ledger.progress();
     let want = end - start + 1;
     let mut have = tokio::fs::metadata(path)
         .await
@@ -1127,8 +1443,8 @@ async fn download_segment(
         return Ok(());
     }
 
-    // 分块走独立的额度：一个链接的 8 段不该占掉 8 个「文件」名额
-    let _permit = match download::GatePermit::acquire_segment(progress.as_ref()).await {
+    // 分块走独立的额度：一个链接的分块不该占掉同样数量的「文件」名额
+    let _permit = match download::GatePermit::acquire_segment(progress).await {
         Some(permit) => permit,
         None => bail!("下载已取消"),
     };
@@ -1197,9 +1513,8 @@ async fn download_segment(
             buffer.clear();
         }
         done += chunk.len() as u64;
-        progress
-            .bytes_done
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        ledger.add(chunk.len() as u64);
+        progress.set_segment_done(index, done);
         download::throttle_bytes(chunk.len() as u64).await;
 
         // 单个分块长期低速会把整条任务拖住：探测窗口后主动放弃，交给上层重试。
@@ -1210,7 +1525,7 @@ async fn download_segment(
             if elapsed >= SLOW_PROBE_WINDOW {
                 probed = true;
                 let speed = probe_bytes as f64 / elapsed.as_secs_f64();
-                if !download::speed_limited() && speed < SLOW_SEGMENT_BPS {
+                if !download::speed_limited() && speed < slow_threshold_bps {
                     let _ = file.flush().await;
                     bail!("分块速度过慢（{} KB/s），重试换源", (speed / 1024.0) as u64);
                 }
@@ -1227,7 +1542,7 @@ async fn download_segment(
     Ok(())
 }
 
-async fn download_segmented(
+pub(crate) async fn download_segmented(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
@@ -1236,6 +1551,7 @@ async fn download_segmented(
     segments: u32,
     progress: &Arc<ProgressState>,
 ) -> Result<()> {
+    let segments = segments.max(1);
     let parts = parts_dir(dest, url);
     let marker = parts.join("total");
     let segment_len = total.div_ceil(segments as u64);
@@ -1250,6 +1566,7 @@ async fn download_segmented(
     tokio::fs::write(&marker, expected).await?;
 
     let mut plan: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut seg_init: Vec<(u32, u64, u64, u64)> = Vec::new();
     let mut existing_total = 0u64;
     for index in 0..segments as u64 {
         let start = index * segment_len;
@@ -1265,29 +1582,63 @@ async fn download_segmented(
             .min(end - start + 1);
         existing_total += have;
         plan.push((path, start, end));
+        seg_init.push((index as u32, start, end, have));
     }
-    progress.bytes_done.store(existing_total, Ordering::Relaxed);
+    // 先登记各分段的区间与已有进度，「连接详情」才能立刻列出全部连接
+    progress.begin_segments(&seg_init);
+    // 进度记账用 ledger：批量下载里 bytes_done 是跨文件累计值，不能直接 store 覆盖；
+    // 失败时 ledger 自动把本次计入的字节扣回。
+    let ledger = download::ByteLedger::new(progress.clone());
+    ledger.add(existing_total);
 
     let mut running = FuturesUnordered::new();
-    for (path, start, end) in &plan {
+    // 慢源阈值按段数折算：每段分到的带宽只是总带宽的 1/段数
+    let slow_threshold_bps = SLOW_TOTAL_BPS / segments.max(1) as f64;
+    for (index, (path, start, end)) in plan.iter().enumerate() {
         let client = client.clone();
         let url = url.to_string();
-        let progress = progress.clone();
+        let ledger = ledger.clone();
         let path = path.clone();
         running.push(async move {
-            download_segment(&client, &url, &path, *start, *end, validator, &progress).await
+            download_segment(
+                &client,
+                &url,
+                &path,
+                index as u32,
+                *start,
+                *end,
+                validator,
+                slow_threshold_bps,
+                &ledger,
+            )
+            .await
         });
     }
+    let mut segment_error: Option<anyhow::Error> = None;
     while let Some(result) = running.next().await {
-        result?;
+        if let Err(err) = result {
+            segment_error = Some(err);
+            break;
+        }
+    }
+    if let Some(err) = segment_error {
+        // 失败后不再显示旧的分段明细，重试或回退单连接会重新登记
+        progress.clear_segments();
+        return Err(err);
     }
 
     let tmp = part_path(dest, url);
     let mut last: Option<anyhow::Error> = None;
     for attempt in 0..3u64 {
         match merge_segments(dest, &parts, &tmp, &plan, total, progress).await {
-            Ok(()) => return Ok(()),
-            Err(err) if progress.is_cancelled() => return Err(err),
+            Ok(()) => {
+                ledger.commit();
+                return Ok(());
+            }
+            Err(err) if progress.is_cancelled() => {
+                progress.clear_segments();
+                return Err(err);
+            }
             Err(err) => {
                 // 每次重试前删掉写了一半的 .part，但保留 .parts：
                 // 合并失败不该连已下好的分片一起丢，下次还能直接续上
@@ -1299,10 +1650,17 @@ async fn download_segmented(
             }
         }
     }
+    progress.clear_segments();
     bail!(
         "分块合并失败：{}",
         last.map(|err| err.to_string()).unwrap_or_default()
     )
+}
+
+/// 清理某个候选地址的分片缓存与临时文件（分段失败回退单连接时用）。
+pub(crate) async fn clear_segment_cache(dest: &Path, url: &str) {
+    let _ = tokio::fs::remove_dir_all(parts_dir(dest, url)).await;
+    let _ = tokio::fs::remove_file(part_path(dest, url)).await;
 }
 
 /// 分片合并。单分片直接改名（省一次全量拷贝），多分片按顺序拼接后校验总长。
@@ -1367,20 +1725,10 @@ async fn merge_segments(
     Ok(())
 }
 
-/// 段数按体积分档：小文件多开连接只会增加合并与重试的开销，大文件才值得拉满。
-/// 设置里的「分块连接」是上限，不是固定值。
-fn segment_limit(setting: u32, concurrency: u32, size: u64) -> u32 {
-    let by_size = if size >= 64 * 1024 * 1024 {
-        MAX_SEGMENTS
-    } else if size >= 16 * 1024 * 1024 {
-        4
-    } else {
-        2
-    };
-    setting
-        .clamp(1, MAX_SEGMENTS)
-        .min(concurrency.max(1))
-        .min(by_size)
+/// 段数完全由用户设置决定，只做 1..MAX_SEGMENTS 的截断，不再按文件大小强制分档。
+/// 界面会提示按下载体积自行调整，避免小文件多开或大文件开太少。
+fn segment_limit(setting: u32) -> u32 {
+    setting.clamp(1, MAX_SEGMENTS)
 }
 
 /// 下载前的目标盘空间预检。分块下载在合并阶段 `.parts` 与 `.part` 会同时存在，
@@ -1429,9 +1777,13 @@ pub async fn download(
         .unwrap_or_else(|| meta.file_name.clone());
     let target_dir = resolve_dir(cfg, dir);
     tokio::fs::create_dir_all(&target_dir).await?;
+    // 「连接详情」展示目标盘可用空间；拿不到就保持 0，界面显示未知
+    if let Some(free) = crate::preflight::free_space_bytes(&target_dir) {
+        progress.set_disk_free(free);
+    }
     let (dest, _dest_guard) = reserve_dest(&target_dir, &name);
 
-    let limit = segment_limit(cfg.link_segments, cfg.concurrency, meta.size);
+    let limit = segment_limit(cfg.link_segments);
     let chunked = meta.supports_range && meta.size >= SEGMENT_THRESHOLD && limit > 1;
     // 空间不够就别开始：下到一半才发现写不进去，前面几百 MB 全白费
     check_free_space(&target_dir, meta.size, chunked)?;
@@ -1439,61 +1791,97 @@ pub async fn download(
     progress.begin_phase(1, meta.size);
     download::begin_stage(app, &progress, format!("下载 {name}…"));
 
+    // 解析出的直链可能来自 Modrinth / CurseForge CDN：按分来源偏好生成候选，
+    // 「仅下载」直连失败或过慢时也能换到 MCIM 镜像，而不是只认官方地址。
+    let candidates = crate::sources::candidates(&meta.url, cfg.use_mirror());
+    let max_bytes = cfg.link_max_size_mb as u64 * 1024 * 1024;
     let mut segments = 1u32;
     let mut finished = false;
-    if chunked {
-        // 个别连接抖动不该让整份从头再来：原样重试一次，已下好的分片会接着用
-        for attempt in 0..2 {
-            match download_segmented(
-                client,
-                &meta.url,
-                &dest,
-                meta.size,
-                &meta.validator,
-                limit,
-                &progress,
-            )
-            .await
-            {
-                Ok(()) => {
-                    segments = limit;
-                    finished = true;
-                    break;
-                }
-                Err(err) if progress.is_cancelled() => return Err(err),
-                Err(err) if attempt == 0 && !range_unsupported(&err) => {
-                    download::begin_stage(app, &progress, format!("分块下载中断，重试 {name}…"));
-                    continue;
-                }
-                Err(err) => {
-                    // 服务器忽略 Range 时这些分片再也用不上；其它错误留着，下次还能续传，
-                    // 也不再把已经下好的几百 MB 直接清掉
-                    if range_unsupported(&err) {
-                        let _ = tokio::fs::remove_dir_all(parts_dir(&dest, &meta.url)).await;
+    let mut last_error: Option<anyhow::Error> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        if progress.is_cancelled() {
+            bail!("下载已取消");
+        }
+        if index > 0 {
+            progress.begin_phase(1, meta.size);
+            download::begin_stage(app, &progress, format!("切换下载源 {name}…"));
+        }
+        if chunked {
+            // 个别连接抖动不该让整份从头再来：原样重试一次，已下好的分片会接着用
+            for attempt in 0..2 {
+                match download_segmented(
+                    client,
+                    candidate,
+                    &dest,
+                    meta.size,
+                    &meta.validator,
+                    limit,
+                    &progress,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        segments = limit;
+                        finished = true;
+                        break;
                     }
-                    let _ = tokio::fs::remove_file(part_path(&dest, &meta.url)).await;
-                    progress.begin_phase(1, meta.size);
-                    download::begin_stage(app, &progress, format!("改用单连接下载 {name}…"));
-                    break;
+                    Err(err) if progress.is_cancelled() => return Err(err),
+                    Err(err) if attempt == 0 && !range_unsupported(&err) => {
+                        download::begin_stage(
+                            app,
+                            &progress,
+                            format!("分块下载中断，重试 {name}…"),
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        // 服务器忽略 Range 时这些分片再也用不上；其它错误留着，下次还能续传，
+                        // 也不再把已经下好的几百 MB 直接清掉
+                        if range_unsupported(&err) {
+                            let _ = tokio::fs::remove_dir_all(parts_dir(&dest, candidate)).await;
+                        }
+                        let _ = tokio::fs::remove_file(part_path(&dest, candidate)).await;
+                        progress.begin_phase(1, meta.size);
+                        download::begin_stage(
+                            app,
+                            &progress,
+                            format!("改用单连接下载 {name}…"),
+                        );
+                        last_error = Some(err);
+                        break;
+                    }
                 }
             }
         }
-    }
-    if !finished {
-        let max_bytes = cfg.link_max_size_mb as u64 * 1024 * 1024;
-        download_single(
+        if finished {
+            break;
+        }
+        match download_single(
             client,
-            &meta.url,
+            candidate,
             &dest,
             meta.size,
             max_bytes,
             &meta.validator,
             &progress,
         )
-        .await?;
-        // 单连接已经下完，分片目录留着只占盘
-        let _ = tokio::fs::remove_dir_all(parts_dir(&dest, &meta.url)).await;
+        .await
+        {
+            Ok(()) => {
+                // 单连接已经下完，分片目录留着只占盘
+                let _ = tokio::fs::remove_dir_all(parts_dir(&dest, candidate)).await;
+                finished = true;
+                break;
+            }
+            Err(err) if progress.is_cancelled() => return Err(err),
+            Err(err) => last_error = Some(err),
+        }
     }
+    if !finished {
+        return Err(last_error.unwrap_or_else(|| anyhow!("下载失败：{name}")));
+    }
+    // 文件已经下完，分段连接明细不再展示（后面只剩校验与收尾）
+    progress.clear_segments();
 
     let actual = tokio::fs::metadata(&dest).await?.len();
     if meta.size > 0 && actual != meta.size {
@@ -1555,6 +1943,47 @@ mod tests {
         assert!(sanitize_file_name(&"a".repeat(300)).chars().count() <= 180);
         // 扩展名自己超长时也要截断，否则拼回去仍然超限、写入直接失败
         assert!(sanitize_file_name(&format!("a.{}", "x".repeat(300))).len() <= 180);
+    }
+
+    /// 直链来源平台识别：常见 CDN / 加速域名要能映射到对应平台，其余落到直链
+    #[test]
+    fn maps_direct_hosts_to_platform_labels() {
+        assert_eq!(platform_for_host("cdn.modrinth.com").0, "modrinth");
+        assert_eq!(platform_for_host("edge.forgecdn.net").1, "CurseForge");
+        assert_eq!(platform_for_host("objects.githubusercontent.com").0, "github");
+        assert_eq!(platform_for_host("cdn.bbsmc.net").0, "bbsmc");
+        assert_eq!(platform_for_host("pan.quark.cn").0, "netdisk");
+        assert_eq!(platform_for_host("example.com").0, "direct");
+        assert_eq!(platform_for_host("").1, "直链");
+    }
+
+    #[test]
+    fn bbsmc_cdn_failure_gets_maintenance_hint() {
+        let message = with_bbsmc_hint(
+            "https://cdn.bbsmc.net/bbsmc/data/x.zip",
+            "下载中断（已自动重试 3 次）：url".into(),
+        );
+        assert!(message.contains("BBSMC 文件 CDN"));
+        assert!(message.contains("维护或节点故障"));
+        assert_eq!(
+            with_bbsmc_hint("https://example.com/x.zip", "下载中断".into()),
+            "下载中断"
+        );
+    }
+
+    #[test]
+    fn direct_file_fallback_accepts_encoded_file_url() {
+        let url = "https://cdn.bbsmc.net/bbsmc/data/NIK33ZGi/versions/6tK74Fa4/%E9%9D%92%E5%86%A5%E4%B8%89%E5%8D%83%E7%95%8C%C2%B7Azure%20Realms.mrpack";
+        let meta = direct_file_fallback(url).unwrap();
+        assert_eq!(meta.final_url, url);
+        assert_eq!(meta.size, 0);
+        assert!(!meta.supports_range);
+        assert_eq!(
+            file_name_from_url(&meta.final_url).as_deref(),
+            Some("青冥三千界·Azure Realms.mrpack")
+        );
+        assert!(direct_file_fallback("https://example.com/page").is_none());
+        assert!(direct_file_fallback("https://example.com/index.html").is_none());
     }
 
     /// 两个同 URL 任务并发开始时不能拿到同一个目标文件，否则会共用同一套分片互相污染
@@ -1625,14 +2054,13 @@ mod tests {
     }
 
     #[test]
-    fn caps_segments_by_size() {
-        // 小文件不必拉满，大文件才用设置里的上限
-        assert_eq!(segment_limit(8, 16, 4 * 1024 * 1024), 2);
-        assert_eq!(segment_limit(8, 16, 20 * 1024 * 1024), 4);
-        assert_eq!(segment_limit(8, 16, 128 * 1024 * 1024), 8);
-        // 并发数与设置值仍然是硬上限
-        assert_eq!(segment_limit(4, 16, 128 * 1024 * 1024), 4);
-        assert_eq!(segment_limit(8, 2, 128 * 1024 * 1024), 2);
+    fn clamps_segment_limit_to_user_setting() {
+        // 段数完全由设置决定，只做上下限截断，不再按文件大小强制分档
+        assert_eq!(segment_limit(0), 1);
+        assert_eq!(segment_limit(1), 1);
+        assert_eq!(segment_limit(8), 8);
+        assert_eq!(segment_limit(64), 64);
+        assert_eq!(segment_limit(MAX_SEGMENTS + 10), MAX_SEGMENTS);
     }
 
     #[test]
@@ -1801,6 +2229,13 @@ mod tests {
             progress.bytes_done.load(Ordering::Relaxed),
             body.len() as u64
         );
+        // 「连接详情」要能拿到每个分段的区间与完成量
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.segments.len(), 4);
+        assert!(snapshot
+            .segments
+            .iter()
+            .all(|seg| seg.done == seg.end - seg.start + 1));
         std::fs::remove_file(dest).ok();
     }
 
@@ -1859,6 +2294,8 @@ mod tests {
         )
         .await
         .is_err());
+        // 分块失败后不能残留旧的分段明细
+        assert!(progress.snapshot().segments.is_empty());
 
         // 回退单连接后应完整落地
         progress.begin_phase(1, body.len() as u64);

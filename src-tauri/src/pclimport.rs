@@ -702,15 +702,23 @@ pub fn apply(cfg: &mut Config, raw_root: &str) -> Result<PclPreview> {
         dir_cfg.game_dir = info.path.clone();
         for entry in &info.isolation {
             let mut meta = instance::get(&dir_cfg, &entry.version_id);
-            if meta.isolated == Some(entry.isolated) {
-                continue;
+            if meta.isolated != Some(entry.isolated) {
+                meta.isolated = Some(entry.isolated);
+                if let Err(err) = instance::save(&dir_cfg, &entry.version_id, &meta) {
+                    preview.findings.push(format!(
+                        "无法为 {} 写入版本隔离设置：{err}",
+                        entry.version_id
+                    ));
+                }
             }
-            meta.isolated = Some(entry.isolated);
-            if let Err(err) = instance::save(&dir_cfg, &entry.version_id, &meta) {
-                preview.findings.push(format!(
-                    "无法为 {} 写入版本隔离设置：{err}",
-                    entry.version_id
-                ));
+            // PCL 的自定义图标在 versions/<版本>/PCL/Logo.png（Setup.ini 记录路径），
+            // 未设置 DOCL 自定义图标时顺手迁移过来
+            let current = instance::get(&dir_cfg, &entry.version_id);
+            if current.icon != "custom" {
+                let version_dir = Path::new(&info.path)
+                    .join("versions")
+                    .join(&entry.version_id);
+                let _ = instance::apply_local_icon(&dir_cfg, &entry.version_id, &version_dir);
             }
         }
         // 修正 PCL 清单里的重复依赖（asm 9.6/9.8 这类），避免导入后 Fabric 启动失败

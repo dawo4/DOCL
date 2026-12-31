@@ -8,6 +8,7 @@
 
 ## 历史版本
 
+- [1.8.3](docs/changelog/1.8.3.md)（已发布）
 - [1.8.2](docs/changelog/1.8.2.md)（已发布）
 - [1.8.1](docs/changelog/1.8.1.md)（已发布）
 - [1.8.0](docs/changelog/1.8.0.md)（已发布）

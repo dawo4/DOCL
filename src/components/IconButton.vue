@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from "vue";
 import AppIcon from "./AppIcon.vue";
+import type { IconName } from "../icons";
 import { motionAllowed } from "../store";
 import { uiScale } from "../utils";
 
 const props = withDefaults(
   defineProps<{
-    icon: string;
+    icon: IconName;
     label: string;
     variant?: "ghost" | "soft" | "danger" | "primary" | "danger-quiet";
     size?: number;

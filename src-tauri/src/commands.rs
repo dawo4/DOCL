@@ -28,6 +28,7 @@ use crate::pclimport;
 use crate::ping::{self, ServerPingResult};
 use crate::profile;
 use crate::repair;
+use crate::sakurafrp;
 use crate::server;
 use crate::serverplugins;
 use crate::saves;
@@ -176,6 +177,7 @@ pub fn save_config(
     download::set_speed_limit(config.speed_limit as u64 * 1024 * 1024);
     crate::sources::apply(&config);
     download::set_concurrency_limit(config.concurrency as usize);
+    download::set_segment_limit(config.link_segments as usize);
     // BT 会话已创建时，新的上下行限速立刻推给引擎；未创建则留到首个任务
     crate::torrent::apply_limits(&config);
     // 读-改-写全程持有配置锁：避免并发保存时旧快照覆盖重命名 / 导入后的结果
@@ -437,24 +439,40 @@ pub async fn update_check(url: String) -> CmdResult<appupdate::UpdateInfo> {
 #[tauri::command]
 pub async fn update_download(
     app: AppHandle,
+    state: State<'_, AppState>,
     url: String,
     version: String,
+    sha256: Option<String>,
+    job_id: Option<String>,
 ) -> CmdResult<String> {
-    appupdate::download(&app, &url, &version)
-        .await
+    let progress = begin_job(&state, job_id, "update", "准备下载启动器更新…");
+    let result = appupdate::download(
+        &app,
+        &url,
+        &version,
+        sha256.as_deref(),
+        progress.clone(),
+    )
+    .await;
+    finish_job(&state, &app, &progress);
+    result
         .map(|path| path.to_string_lossy().to_string())
         .map_err(err)
 }
 
 #[tauri::command]
-pub fn update_install(app: AppHandle, path: String) -> CmdResult<()> {
-    appupdate::install(&app, &path).map_err(err)
+pub fn update_install(app: AppHandle, path: String, sha256: Option<String>) -> CmdResult<()> {
+    appupdate::install(&app, &path, sha256.as_deref()).map_err(err)
 }
 
 /// 便携版原地更新：解压、替换自身、重启。
 #[tauri::command]
-pub fn portable_update_install(app: AppHandle, path: String) -> CmdResult<()> {
-    appupdate::portable_install(&app, &path).map_err(err)
+pub fn portable_update_install(
+    app: AppHandle,
+    path: String,
+    sha256: Option<String>,
+) -> CmdResult<()> {
+    appupdate::portable_install(&app, &path, sha256.as_deref()).map_err(err)
 }
 
 #[derive(serde::Serialize)]
@@ -673,9 +691,9 @@ pub async fn install_loader(
 
     match result {
         Ok(mut version) => {
-            // 两种安装都展开成自包含清单，避免加载器版本继续依赖原版条目：
-            // 下载页保留原版（keep_parent=true），自动安装页才合并删除原版
-            let keep_parent = !merge.unwrap_or(false);
+            // 默认合并成自包含版本并删除没人引用的原版条目，避免版本库里同时出现
+            // 原版和加载器两个条目；只有明确传 merge=false（如保留已有原版）才保留
+            let keep_parent = !merge.unwrap_or(true);
             if let Err(detail) = materialize_loader_version(&cfg, &version.id, keep_parent).await {
                 version.warning = Some(format!(
                     "加载器已安装，但未能整理为独立版本：{detail}；该版本仍依赖原版目录"
@@ -1385,6 +1403,22 @@ pub async fn schematics_duplicates(
 }
 
 /// 投影 Mod 的本地版本检测，不联网。
+/// 解析一批方块的贴图与材料图标（读取客户端 jar 与 Mod jar 里的模型 / 贴图）。
+#[tauri::command]
+pub async fn schematics_textures(
+    state: State<'_, AppState>,
+    version_id: String,
+    names: Vec<String>,
+) -> CmdResult<Vec<crate::blocktextures::BlockTexture>> {
+    let cfg = state.config.lock().unwrap().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::blocktextures::resolve_textures(&cfg, &version_id, &names)
+    })
+    .await
+    .map_err(|e| format!("读取方块贴图失败：{e}"))?
+    .map_err(err)
+}
+
 #[tauri::command]
 pub async fn instance_projection_status(
     state: State<'_, AppState>,
@@ -2052,8 +2086,14 @@ pub async fn link_probe(
     state: State<'_, AppState>,
     url: String,
     version_id: Option<String>,
+    force_smart: Option<bool>,
 ) -> CmdResult<crate::linkdl::LinkMeta> {
-    let cfg = state.config.lock().unwrap().clone();
+    let mut cfg = state.config.lock().unwrap().clone();
+    // 社区资源里的 Modrinth / CurseForge 外链需要按当前实例解析成具体文件，
+    // 即使用户没在设置里开启「链接智能识别」也强制解析一次。
+    if force_smart.unwrap_or(false) {
+        cfg.link_smart_detect = true;
+    }
     crate::linkdl::probe(
         &state.client,
         &cfg,
@@ -2689,6 +2729,123 @@ pub async fn modrinth_categories(
 }
 
 #[tauri::command]
+pub async fn bbsmc_search(
+    state: State<'_, AppState>,
+    kind: String,
+    query: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+    category: Option<String>,
+    index: u32,
+    sort_field: Option<u32>,
+) -> CmdResult<curseforge::CfSearchResult> {
+    crate::bbsmc::search(
+        &state.client,
+        &kind,
+        &query,
+        game_version.as_deref(),
+        loader.as_deref(),
+        category.as_deref(),
+        index,
+        20,
+        sort_field.unwrap_or(2),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn bbsmc_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+) -> CmdResult<Vec<curseforge::CfFileView>> {
+    crate::bbsmc::files(
+        &state.client,
+        &project_id,
+        game_version.as_deref(),
+        loader.as_deref(),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn bbsmc_categories(
+    state: State<'_, AppState>,
+    kind: String,
+) -> CmdResult<Vec<String>> {
+    crate::bbsmc::categories(&state.client, &kind).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn xyebbs_search(
+    state: State<'_, AppState>,
+    kind: String,
+    query: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+    category: Option<String>,
+    index: u32,
+    sort_field: Option<u32>,
+) -> CmdResult<curseforge::CfSearchResult> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::xyebbs::search(
+        &state.client,
+        &cfg,
+        &kind,
+        &query,
+        game_version.as_deref(),
+        loader.as_deref(),
+        category.as_deref(),
+        index,
+        sort_field.unwrap_or(2),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn xyebbs_files(
+    state: State<'_, AppState>,
+    resource_id: String,
+    game_version: Option<String>,
+    loader: Option<String>,
+) -> CmdResult<Vec<curseforge::CfFileView>> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::xyebbs::files(
+        &state.client,
+        &cfg,
+        &resource_id,
+        game_version.as_deref(),
+        loader.as_deref(),
+    )
+    .await
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn xyebbs_file_link(
+    state: State<'_, AppState>,
+    resource_id: String,
+    release_id: String,
+) -> CmdResult<String> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::xyebbs::file_link(&state.client, &cfg, &resource_id, &release_id)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn xyebbs_test_credential(state: State<'_, AppState>) -> CmdResult<bool> {
+    let cfg = state.config.lock().unwrap().clone();
+    crate::xyebbs::test_credential(&state.client, &cfg)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
 pub async fn ftb_search(
     state: State<'_, AppState>,
     query: String,
@@ -2808,6 +2965,10 @@ pub async fn content_projects(
     }
     if source == "modrinth" {
         crate::modrinth::projects(&state.client, &ids)
+            .await
+            .map_err(err)
+    } else if source == "bbsmc" {
+        crate::bbsmc::projects(&state.client, &ids)
             .await
             .map_err(err)
     } else {
@@ -4405,6 +4566,221 @@ pub async fn terracotta_reset() -> CmdResult<()> {
 #[tauri::command]
 pub async fn terracotta_shutdown() -> CmdResult<()> {
     terracotta::shutdown().await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_test_token(
+    state: State<'_, AppState>,
+    token: String,
+) -> CmdResult<sakurafrp::SakuraAccount> {
+    sakurafrp::account(&state.client, &token).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_account(
+    state: State<'_, AppState>,
+) -> CmdResult<sakurafrp::SakuraAccount> {
+    let token = state.config.lock().unwrap().sakurafrp_token.clone();
+    sakurafrp::account(&state.client, &token).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_nodes(
+    state: State<'_, AppState>,
+    public_only: bool,
+) -> CmdResult<Vec<sakurafrp::SakuraNode>> {
+    let token = state.config.lock().unwrap().sakurafrp_token.clone();
+    let account = sakurafrp::account(&state.client, &token).await.map_err(err)?;
+    sakurafrp::nodes(&state.client, &token, account.group.level, public_only)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_tunnels(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<sakurafrp::SakuraTunnel>> {
+    let (token, managed) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.sakurafrp_token.clone(), cfg.sakurafrp_tunnel_id)
+    };
+    sakurafrp::list_tunnels(&state.client, &token, managed)
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: Option<u32>,
+    local_port: Option<u16>,
+    public_server: bool,
+) -> CmdResult<sakurafrp::SakuraStatus> {
+    let (token, saved_id) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.sakurafrp_token.clone(), cfg.sakurafrp_tunnel_id)
+    };
+    let progress = begin_job(&state, None, "sakurafrp", "准备樱花联机…");
+    download::begin_stage(&app, &progress, "准备樱花联机…");
+
+    let result = sakurafrp::start(
+        &state.client,
+        &token,
+        saved_id,
+        node_id,
+        local_port,
+        public_server,
+        Some(progress.clone()),
+    )
+    .await;
+
+    finish_job(&state, &app, &progress);
+    match result {
+        Ok(started) => {
+            if started.tunnel_id != saved_id {
+                let snapshot = {
+                    let mut cfg = state.config.lock().unwrap();
+                    cfg.sakurafrp_tunnel_id = started.tunnel_id;
+                    cfg.clone()
+                };
+                let _ = config::save(&snapshot);
+            }
+            Ok(started.status)
+        }
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+#[tauri::command]
+pub fn sakurafrp_status() -> sakurafrp::SakuraStatus {
+    sakurafrp::status()
+}
+
+#[tauri::command]
+pub fn sakurafrp_stop() -> sakurafrp::SakuraStatus {
+    sakurafrp::stop()
+}
+
+#[tauri::command]
+pub async fn sakurafrp_delete_tunnel(
+    state: State<'_, AppState>,
+    id: Option<u64>,
+) -> CmdResult<sakurafrp::SakuraStatus> {
+    if sakurafrp::status().running {
+        return Err("请先停止樱花联机，再删除隧道".into());
+    }
+    let (token, saved_id) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.sakurafrp_token.clone(), cfg.sakurafrp_tunnel_id)
+    };
+    let target = id.or(saved_id).ok_or_else(|| "没有可删除的隧道".to_string())?;
+    let (deleted, failed) = sakurafrp::delete_tunnel(&state.client, &token, target)
+        .await
+        .map_err(err)?;
+    // 踢下线失败时隧道其实已经删除，同样要清掉本地保存的隧道 ID，
+    // 否则下次启动会继续引用一条不存在的隧道
+    if saved_id == Some(target)
+        && (deleted.contains(&target) || deleted.is_empty() || failed.contains(&target))
+    {
+        let snapshot = {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.sakurafrp_tunnel_id = None;
+            cfg.clone()
+        };
+        let _ = config::save(&snapshot);
+    }
+    if failed.contains(&target) {
+        return Err("隧道已删除但未能成功踢下线，请稍后重试".into());
+    }
+    Ok(sakurafrp::status())
+}
+
+#[tauri::command]
+pub async fn sakurafrp_delete_tunnels(
+    state: State<'_, AppState>,
+    ids: Vec<u64>,
+) -> CmdResult<Vec<sakurafrp::SakuraTunnel>> {
+    if sakurafrp::status().running {
+        return Err("请先停止樱花联机，再删除隧道".into());
+    }
+    if ids.is_empty() {
+        return Err("请选择要删除的隧道".into());
+    }
+    let (token, saved_id) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.sakurafrp_token.clone(), cfg.sakurafrp_tunnel_id)
+    };
+    let (deleted, failed) = sakurafrp::delete_tunnels(&state.client, &token, &ids)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let mut next_saved = saved_id;
+    if let Some(managed) = saved_id {
+        if ids.contains(&managed) && (deleted.contains(&managed) || failed.contains(&managed)) {
+            next_saved = None;
+            let snapshot = {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.sakurafrp_tunnel_id = None;
+                cfg.clone()
+            };
+            let _ = config::save(&snapshot);
+        }
+    }
+    let list = sakurafrp::list_tunnels(&state.client, &token, next_saved)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn sakurafrp_bind_tunnel(
+    state: State<'_, AppState>,
+    id: Option<u64>,
+) -> CmdResult<Vec<sakurafrp::SakuraTunnel>> {
+    if sakurafrp::status().running {
+        return Err("请先停止樱花联机，再切换联机隧道".into());
+    }
+    let token = state.config.lock().unwrap().sakurafrp_token.clone();
+    if let Some(target) = id {
+        sakurafrp::validate_bindable(&state.client, &token, target)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+    }
+    let snapshot = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.sakurafrp_tunnel_id = id;
+        cfg.clone()
+    };
+    config::save(&snapshot).map_err(err)?;
+    sakurafrp::list_tunnels(&state.client, &token, id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub async fn sakurafrp_edit_tunnel(
+    state: State<'_, AppState>,
+    id: u64,
+    local_port: u16,
+    note: String,
+    node_id: Option<u32>,
+) -> CmdResult<Vec<sakurafrp::SakuraTunnel>> {
+    if sakurafrp::status().running {
+        return Err("请先停止樱花联机，再编辑隧道".into());
+    }
+    if local_port == 0 {
+        return Err("本地端口必须在 1-65535 之间".into());
+    }
+    let (token, saved_id) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.sakurafrp_token.clone(), cfg.sakurafrp_tunnel_id)
+    };
+    sakurafrp::update_tunnel(&state.client, &token, id, local_port, &note, node_id)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    sakurafrp::list_tunnels(&state.client, &token, saved_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn now_secs() -> u64 {

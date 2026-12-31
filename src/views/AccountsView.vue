@@ -582,7 +582,7 @@ onMounted(() => {
             编辑皮肤
           </WoodButton>
           <WoodButton variant="soft" size="sm" @click="exportSkin">
-            <AppIcon name="download" :size="14" />
+            <AppIcon name="export" :size="14" />
             导出 PNG
           </WoodButton>
           <WoodButton

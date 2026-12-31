@@ -36,6 +36,24 @@ export function uiScale(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : 1;
 }
 
+/// 从 Minecraft 聊天/日志里解析「对局域网开放」的本地端口。
+/// 兼容简中、英文与部分整合包的提示；找不到或越界时返回 null。
+export function parseLanPortFromLog(line: string): number | null {
+  const patterns = [
+    /本地游戏已在端口\s*(\d+)\s*上开启/,
+    /Local game hosted on port\s*(\d+)/i,
+    /Started on port\s*(\d+)/i,
+    /LAN game.*?port\s*(\d+)/i,
+  ];
+  for (const pattern of patterns) {
+    const match = line.match(pattern);
+    if (!match) continue;
+    const port = Number(match[1]);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+  }
+  return null;
+}
+
 /// 详情页外链与图片地址只接受 http(s)，避免把 javascript: / file: 交给系统浏览器或代理
 export function isHttpUrl(url?: string | null): boolean {
   if (!url) return false;

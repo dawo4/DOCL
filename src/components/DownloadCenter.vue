@@ -69,8 +69,10 @@ const stageText: Record<string, string> = {
   java: "安装 Java 运行时",
   shader: "安装光影加载器",
   terracotta: "准备联机组件",
+  sakurafrp: "准备樱花联机组件",
   link: "链接下载",
   bt: "BT 下载",
+  update: "启动器更新",
 };
 
 function percentOf(job: DownloadJob) {
@@ -452,7 +454,7 @@ onBeforeUnmount(() => {
               <AppIcon
                 :name="
                   primary?.status === 'failed' || primary?.status === 'partial'
-                    ? 'alert'
+                    ? 'error'
                     : active
                       ? 'download'
                       : 'check'

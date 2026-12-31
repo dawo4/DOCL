@@ -47,6 +47,21 @@ pub struct ProgressState {
     /// 速度采样窗口：(采样时刻, 累计字节)。由 ticker 每 180ms 推一次，
     /// 用它算瞬时速度，避免前端拿「累计字节 / 累计耗时」把长任务的读数拖住
     samples: Mutex<VecDeque<(Instant, u64)>>,
+    /// 分段下载的各连接明细；空表示单连接或非分段任务
+    segments: Mutex<Vec<SegmentTrack>>,
+    /// 目标磁盘可用空间（字节），0 表示未知
+    disk_free: AtomicU64,
+}
+
+/// 单个分段的运行状态：区间固定，已下载字节与速度采样实时更新
+#[derive(Debug)]
+struct SegmentTrack {
+    index: u32,
+    start: u64,
+    /// 结束字节（含）
+    end: u64,
+    done: u64,
+    samples: VecDeque<(Instant, u64)>,
 }
 
 /// 面板最多展示的步骤数量，避免加载器日志刷屏
@@ -80,6 +95,25 @@ pub struct ProgressSnapshot {
     pub overall: f64,
     pub active: bool,
     pub paused: bool,
+    /// 分段下载的各连接明细；单连接或非分段任务为空
+    pub segments: Vec<SegmentProgress>,
+    /// 目标磁盘可用空间（字节），0 表示未知
+    pub disk_free: u64,
+    /// 当前全局下载限速（字节/秒），0 表示不限速
+    pub speed_limit: u64,
+}
+
+/// 单个分段的进度快照，供「连接详情」逐行展示区间与实时速度
+#[derive(Clone, Debug, Serialize)]
+pub struct SegmentProgress {
+    pub index: u32,
+    pub start: u64,
+    /// 结束字节（含）
+    pub end: u64,
+    /// 该分段已写入的字节数（含续传前已有的部分）
+    pub done: u64,
+    /// 该分段窗口采样算出的瞬时速度（字节/秒）
+    pub speed: f64,
 }
 
 impl ProgressState {
@@ -104,6 +138,8 @@ impl ProgressState {
             overall_high: AtomicU64::new(0),
             started: Mutex::new(Instant::now()),
             samples: Mutex::new(VecDeque::new()),
+            segments: Mutex::new(Vec::new()),
+            disk_free: AtomicU64::new(0),
         })
     }
 
@@ -121,6 +157,43 @@ impl ProgressState {
         // 换阶段后旧的字节计数不再可比，速度窗口必须一起清空
         if let Ok(mut samples) = self.samples.lock() {
             samples.clear();
+        }
+        // 新阶段不再沿用上一阶段的分段明细（例如分块失败回退单连接）
+        self.clear_segments();
+    }
+
+    /// 记录目标磁盘可用空间，供「连接详情」展示；拿不到时传 0
+    pub fn set_disk_free(&self, bytes: u64) {
+        self.disk_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// 初始化分段下载的连接明细：(序号, 起始字节, 结束字节（含）, 已完成字节)
+    pub fn begin_segments(&self, list: &[(u32, u64, u64, u64)]) {
+        if let Ok(mut segments) = self.segments.lock() {
+            segments.clear();
+            segments.extend(list.iter().map(|&(index, start, end, done)| SegmentTrack {
+                index,
+                start,
+                end,
+                done,
+                samples: VecDeque::new(),
+            }));
+        }
+    }
+
+    /// 更新某个分段已下载的字节数；该分段不存在时忽略
+    pub fn set_segment_done(&self, index: u32, done: u64) {
+        if let Ok(mut segments) = self.segments.lock() {
+            if let Some(segment) = segments.iter_mut().find(|item| item.index == index) {
+                segment.done = done;
+            }
+        }
+    }
+
+    /// 清空分段明细：回退单连接或任务结束时调用
+    pub fn clear_segments(&self) {
+        if let Ok(mut segments) = self.segments.lock() {
+            segments.clear();
         }
     }
 
@@ -205,6 +278,11 @@ impl ProgressState {
         if let Ok(mut samples) = self.samples.lock() {
             samples.clear();
         }
+        if let Ok(mut segments) = self.segments.lock() {
+            for segment in segments.iter_mut() {
+                segment.samples.clear();
+            }
+        }
     }
 
     /// 暂停期间原地等待；取消优先，避免暂停中的任务无法再取消
@@ -270,6 +348,37 @@ impl ProgressState {
             let high = self.overall_high.fetch_max(key, Ordering::Relaxed).max(key);
             high as f64 / 100.0
         };
+        let paused = self.is_paused();
+        // 分段速度与总速度共用同一套采样窗口：每轮快照推一个样本，
+        // 暂停期间不采样，恢复时已在 resume() 里清空窗口
+        let segments = self
+            .segments
+            .lock()
+            .map(|mut list| {
+                let now = Instant::now();
+                list.iter_mut()
+                    .map(|segment| {
+                        if !paused {
+                            segment.samples.push_back((now, segment.done));
+                            while segment.samples.len() > SPEED_SAMPLES {
+                                segment.samples.pop_front();
+                            }
+                        }
+                        SegmentProgress {
+                            index: segment.index,
+                            start: segment.start,
+                            end: segment.end,
+                            done: segment.done,
+                            speed: if paused {
+                                0.0
+                            } else {
+                                windowed_speed(&segment.samples)
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         ProgressSnapshot {
             job: self.job.clone(),
             stage: self.stage.clone(),
@@ -288,7 +397,7 @@ impl ProgressState {
                 .lock()
                 .map(|started| started.elapsed().as_millis() as u64)
                 .unwrap_or(0),
-            bytes_per_sec: if self.is_paused() {
+            bytes_per_sec: if paused {
                 0.0
             } else {
                 self.samples
@@ -298,7 +407,10 @@ impl ProgressState {
             },
             overall,
             active,
-            paused: self.is_paused(),
+            paused,
+            segments,
+            disk_free: self.disk_free.load(Ordering::Relaxed),
+            speed_limit: SPEED_LIMIT.load(Ordering::Relaxed),
         }
     }
 }
@@ -402,6 +514,19 @@ pub fn begin_stage(app: &AppHandle, progress: &Arc<ProgressState>, message: impl
     progress.active.store(true, Ordering::Relaxed);
     start_ticker(app.clone(), progress.clone());
     emit_now(app, progress);
+}
+
+/// BBSMC 文件 CDN 当前不可达时的友好提示：官网 / API 正常，只是文件节点故障或维护。
+pub(crate) fn bbsmc_cdn_hint(url: &str) -> &'static str {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
+    match host.as_deref() {
+        Some("cdn.bbsmc.net") => {
+            "BBSMC 文件 CDN 当前无法连接，可能正在维护或节点故障，请稍后重试，或打开 BBSMC 项目页查看是否有网盘备用链接"
+        }
+        _ => "",
+    }
 }
 
 pub async fn get_bytes(
@@ -596,7 +721,7 @@ static SEGMENT_GATE: OnceLock<GlobalGate> = OnceLock::new();
 
 /// 分块额度与单链接的段数上限（`linkdl::MAX_SEGMENTS`）对齐，
 /// 保证一个链接任务在自己的额度内能跑满，不必和文件级并发抢名额。
-const MIN_SEGMENT_SLOTS: u64 = 8;
+const MAX_SEGMENT_SLOTS: u64 = crate::linkdl::MAX_SEGMENTS as u64;
 
 fn global_gate() -> &'static GlobalGate {
     GLOBAL_GATE.get_or_init(|| GlobalGate {
@@ -608,25 +733,34 @@ fn global_gate() -> &'static GlobalGate {
 
 fn segment_gate() -> &'static GlobalGate {
     SEGMENT_GATE.get_or_init(|| GlobalGate {
-        limit: AtomicU64::new(MIN_SEGMENT_SLOTS),
+        limit: AtomicU64::new(MAX_SEGMENT_SLOTS),
         in_flight: AtomicU64::new(0),
         notify: tokio::sync::Notify::new(),
     })
 }
 
 /// 由设置页的「并发下载数」驱动，立即影响后续派发的文件。
-/// 分块额度单独维护：分块仍算「一条连接」，但不算「一个文件」，
-/// 否则一个 8 段任务会吃掉 8 个文件名额，把批量下载的小任务饿死。
+/// 分块额度固定为单链接段数上限：分块不算「一个文件」，
+/// 也不跟随「并发下载数」变化，否则用户调高段数会被并发设置卡住。
 pub fn set_concurrency_limit(limit: usize) {
     let limit = limit.clamp(1, MAX_CONCURRENCY) as u64;
     let gate = global_gate();
     gate.limit.store(limit, Ordering::Relaxed);
     gate.notify.notify_waiters();
-    let segments = segment_gate();
-    segments
-        .limit
-        .store(limit.max(MIN_SEGMENT_SLOTS), Ordering::Relaxed);
-    segments.notify.notify_waiters();
+}
+
+/// 单文件分段下载的连接数，与设置里的「最大分块连接」同步。
+static SEGMENT_LIMIT: AtomicU64 = AtomicU64::new(8);
+
+pub fn set_segment_limit(limit: usize) {
+    let limit = (limit as u64).clamp(1, crate::linkdl::MAX_SEGMENTS as u64);
+    SEGMENT_LIMIT.store(limit, Ordering::Relaxed);
+}
+
+fn segment_limit() -> u32 {
+    SEGMENT_LIMIT
+        .load(Ordering::Relaxed)
+        .clamp(1, crate::linkdl::MAX_SEGMENTS as u64) as u32
 }
 
 /// 占住一个并发名额；取消时直接返回，交给上层报错
@@ -790,6 +924,58 @@ impl Drop for ByteTracker<'_> {
     }
 }
 
+/// 分段下载的进度记账：记录本次尝试已计入 progress 的字节，失败时自动扣回。
+/// 批量下载里 `bytes_done` 是跨文件累计值，不能像单任务那样直接 `store` 覆盖。
+pub(crate) struct ByteLedger {
+    progress: Arc<ProgressState>,
+    added: AtomicU64,
+    committed: AtomicBool,
+}
+
+impl ByteLedger {
+    pub(crate) fn new(progress: Arc<ProgressState>) -> Arc<Self> {
+        Arc::new(Self {
+            progress,
+            added: AtomicU64::new(0),
+            committed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn add(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.added.fetch_add(bytes, Ordering::Relaxed);
+        self.progress
+            .bytes_done
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn progress(&self) -> &ProgressState {
+        self.progress.as_ref()
+    }
+
+    pub(crate) fn commit(&self) {
+        self.committed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ByteLedger {
+    fn drop(&mut self) {
+        if !self.committed.load(Ordering::Relaxed) {
+            let added = self.added.swap(0, Ordering::Relaxed);
+            if added > 0 {
+                // 用饱和扣减：进度被别处重置过时也不能回绕成超大值
+                let _ = self.progress.bytes_done.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |done| Some(done.saturating_sub(added)),
+                );
+            }
+        }
+    }
+}
+
 /// 可被取消打断的等待：长退避期间用户点停止不必干等到超时。
 async fn sleep_cancellable(progress: &ProgressState, total: Duration) -> bool {
     let step = Duration::from_millis(200);
@@ -813,7 +999,11 @@ async fn open_stream(
     label: &str,
     resume_from: u64,
 ) -> Result<reqwest::Response> {
-    let mut request = client.get(url);
+    let mut request = client
+        .get(url)
+        // 统一拿原始字节：否则 gzip 自动解压会去掉 Content-Length / 改变 ETag，
+        // 导致分段下载算错总长度或续传校验失败
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if resume_from > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
     }
@@ -904,6 +1094,72 @@ pub(crate) async fn sha1_matches(path: &Path, expected: &str) -> bool {
         && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
 }
 
+/// 分段下载的总长度：优先用响应头，缺失时用清单声明的体积。
+fn segment_total(resp: &reqwest::Response, task: &FileTask) -> u64 {
+    resp.content_length()
+        .filter(|len| *len > 0)
+        .unwrap_or(task.size)
+}
+
+/// 响应是否声明支持 Range（分段下载的前提）。
+fn response_accepts_range(resp: &reqwest::Response) -> bool {
+    resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_ascii_lowercase().contains("bytes"))
+            .unwrap_or(false)
+}
+
+/// 分片续传的校验标识：强 ETag 优先，弱 ETag 不能用于 If-Range，退回 Last-Modified。
+fn response_validator(resp: &reqwest::Response) -> String {
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with("W/"));
+    etag.or_else(|| {
+        resp.headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+    .unwrap_or("")
+    .to_string()
+}
+
+/// 分段下载合并阶段分片与合并文件会同时存在，峰值约 2 倍体积；
+/// 剩余空间不够时跳过分段，让单连接路径（约 1 倍）继续。
+fn segment_space_ok(dest: &Path, total: u64) -> bool {
+    let Some(parent) = dest.parent() else {
+        return true;
+    };
+    let Some(free) = crate::preflight::free_space_bytes(parent) else {
+        return true;
+    };
+    free >= total.saturating_mul(2)
+}
+
+/// 分段下载直接落到目标文件后的校验：有 SHA1 以哈希为准，否则用清单体积兜底。
+async fn validate_segmented_file(task: &FileTask, total: u64) -> Result<()> {
+    if let Some(expected) = task.sha1.as_deref().filter(|value| !value.is_empty()) {
+        if !sha1_matches(&task.dest, expected).await {
+            bail!("文件校验失败（SHA1 不匹配）：{}", task.label);
+        }
+    } else if task.size > 0 && total != task.size {
+        bail!(
+            "文件大小不符（预期 {} 字节，实际 {}）：{}",
+            task.size,
+            total,
+            task.label
+        );
+    }
+    Ok(())
+}
+
 async fn fetch_to_file(
     client: &reqwest::Client,
     primary: &str,
@@ -911,6 +1167,7 @@ async fn fetch_to_file(
     task: &FileTask,
     progress: &Arc<ProgressState>,
     allow_slow_bail: bool,
+    total_counted: &AtomicBool,
 ) -> Result<()> {
     if let Some(parent) = task.dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -949,12 +1206,13 @@ async fn fetch_to_file(
         resume_from = 0;
     }
 
-    let (resp, used_url) =
+    let (mut resp, used_url) =
         match open_hedged(client, primary, alternate, &task.label, resume_from).await {
             Ok(value) => value,
             Err(err) if resume_from > 0 => {
                 // 服务端可能不认这个 Range（416 等），清掉已有的 part 重头来
                 let _ = tokio::fs::remove_file(&tmp).await;
+                resume_from = 0;
                 match open_hedged(client, primary, alternate, &task.label, 0).await {
                     Ok(value) => value,
                     Err(_) => return Err(err),
@@ -968,6 +1226,76 @@ async fn fetch_to_file(
     }
     #[cfg(not(debug_assertions))]
     let _ = &used_url;
+
+    // 清单没给体积的任务（整合包、启动器更新等）用响应头补上总字节数，
+    // 否则进度条和下载面板一直停在 0%。每个任务只记一次，重试不重复累加。
+    // 断点续传返回 206 时 Content-Length 只是剩余长度，还要加上已下载的部分。
+    if task.size == 0 {
+        let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        let total = resp
+            .content_length()
+            .filter(|len| *len > 0)
+            .map(|len| len + if partial { resume_from } else { 0 });
+        if let Some(total) = total {
+            if !total_counted.swap(true, Ordering::Relaxed) {
+                progress.bytes_total.fetch_add(total, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // 大文件先走多连接分段：复用 linkdl 的分段引擎（镜像候选轮换、断点续传都在里面）。
+    // 体积未知的整合包也能用响应头里的 Content-Length 判断。
+    if resume_from == 0 && segment_limit() > 1 {
+        let total = segment_total(&resp, task);
+        if total >= crate::linkdl::SEGMENT_THRESHOLD
+            && response_accepts_range(&resp)
+            && segment_space_ok(&task.dest, total)
+        {
+            let validator = response_validator(&resp);
+            let segments = segment_limit();
+            let url = used_url.clone();
+            drop(resp);
+            match crate::linkdl::download_segmented(
+                client,
+                &url,
+                &task.dest,
+                total,
+                &validator,
+                segments,
+                progress,
+            )
+            .await
+            {
+                Ok(()) => {
+                    // 分段已完成，清理连接明细，避免批量下载里残留到下一个文件
+                    progress.clear_segments();
+                    if let Err(err) = validate_segmented_file(task, total).await {
+                        let _ = tokio::fs::remove_file(&task.dest).await;
+                        // 分块引擎在合并完成时已提交进度，校验失败要把这份字节扣回，
+                        // 否则重试时同一文件会重复累加，进度虚高
+                        let _ = progress.bytes_done.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |done| Some(done.saturating_sub(total)),
+                        );
+                        return Err(err);
+                    }
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Ok(());
+                }
+                Err(err) if progress.is_cancelled() => return Err(err),
+                Err(err) => {
+                    // 分段失败（源不支持 / 速度过慢 / 分片出错）回退单连接
+                    crate::linkdl::clear_segment_cache(&task.dest, &url).await;
+                    #[cfg(debug_assertions)]
+                    eprintln!("[download] {} 分段下载失败，回退单连接：{err}", task.label);
+                    let (fresh, _) =
+                        open_hedged(client, primary, alternate, &task.label, 0).await?;
+                    resp = fresh;
+                }
+            }
+        }
+    }
 
     let append = resume_from > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     if !append {
@@ -1209,7 +1537,18 @@ pub async fn download_stream(
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("下载失败：{}", dest.display())))
+    let hint = urls
+        .first()
+        .map(|url| bbsmc_cdn_hint(url))
+        .unwrap_or("");
+    let suffix = if hint.is_empty() {
+        String::new()
+    } else {
+        format!("。{hint}")
+    };
+    Err(last_err
+        .map(|err| anyhow!("{err}{suffix}"))
+        .unwrap_or_else(|| anyhow!("下载失败：{}{suffix}", dest.display())))
 }
 
 /* ---------- 按 SHA1 的下载缓存 ---------- */
@@ -1395,6 +1734,8 @@ async fn download_one(
     let hedge = candidates.len() > 1;
 
     let mut last_err: Option<anyhow::Error> = None;
+    // 清单体积未知时，只把第一次从响应头拿到的总长度计入 bytes_total
+    let total_counted = AtomicBool::new(false);
     // 5xx / 超时给服务端留出恢复时间：2s → 6s → 15s，共 4 次尝试
     const ATTEMPTS: usize = 4;
     const BACKOFF_SECS: [u64; 3] = [2, 6, 15];
@@ -1418,7 +1759,16 @@ async fn download_one(
         let Some(permit) = GatePermit::acquire(progress.as_ref()).await else {
             bail!("下载已取消");
         };
-        let result = fetch_to_file(client, url, alternate, task, progress, allow_slow_bail).await;
+        let result = fetch_to_file(
+            client,
+            url,
+            alternate,
+            task,
+            progress,
+            allow_slow_bail,
+            &total_counted,
+        )
+        .await;
         drop(permit);
         match result {
             Ok(()) => {
@@ -1453,7 +1803,7 @@ async fn download_one(
     // 所有候选都失败后，再用「不带断点 + 不竞速」的单连接干净地试一次：
     // 有的源在 Range 请求下会返回错误内容或把共享分片写脏，从头下往往能过。
     // 只给这一次机会，避免把偶发失败变成无限重试。
-    if let Some(clean) = clean_retry(client, task, candidates.last(), progress).await {
+    if let Some(clean) = clean_retry(client, task, candidates.last(), progress, &total_counted).await {
         match clean {
             Ok(()) => {
                 store_in_cache(task).await;
@@ -1463,7 +1813,15 @@ async fn download_one(
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("下载失败：{}", task.label)))
+    let hint = bbsmc_cdn_hint(&task.url);
+    let suffix = if hint.is_empty() {
+        String::new()
+    } else {
+        format!("。{hint}")
+    };
+    Err(last_err
+        .map(|err| anyhow!("{err}{suffix}"))
+        .unwrap_or_else(|| anyhow!("下载失败：{}{suffix}", task.label)))
 }
 
 /// 兜底重试：丢弃半成品（并把它已计入的字节数回退），用单连接从头下一次。
@@ -1473,6 +1831,7 @@ async fn clean_retry(
     task: &FileTask,
     url: Option<&String>,
     progress: &Arc<ProgressState>,
+    total_counted: &AtomicBool,
 ) -> Option<Result<()>> {
     if progress.is_cancelled() {
         return None;
@@ -1499,7 +1858,7 @@ async fn clean_retry(
         Some(url) => url.clone(),
         None => task.url.clone(),
     };
-    let result = fetch_to_file(client, &target, None, task, progress, false).await;
+    let result = fetch_to_file(client, &target, None, task, progress, false, total_counted).await;
     drop(permit);
     Some(result)
 }
@@ -1990,6 +2349,45 @@ mod tests {
         assert!(take_failed_batch(Some("job-b")).is_none());
     }
 
+    /// 「连接详情」的分段快照：区间、已下载字节、速度与磁盘空间都要带到前端，
+    /// 换阶段（回退单连接）或显式清空后不能残留旧分段
+    #[test]
+    fn segment_snapshot_tracks_ranges_speed_and_clears() {
+        let progress = ProgressState::new("link");
+        progress.set_disk_free(42 * 1024 * 1024 * 1024);
+        progress.begin_segments(&[(0, 0, 999, 100), (1, 1000, 1999, 0)]);
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.segments.len(), 2);
+        assert_eq!(snapshot.segments[0].index, 0);
+        assert_eq!(snapshot.segments[0].start, 0);
+        assert_eq!(snapshot.segments[0].end, 999);
+        assert_eq!(snapshot.segments[0].done, 100);
+        assert_eq!(snapshot.segments[1].done, 0);
+        assert_eq!(snapshot.disk_free, 42 * 1024 * 1024 * 1024);
+
+        progress.set_segment_done(1, 500);
+        assert_eq!(progress.snapshot().segments[1].done, 500);
+
+        // 分段速度走和总速度相同的窗口采样
+        {
+            let mut segments = progress.segments.lock().unwrap();
+            let base = Instant::now() - Duration::from_millis(300);
+            segments[0].samples.clear();
+            segments[0].samples.push_back((base, 0));
+            segments[0]
+                .samples
+                .push_back((base + Duration::from_millis(200), 200 * 1024));
+        }
+        assert!(progress.snapshot().segments[0].speed > 0.0);
+
+        // 进入新阶段（例如分块失败回退单连接）不再保留旧分段
+        progress.begin_phase(1, 2000);
+        assert!(progress.snapshot().segments.is_empty());
+        progress.begin_segments(&[(0, 0, 1999, 0)]);
+        progress.clear_segments();
+        assert!(progress.snapshot().segments.is_empty());
+    }
+
     /// 同一任务分多批下载时，失败项合并而不是互相覆盖
     #[test]
     fn failed_batches_merge_within_one_job() {
@@ -2294,6 +2692,7 @@ mod tests {
             &task,
             &progress,
             false,
+            &AtomicBool::new(false),
         )
         .await
         .expect("已完成的 part 应直接落盘");
@@ -2345,5 +2744,347 @@ mod tests {
         .await);
         assert!(sha1_matches(&path, "").await);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 分段下载的进度记账：未提交时扣回本次新增字节，已提交则保留
+    #[test]
+    fn byte_ledger_rolls_back_uncommitted_progress() {
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, 1000);
+        progress.bytes_done.store(200, Ordering::Relaxed);
+        {
+            let ledger = ByteLedger::new(progress.clone());
+            ledger.add(300);
+            assert_eq!(progress.bytes_done.load(Ordering::Relaxed), 500);
+        }
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), 200);
+
+        let ledger = ByteLedger::new(progress.clone());
+        ledger.add(400);
+        ledger.commit();
+        drop(ledger);
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), 600);
+    }
+
+    /// 4MB 以上的文件在 download.rs 里也要走多连接分段：
+    /// 服务端应收到多个 Range 请求，合并后文件完整、进度不重复计数、临时文件清干净
+    #[tokio::test]
+    async fn large_file_uses_segmented_download() {
+        let body: Vec<u8> = (0..(4 * 1024 * 1024 + 123))
+            .map(|value| (value % 251) as u8)
+            .collect();
+        let server_body = Arc::new(body.clone());
+        let range_hits = Arc::new(AtomicU64::new(0));
+        let hits = range_hits.clone();
+        let full = server_body.clone();
+        let url = spawn_server(Arc::new(move |request: &str| {
+            let lower = request.to_ascii_lowercase();
+            let range = lower.lines().find_map(|line| {
+                line.strip_prefix("range: bytes=").and_then(|spec| {
+                    let (start, end) = spec.trim().split_once('-')?;
+                    Some((
+                        start.trim().parse::<usize>().ok()?,
+                        end.trim().parse::<usize>().ok()?,
+                    ))
+                })
+            });
+            match range {
+                Some((start, end)) => {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let end = end.min(full.len() - 1);
+                    let slice = &full[start..=end];
+                    let mut out = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"seg-test\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len(),
+                        slice.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(slice);
+                    out
+                }
+                None => {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"seg-test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&full);
+                    out
+                }
+            }
+        }))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("docl-seg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("big.bin");
+        let task = FileTask {
+            url,
+            alternates: Vec::new(),
+            dest: dest.clone(),
+            sha1: None,
+            size: body.len() as u64,
+            label: "big.bin".into(),
+        };
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, body.len() as u64);
+        set_segment_limit(4);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        fetch_to_file(
+            &client,
+            &task.url,
+            None,
+            &task,
+            &progress,
+            true,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("分段下载失败");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(
+            range_hits.load(Ordering::Relaxed) >= 4,
+            "应至少发出 4 个 Range 请求，实际 {}",
+            range_hits.load(Ordering::Relaxed)
+        );
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), body.len() as u64);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["big.bin".to_string()], "不应残留分片文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 分段下载完成但哈希不匹配：要删除成品并把本次计入的进度扣回，不能虚高
+    #[tokio::test]
+    async fn segmented_hash_mismatch_rolls_back_progress() {
+        let body: Vec<u8> = (0..(4 * 1024 * 1024 + 9))
+            .map(|value| (value % 251) as u8)
+            .collect();
+        let full = Arc::new(body.clone());
+        let url = spawn_server(Arc::new(move |request: &str| {
+            let lower = request.to_ascii_lowercase();
+            let range = lower.lines().find_map(|line| {
+                line.strip_prefix("range: bytes=").and_then(|spec| {
+                    let (start, end) = spec.trim().split_once('-')?;
+                    Some((
+                        start.trim().parse::<usize>().ok()?,
+                        end.trim().parse::<usize>().ok()?,
+                    ))
+                })
+            });
+            match range {
+                Some((start, end)) => {
+                    let end = end.min(full.len() - 1);
+                    let slice = &full[start..=end];
+                    let mut out = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"seg-hash\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len(),
+                        slice.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(slice);
+                    out
+                }
+                None => {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"seg-hash\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&full);
+                    out
+                }
+            }
+        }))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("docl-seghash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("bad.bin");
+        let task = FileTask {
+            url,
+            alternates: Vec::new(),
+            dest: dest.clone(),
+            sha1: Some("0000000000000000000000000000000000000000".into()),
+            size: body.len() as u64,
+            label: "bad.bin".into(),
+        };
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, body.len() as u64);
+        set_segment_limit(4);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = fetch_to_file(
+            &client,
+            &task.url,
+            None,
+            &task,
+            &progress,
+            true,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(result.is_err(), "哈希不匹配必须判失败");
+        assert!(!dest.exists(), "校验失败的文件应删除");
+        assert_eq!(
+            progress.bytes_done.load(Ordering::Relaxed),
+            0,
+            "校验失败后进度应扣回"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 源站声称支持 Range 却始终回 200：分段失败后要回退单连接并完整落地
+    #[tokio::test]
+    async fn segmented_falls_back_to_single_when_range_ignored() {
+        let body: Vec<u8> = (0..(4 * 1024 * 1024 + 7))
+            .map(|value| (value % 251) as u8)
+            .collect();
+        let full = Arc::new(body.clone());
+        let url = spawn_server(Arc::new(move |_| {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                full.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&full);
+            out
+        }))
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("docl-segfb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("fallback.bin");
+        let task = FileTask {
+            url,
+            alternates: Vec::new(),
+            dest: dest.clone(),
+            sha1: None,
+            size: body.len() as u64,
+            label: "fallback.bin".into(),
+        };
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, body.len() as u64);
+        set_segment_limit(4);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        fetch_to_file(
+            &client,
+            &task.url,
+            None,
+            &task,
+            &progress,
+            true,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("回退单连接后应能下完");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), body.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 清单没给体积且走断点续传时，bytes_total 要把已下载部分算上（206 的 Content-Length 只是剩余长度）
+    #[tokio::test]
+    async fn unknown_size_resume_adds_existing_part_to_total() {
+        let body = b"0123456789abcdef".to_vec();
+        let full = body.clone();
+        let url = spawn_server(Arc::new(move |request: &str| {
+            if request.contains("Range: bytes=8-") {
+                response(
+                    "206 Partial Content",
+                    full.len() - 8,
+                    "Content-Range: bytes 8-15/16\r\n",
+                    &full[8..],
+                )
+            } else {
+                response("200 OK", full.len(), "", &full)
+            }
+        }))
+        .await;
+        let dir = std::env::temp_dir().join(format!("docl-unknown-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("resume.bin");
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        std::fs::write(&part, &body[..8]).unwrap();
+        let task = FileTask {
+            url,
+            alternates: Vec::new(),
+            dest: dest.clone(),
+            sha1: None,
+            size: 0,
+            label: "resume.bin".into(),
+        };
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, 0);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        fetch_to_file(
+            &client,
+            &task.url,
+            None,
+            &task,
+            &progress,
+            true,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("续传下载失败");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(
+            progress.bytes_total.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert_eq!(
+            progress.bytes_done.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 清单没给体积时要用响应头补上 bytes_total，否则进度条一直是 0%
+    #[tokio::test]
+    async fn unknown_size_fills_bytes_total_from_headers() {
+        let body = b"small-payload-without-manifest-size".to_vec();
+        let full = body.clone();
+        let url =
+            spawn_server(Arc::new(move |_| response("200 OK", full.len(), "", &full))).await;
+        let dir = std::env::temp_dir().join(format!("docl-unknown-size-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("unknown.bin");
+        let task = FileTask {
+            url,
+            alternates: Vec::new(),
+            dest: dest.clone(),
+            sha1: None,
+            size: 0,
+            label: "unknown.bin".into(),
+        };
+        let progress = ProgressState::new("test");
+        progress.begin_phase(1, 0);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        fetch_to_file(
+            &client,
+            &task.url,
+            None,
+            &task,
+            &progress,
+            true,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("下载失败");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(
+            progress.bytes_total.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        assert_eq!(
+            progress.bytes_done.load(Ordering::Relaxed),
+            body.len() as u64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

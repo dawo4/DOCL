@@ -3,9 +3,9 @@ use crate::download::{self, FileTask, ProgressState};
 use crate::instance;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::AppHandle;
@@ -88,7 +88,7 @@ struct Requirement {
     range: Option<String>,
 }
 
-fn zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
+fn zip_text<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<String> {
     let mut file = archive.by_name(name).ok()?;
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
@@ -181,28 +181,100 @@ fn parse_quilt(text: &str, list: &mut Vec<Requirement>) {
     }
 }
 
+/// 去掉 TOML 行内注释，保留引号内的 `#`。
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(current) = quote {
+            if byte == b'\\' && current == b'"' {
+                escaped = true;
+            } else if byte == current {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'#' {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+/// 解析 `key = "value"` / `key = 'value'` / `key = value`，自动去掉行内注释与引号。
 fn toml_field(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?.trim_start();
-    let rest = rest.strip_prefix('=')?.trim();
-    Some(rest.trim_matches('"').trim_matches('\'').to_string())
+    let cleaned = strip_toml_comment(line).trim();
+    let rest = cleaned.strip_prefix(key)?;
+    if !rest.starts_with(|ch: char| ch.is_whitespace() || ch == '=') {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let value = rest.strip_prefix('=')?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut chars = value.chars();
+    let first = chars.next()?;
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                return Some(out);
+            }
+            out.push(ch);
+        }
+        Some(out)
+    } else {
+        Some(
+            value
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        )
+    }
 }
 
 /// mods.toml / neoforge.mods.toml 的前置写在 [[dependencies.<modid>]] 段里。
+/// NeoForge 1.21+ 用 `type = "required" / "optional"`，旧 Forge 用 `mandatory = true/false`。
 fn parse_forge(text: &str, list: &mut Vec<Requirement>) {
     let mut in_section = false;
-    let mut current: Option<(String, bool, Option<String>)> = None;
+    let mut current: Option<(String, Option<bool>, Option<bool>, Option<String>)> = None;
 
-    fn flush(current: &mut Option<(String, bool, Option<String>)>, list: &mut Vec<Requirement>) {
-        if let Some((id, mandatory, range)) = current.take() {
-            push_requirement(list, &id, mandatory, range);
+    fn flush(
+        current: &mut Option<(String, Option<bool>, Option<bool>, Option<String>)>,
+        list: &mut Vec<Requirement>,
+    ) {
+        if let Some((id, mandatory, type_required, range)) = current.take() {
+            let required = type_required.or(mandatory).unwrap_or(true);
+            push_requirement(list, &id, required, range);
         }
     }
 
     for line in text.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if trimmed.starts_with("[[") {
             flush(&mut current, list);
-            let section = trimmed.replace(' ', "");
+            let section = trimmed.replace(' ', "").to_lowercase();
             in_section = section.starts_with("[[dependencies.") && section.ends_with("]]");
             continue;
         }
@@ -212,12 +284,15 @@ fn parse_forge(text: &str, list: &mut Vec<Requirement>) {
         if let Some(id) = toml_field(trimmed, "modId") {
             // 新的一段开始，先把上一段收尾
             flush(&mut current, list);
-            current = Some((id, true, None));
+            current = Some((id, None, None, None));
             continue;
         }
-        if let Some((_, mandatory, range)) = current.as_mut() {
+        if let Some((_, mandatory, type_required, range)) = current.as_mut() {
             if let Some(value) = toml_field(trimmed, "mandatory") {
-                *mandatory = value.eq_ignore_ascii_case("true");
+                *mandatory = Some(value.eq_ignore_ascii_case("true"));
+            }
+            if let Some(value) = toml_field(trimmed, "type") {
+                *type_required = Some(value.eq_ignore_ascii_case("required"));
             }
             if range.is_none() {
                 if let Some(value) = toml_field(trimmed, "versionRange") {
@@ -238,35 +313,31 @@ fn parse_forge(text: &str, list: &mut Vec<Requirement>) {
 /// 按实例加载器只读对应格式的元数据。
 /// Forge 整合包里常混有多加载器 jar，它们也带 fabric.mod.json，
 /// 读它会把 fabric-api 这类在 Forge 下无关的前置算成缺失。
-fn read_requirements(path: &Path, loader: &str) -> Vec<Requirement> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return Vec::new();
-    };
+fn read_requirements_from_zip<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    loader: &str,
+) -> Vec<Requirement> {
     let mut list = Vec::new();
-
     match loader {
         "fabric" => {
-            if let Some(text) = zip_text(&mut archive, "fabric.mod.json") {
+            if let Some(text) = zip_text(archive, "fabric.mod.json") {
                 parse_fabric(&text, &mut list);
             }
         }
         "quilt" => {
-            if let Some(text) = zip_text(&mut archive, "quilt.mod.json") {
+            if let Some(text) = zip_text(archive, "quilt.mod.json") {
                 parse_quilt(&text, &mut list);
             }
             // Quilt 也兼容 fabric 模组
             if list.is_empty() {
-                if let Some(text) = zip_text(&mut archive, "fabric.mod.json") {
+                if let Some(text) = zip_text(archive, "fabric.mod.json") {
                     parse_fabric(&text, &mut list);
                 }
             }
         }
         _ => {
             for name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-                if let Some(text) = zip_text(&mut archive, name) {
+                if let Some(text) = zip_text(archive, name) {
                     parse_forge(&text, &mut list);
                 }
             }
@@ -275,21 +346,103 @@ fn read_requirements(path: &Path, loader: &str) -> Vec<Requirement> {
     list
 }
 
-/// jar 里声明的 Mod 元数据：id、显示名与版本。
-/// 显示名用来区分「同一个 id 的不同分支 / 替换版」，例如 Mekalus 与 Oculus。
-struct JarMeta {
-    id: String,
-    name: Option<String>,
-    version: Option<String>,
+fn read_requirements(path: &Path, loader: &str) -> Vec<Requirement> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    read_requirements_from_zip(&mut archive, loader)
 }
 
-fn jar_meta(path: &Path) -> Option<JarMeta> {
-    let file = File::open(path).ok()?;
-    let mut archive = ZipArchive::new(file).ok()?;
-    if let Some(text) = zip_text(&mut archive, "fabric.mod.json") {
+/// jar 里声明的 Mod 元数据：id、显示名与版本。
+/// 显示名用来区分「同一个 id 的不同分支 / 替换版」，例如 Mekalus 与 Oculus。
+#[derive(Debug, Clone)]
+pub(crate) struct JarMeta {
+    pub id: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+}
+
+fn parse_forge_mod_metas(text: &str) -> Vec<JarMeta> {
+    let mut result = Vec::new();
+    let mut in_mods = false;
+    let mut current: Option<JarMeta> = None;
+
+    fn flush(current: &mut Option<JarMeta>, result: &mut Vec<JarMeta>) {
+        if let Some(meta) = current.take() {
+            if !meta.id.is_empty() {
+                result.push(meta);
+            }
+        }
+    }
+
+    for line in text.lines() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("[[") {
+            flush(&mut current, &mut result);
+            in_mods = trimmed.replace(' ', "").eq_ignore_ascii_case("[[mods]]");
+            if in_mods {
+                current = Some(JarMeta {
+                    id: String::new(),
+                    name: None,
+                    version: None,
+                });
+            }
+            continue;
+        }
+        if !in_mods {
+            continue;
+        }
+        if let Some(meta) = current.as_mut() {
+            // `${file.jarVersion}` 这类是 Forge 的占位符，不是真实元数据，直接跳过
+            let meta_field = |key: &str| {
+                toml_field(trimmed, key)
+                    .filter(|value| !value.trim().starts_with("${"))
+            };
+            if meta.id.is_empty() {
+                if let Some(id) = meta_field("modId") {
+                    meta.id = id.to_lowercase();
+                }
+            }
+            if meta.name.is_none() {
+                meta.name = meta_field("displayName");
+            }
+            if meta.version.is_none() {
+                meta.version = meta_field("version");
+            }
+        }
+    }
+    flush(&mut current, &mut result);
+    result
+}
+
+pub(crate) fn parse_forge_mod_meta(text: &str) -> Option<JarMeta> {
+    parse_forge_mod_metas(text).into_iter().next()
+}
+
+fn push_unique_meta(list: &mut Vec<JarMeta>, meta: JarMeta) {
+    if !list.iter().any(|item| item.id == meta.id) {
+        list.push(meta);
+    }
+}
+
+/// 读取 jar 自身元数据（包含 Jar-in-Jar 里的 Mod）。
+/// 同一个 jar 可能打包多个 Mod（如 Create 内置 flywheel / ponder），
+/// 它们都能满足其它 Mod 的前置声明，所以需要全部收集。
+fn jar_metas_from_zip<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    scan_nested: bool,
+) -> Vec<JarMeta> {
+    let mut metas = Vec::new();
+    if let Some(text) = zip_text(archive, "fabric.mod.json") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(id) = value.get("id").and_then(|item| item.as_str()) {
-                return Some(JarMeta {
+                metas.push(JarMeta {
                     id: id.to_lowercase(),
                     name: value
                         .get("name")
@@ -303,72 +456,86 @@ fn jar_meta(path: &Path) -> Option<JarMeta> {
             }
         }
     }
-    if let Some(text) = zip_text(&mut archive, "quilt.mod.json") {
+    if let Some(text) = zip_text(archive, "quilt.mod.json") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(loader) = value.get("quilt_loader") {
                 if let Some(id) = loader.get("id").and_then(|item| item.as_str()) {
-                    return Some(JarMeta {
-                        id: id.to_lowercase(),
-                        name: loader
-                            .get("metadata")
-                            .and_then(|item| item.get("name"))
-                            .and_then(|item| item.as_str())
-                            .or_else(|| {
-                                value
-                                    .get("metadata")
-                                    .and_then(|item| item.get("name"))
-                                    .and_then(|item| item.as_str())
-                            })
-                            .or_else(|| value.get("name").and_then(|item| item.as_str()))
-                            .map(str::to_string),
-                        version: loader
-                            .get("version")
-                            .and_then(|item| item.as_str())
-                            .map(str::to_string)
-                            .or_else(|| value.get("version").and_then(|item| item.as_str()).map(str::to_string)),
-                    });
+                    push_unique_meta(
+                        &mut metas,
+                        JarMeta {
+                            id: id.to_lowercase(),
+                            name: loader
+                                .get("metadata")
+                                .and_then(|item| item.get("name"))
+                                .and_then(|item| item.as_str())
+                                .or_else(|| {
+                                    value
+                                        .get("metadata")
+                                        .and_then(|item| item.get("name"))
+                                        .and_then(|item| item.as_str())
+                                })
+                                .or_else(|| value.get("name").and_then(|item| item.as_str()))
+                                .map(str::to_string),
+                            version: loader
+                                .get("version")
+                                .and_then(|item| item.as_str())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    value
+                                        .get("version")
+                                        .and_then(|item| item.as_str())
+                                        .map(str::to_string)
+                                }),
+                        },
+                    );
                 }
             }
         }
     }
     for name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Some(text) = zip_text(&mut archive, name) {
-            let mut in_mods = false;
-            let mut id: Option<String> = None;
-            let mut display: Option<String> = None;
-            let mut version: Option<String> = None;
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("[[") {
-                    // 只要第一个 [[mods]] 区段，后面的 [[dependencies]] 也会出现 modId
-                    if in_mods {
-                        break;
-                    }
-                    in_mods = trimmed.replace(' ', "") == "[[mods]]";
-                    continue;
-                }
-                if in_mods {
-                    if id.is_none() {
-                        id = toml_field(trimmed, "modId").map(|value| value.to_lowercase());
-                    }
-                    if display.is_none() {
-                        display = toml_field(trimmed, "displayName");
-                    }
-                    if version.is_none() {
-                        version = toml_field(trimmed, "version");
-                    }
-                }
-            }
-            if let Some(id) = id {
-                return Some(JarMeta {
-                    id,
-                    name: display,
-                    version,
-                });
+        if let Some(text) = zip_text(archive, name) {
+            for meta in parse_forge_mod_metas(&text) {
+                push_unique_meta(&mut metas, meta);
             }
         }
     }
-    None
+    if !scan_nested {
+        return metas;
+    }
+    let nested: Vec<String> = archive
+        .file_names()
+        .filter(|name| {
+            (name.starts_with("META-INF/jarjar/") || name.starts_with("META-INF/jars/"))
+                && name.ends_with(".jar")
+        })
+        .map(str::to_string)
+        .collect();
+    for name in nested.into_iter().take(64) {
+        let Ok(mut entry) = archive.by_name(&name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(mut inner) = ZipArchive::new(Cursor::new(bytes)) else {
+            continue;
+        };
+        for meta in jar_metas_from_zip(&mut inner, false) {
+            push_unique_meta(&mut metas, meta);
+        }
+    }
+    metas
+}
+
+pub(crate) fn jar_meta(path: &Path) -> Option<JarMeta> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    // 普通 Mod 顶层就有元数据，不必解压 Jar-in-Jar；只有包装 jar 才继续往嵌套里找
+    if let Some(meta) = jar_metas_from_zip(&mut archive, false).into_iter().next() {
+        return Some(meta);
+    }
+    jar_metas_from_zip(&mut archive, true).into_iter().next()
 }
 
 /// 读取 jar 自身的 mod id，用来判断前置是否已经装过。
@@ -376,9 +543,9 @@ fn jar_mod_id(path: &Path) -> Option<String> {
     jar_meta(path).map(|meta| meta.id)
 }
 
-/// 已安装模组提供的 ID 集合。
+/// 已安装模组提供的 ID 集合（包含 Jar-in-Jar 里的 Mod）。
 pub fn installed_ids(mods_dir: &Path) -> HashSet<String> {
-    installed_meta(mods_dir)
+    installed_meta_deep(mods_dir)
         .into_iter()
         .map(|item| item.id)
         .collect()
@@ -393,7 +560,7 @@ pub struct InstalledModInfo {
     pub file: String,
 }
 
-pub fn installed_meta(mods_dir: &Path) -> Vec<InstalledModInfo> {
+fn installed_meta_inner(mods_dir: &Path, deep: bool) -> Vec<InstalledModInfo> {
     let mut list = Vec::new();
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return list;
@@ -407,17 +574,33 @@ pub fn installed_meta(mods_dir: &Path) -> Vec<InstalledModInfo> {
         if !file.to_lowercase().ends_with(".jar") {
             continue;
         }
-        if let Some(meta) = jar_meta(&path) {
+        let Ok(file_handle) = File::open(&path) else {
+            continue;
+        };
+        let Ok(mut archive) = ZipArchive::new(file_handle) else {
+            continue;
+        };
+        for meta in jar_metas_from_zip(&mut archive, deep) {
             list.push(InstalledModInfo {
                 id: meta.id,
                 name: meta.name,
                 version: meta.version,
-                file,
+                file: file.clone(),
             });
         }
     }
     list.sort_by(|a, b| a.id.cmp(&b.id).then(a.file.cmp(&b.file)));
     list
+}
+
+/// 只看 jar 顶层元数据（供投影 Mod 检测等轻量场景使用）。
+pub fn installed_meta(mods_dir: &Path) -> Vec<InstalledModInfo> {
+    installed_meta_inner(mods_dir, false)
+}
+
+/// 包含 Jar-in-Jar 内置 Mod 的完整元数据（供依赖检查 / 冲突检查使用）。
+pub fn installed_meta_deep(mods_dir: &Path) -> Vec<InstalledModInfo> {
+    installed_meta_inner(mods_dir, true)
 }
 
 /// jar 声明的必需前置（含版本约束），供依赖检查使用。
@@ -430,6 +613,7 @@ pub struct DeclaredDependency {
 
 pub fn declared_dependencies(mods_dir: &Path, loader: &str) -> Vec<DeclaredDependency> {
     let mut list = Vec::new();
+    let ignored = load_dependency_overrides(mods_dir, loader);
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return list;
     };
@@ -442,7 +626,20 @@ pub fn declared_dependencies(mods_dir: &Path, loader: &str) -> Vec<DeclaredDepen
         if !file.to_lowercase().ends_with(".jar") {
             continue;
         }
-        for requirement in read_requirements(&path, loader) {
+        let Ok(file_handle) = File::open(&path) else {
+            continue;
+        };
+        let Ok(mut archive) = ZipArchive::new(file_handle) else {
+            continue;
+        };
+        let mod_ids: Vec<String> = jar_metas_from_zip(&mut archive, false)
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect();
+        for requirement in read_requirements_from_zip(&mut archive, loader) {
+            if requirement_ignored(&ignored, &mod_ids, &requirement.id) {
+                continue;
+            }
             list.push(DeclaredDependency {
                 id: requirement.id,
                 range: requirement.range,
@@ -451,6 +648,59 @@ pub fn declared_dependencies(mods_dir: &Path, loader: &str) -> Vec<DeclaredDepen
         }
     }
     list
+}
+
+/// Fabric Loader 的依赖覆盖文件（config/fabric_loader_dependencies.json）：
+/// 整合包常用它把缺少的前置标记为 IGNORED（例如没随包分发的 CurseForge 模组），
+/// 启动器检查也要照做，否则会把 Fabric 已经放行的依赖误报成缺失。
+fn load_dependency_overrides(mods_dir: &Path, loader: &str) -> HashMap<String, HashSet<String>> {
+    let mut ignored: HashMap<String, HashSet<String>> = HashMap::new();
+    if !loader.eq_ignore_ascii_case("fabric") && !loader.eq_ignore_ascii_case("quilt") {
+        return ignored;
+    }
+    let Some(root) = mods_dir.parent() else {
+        return ignored;
+    };
+    let Ok(bytes) = std::fs::read(root.join("config").join("fabric_loader_dependencies.json"))
+    else {
+        return ignored;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return ignored;
+    };
+    let Some(overrides) = value.get("overrides").and_then(|item| item.as_object()) else {
+        return ignored;
+    };
+    for (mod_id, rules) in overrides {
+        let Some(depends) = rules.get("-depends").and_then(|item| item.as_object()) else {
+            continue;
+        };
+        for (dep_id, action) in depends {
+            let is_ignored = action
+                .as_str()
+                .map(|value| value.eq_ignore_ascii_case("IGNORED"))
+                .unwrap_or(false);
+            if is_ignored {
+                ignored
+                    .entry(mod_id.to_lowercase())
+                    .or_default()
+                    .insert(dep_id.to_lowercase());
+            }
+        }
+    }
+    ignored
+}
+
+/// 一个 jar 里所有声明该前置的 Mod 都在覆盖文件里忽略了它，才算整体忽略
+fn requirement_ignored(
+    ignored: &HashMap<String, HashSet<String>>,
+    mod_ids: &[String],
+    dep_id: &str,
+) -> bool {
+    !mod_ids.is_empty()
+        && mod_ids
+            .iter()
+            .all(|id| ignored.get(id).is_some_and(|set| set.contains(dep_id)))
 }
 
 /// 同一个 mod id 装了多份的详情。
@@ -507,11 +757,14 @@ pub fn duplicate_mods(mods_dir: &Path) -> Vec<DuplicateMod> {
 }
 
 /// 已装 jar 声明为必需、但实例里找不到的前置 mod id（去重、排除加载器内置）。
+/// 顶层元数据缺前置时才扫描 Jar-in-Jar 内置 Mod，正常整合包不增加额外解压开销。
 pub fn missing_requirements(mods_dir: &Path, loader: &str) -> Vec<String> {
-    let present = installed_ids(mods_dir);
-    let mut missing: Vec<String> = Vec::new();
+    let mut present: HashSet<String> = HashSet::new();
+    let mut requirements: Vec<String> = Vec::new();
+    let mut nested_candidates: Vec<PathBuf> = Vec::new();
+    let ignored = load_dependency_overrides(mods_dir, loader);
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
-        return missing;
+        return Vec::new();
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -522,25 +775,67 @@ pub fn missing_requirements(mods_dir: &Path, loader: &str) -> Vec<String> {
         if !name.ends_with(".jar") {
             continue;
         }
-        for requirement in read_requirements(&path, loader)
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            continue;
+        };
+        let metas = jar_metas_from_zip(&mut archive, false);
+        let mod_ids: Vec<String> = metas.iter().map(|meta| meta.id.clone()).collect();
+        for meta in metas {
+            present.insert(meta.id);
+        }
+        let has_nested = archive.file_names().any(|name| {
+            (name.starts_with("META-INF/jarjar/") || name.starts_with("META-INF/jars/"))
+                && name.ends_with(".jar")
+        });
+        if has_nested {
+            nested_candidates.push(path);
+        }
+        for requirement in read_requirements_from_zip(&mut archive, loader)
             .into_iter()
             .filter(|item| item.mandatory)
         {
-            if present.contains(&requirement.id) || missing.contains(&requirement.id) {
+            if requirement_ignored(&ignored, &mod_ids, &requirement.id) {
                 continue;
             }
-            missing.push(requirement.id);
+            if !requirements.contains(&requirement.id) {
+                requirements.push(requirement.id);
+            }
         }
     }
+    let mut missing: Vec<String> = requirements
+        .into_iter()
+        .filter(|id| !present.contains(id))
+        .collect();
+    if missing.is_empty() {
+        return missing;
+    }
+    for path in nested_candidates {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            continue;
+        };
+        for meta in jar_metas_from_zip(&mut archive, true) {
+            present.insert(meta.id);
+        }
+    }
+    missing.retain(|id| !present.contains(id));
     missing
 }
 
 /// 从完整继承链推断实例的加载器与游戏版本。
 /// 不能只看实例 id：整合包实例的名字通常不含加载器，直接猜会把 Forge 包当成原版，
 /// 之后不带 loader 去 Modrinth 查前置就可能下到别的加载器的 jar。
+/// 注意返回顺序是 `(loader, game_version)`，调用方都按这个顺序解构。
 fn instance_env(cfg: &Config, version_id: &str) -> (String, String) {
-    crate::install::instance_context(cfg, version_id)
-        .unwrap_or_else(|_| (version_id.to_string(), "vanilla".to_string()))
+    match crate::install::instance_context(cfg, version_id) {
+        Ok((game_version, loader)) => (loader, game_version),
+        Err(_) => ("vanilla".to_string(), version_id.to_string()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -680,7 +975,13 @@ async fn resolve(
     game_version: &str,
 ) -> Option<Resolved> {
     let url = version_query(project_slug(id), loader, game_version)?;
-    let versions: Vec<MrVersion> = mr_json(client, url.as_str()).await.ok()?;
+    let mut versions: Vec<MrVersion> = mr_json(client, url.as_str()).await.ok()?;
+    // Quilt 可直接加载 Fabric Mod：项目没有单独标 quilt 时回退查 fabric 版本
+    if versions.is_empty() && loader == "quilt" {
+        if let Some(fallback) = version_query(project_slug(id), "fabric", game_version) {
+            versions = mr_json(client, fallback.as_str()).await.ok()?;
+        }
+    }
     let version = versions.first()?;
     let mut item = resolved_from(version)?;
     item.name = if version.version_number.is_empty() {
@@ -1158,6 +1459,34 @@ pub async fn install_project(
 mod tests {
     use super::*;
 
+    /// 实例环境必须返回 (loader, game_version)：之前顺序反了，
+    /// 导致 Modrinth 查询把 "fabric"/"forge" 当游戏版本，永远查不到任何版本
+    #[test]
+    fn instance_env_returns_loader_then_game_version() {
+        let dir = std::env::temp_dir().join(format!("docl-env-{}", uuid::Uuid::new_v4()));
+        let version_dir = dir.join("versions").join("test-pack");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::write(
+            version_dir.join("test-pack.json"),
+            serde_json::json!({
+                "id": "test-pack",
+                "type": "release",
+                "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+                "_docl": { "game_version": "1.21.11", "loader": "fabric" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.game_dir = dir.to_string_lossy().to_string();
+        cfg.version_isolation = false;
+        assert_eq!(
+            super::instance_env(&cfg, "test-pack"),
+            ("fabric".to_string(), "1.21.11".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 元数据里的 Modrinth 链接要能解析出 slug，供官方依赖查询兜底
     #[test]
     fn finds_modrinth_slug_in_metadata() {
@@ -1169,6 +1498,128 @@ mod tests {
 
         assert_eq!(modrinth_slug_from_text("https://example.com/mod/foo"), None);
         assert_eq!(modrinth_slug_from_text(""), None);
+    }
+
+    /// 整合包用 fabric_loader_dependencies.json 忽略的依赖，启动器检查不能再报缺失
+    #[test]
+    fn respects_fabric_dependency_overrides() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!("docl-deps-{}", uuid::Uuid::new_v4()));
+        let mods_dir = root.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        let jar_path = mods_dir.join("netherportalfix-fabric-1.0.0.jar");
+        {
+            let file = File::create(&jar_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("fabric.mod.json", options).unwrap();
+            writer
+                .write_all(
+                    br#"{"schemaVersion":1,"id":"netherportalfix","version":"1.0.0","depends":{"balm-fabric":"*","terrablender":"*"}}"#,
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(
+            missing_requirements(&mods_dir, "fabric"),
+            vec!["balm-fabric".to_string(), "terrablender".to_string()]
+        );
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config").join("fabric_loader_dependencies.json"),
+            r#"{
+              "version": 1,
+              "overrides": {
+                "netherportalfix": {
+                  "-depends": { "balm-fabric": "IGNORED" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            missing_requirements(&mods_dir, "fabric"),
+            vec!["terrablender".to_string()]
+        );
+        assert_eq!(
+            declared_dependencies(&mods_dir, "fabric")
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec!["terrablender".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// NeoForge 1.21 的 mods.toml 常带行内注释，且用 type 区分 required / optional
+    #[test]
+    fn parses_neoforge_metadata_with_inline_comments_and_type() {
+        let text = r#"
+modLoader="javafml" #mandatory
+[[mods]] #mandatory
+modId="jei" #mandatory
+version="19.76.1" #mandatory
+displayName="Just Enough Items" #mandatory
+[[dependencies.jei]]
+    modId="mezz_config" #mandatory
+    type="required"
+    versionRange="[0.6.10,1.0.0)"
+[[dependencies.jei]]
+    modId="optional_mod"
+    type="optional"
+[[dependencies.jei]]
+    modId="legacy_required"
+    mandatory=true
+"#;
+        let meta = parse_forge_mod_meta(text).expect("应解析出 mod 元数据");
+        assert_eq!(meta.id, "jei");
+        assert_eq!(meta.name.as_deref(), Some("Just Enough Items"));
+        assert_eq!(meta.version.as_deref(), Some("19.76.1"));
+
+        let mut list = Vec::new();
+        parse_forge(text, &mut list);
+        let ids: Vec<&str> = list.iter().map(|item| item.id.as_str()).collect();
+        assert!(ids.contains(&"mezz_config"));
+        assert!(ids.contains(&"legacy_required"));
+        assert!(!ids.contains(&"optional_mod"));
+    }
+
+    /// Forge / NeoForge 的 -all 包装 jar 顶层没有 mods.toml，要进 META-INF/jarjar 里找
+    #[test]
+    fn jar_meta_reads_nested_jarjar_metadata() {
+        let dir = std::env::temp_dir().join(format!("docl-jarjar-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outer = dir.join("kotlinforforge-all.jar");
+        let mut nested = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut nested));
+            writer
+                .start_file("META-INF/neoforge.mods.toml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(
+                &mut writer,
+                b"[[mods]]\nmodId=\"kotlinforforge\"\nversion=\"5.13.0\"\ndisplayName=\"Kotlin For Forge\"\n",
+            )
+            .unwrap();
+            writer.finish().unwrap();
+        }
+        {
+            let file = std::fs::File::create(&outer).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "META-INF/jarjar/thedarkcolour.kffmod-5.13.0.jar",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            std::io::Write::write_all(&mut writer, &nested).unwrap();
+            writer.finish().unwrap();
+        }
+        let meta = jar_meta(&outer).expect("应读取到 Jar-in-Jar 里的 mod 元数据");
+        assert_eq!(meta.id, "kotlinforforge");
+        assert_eq!(meta.version.as_deref(), Some("5.13.0"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 同一个 mod id 的两个分支（Oculus / Mekalus）要能识别出显示名不同，

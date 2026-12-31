@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use zip::ZipArchive;
 
 const BASE: &str = "https://api.modrinth.com/v2";
 /// Modrinth 批量接口单次最多接受的哈希数量
@@ -102,122 +101,27 @@ struct MrProject {
     icon_url: Option<String>,
 }
 
-fn toml_value(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?.trim_start();
-    let rest = rest.strip_prefix('=')?.trim();
-    let rest = rest.trim_matches('"').trim_matches('\'');
-    if rest.is_empty() || rest.starts_with("${") {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-/// 从 mods.toml / neoforge.mods.toml 的 [[mods]] 段里取字段。
+/// 从 mods.toml / neoforge.mods.toml 的 [[mods]] 段里取字段（复用 moddeps 的健壮解析）。
 fn parse_mods_toml(text: &str) -> LocalMeta {
-    let mut meta = LocalMeta::default();
-    let mut in_mods = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("[[") {
-            in_mods = trimmed.replace(' ', "") == "[[mods]]";
-            continue;
-        }
-        if !in_mods {
-            continue;
-        }
-        if let Some(value) = toml_value(trimmed, "modId") {
-            meta.id = value;
-        }
-        if let Some(value) = toml_value(trimmed, "displayName") {
-            meta.name = value;
-        }
-        if let Some(value) = toml_value(trimmed, "version") {
-            meta.version = value;
-        }
-    }
-    meta
-}
-
-fn read_zip_text(archive: &mut ZipArchive<File>, name: &str) -> Option<String> {
-    let mut file = archive.by_name(name).ok()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
+    match crate::moddeps::parse_forge_mod_meta(text) {
+        Some(meta) => LocalMeta {
+            id: meta.id,
+            name: meta.name.unwrap_or_default(),
+            version: meta.version.unwrap_or_default(),
+        },
+        None => LocalMeta::default(),
     }
 }
 
 fn read_meta(path: &Path) -> LocalMeta {
-    let Ok(file) = File::open(path) else {
-        return LocalMeta::default();
-    };
-    let Ok(mut archive) = ZipArchive::new(file) else {
-        return LocalMeta::default();
-    };
-
-    if let Some(text) = read_zip_text(&mut archive, "fabric.mod.json") {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            let meta = LocalMeta {
-                id: value
-                    .get("id")
-                    .and_then(|item| item.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                name: value
-                    .get("name")
-                    .and_then(|item| item.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                version: value
-                    .get("version")
-                    .and_then(|item| item.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            };
-            if !meta.id.is_empty() {
-                return meta;
-            }
-        }
+    match crate::moddeps::jar_meta(path) {
+        Some(meta) => LocalMeta {
+            id: meta.id,
+            name: meta.name.unwrap_or_default(),
+            version: meta.version.unwrap_or_default(),
+        },
+        None => LocalMeta::default(),
     }
-
-    if let Some(text) = read_zip_text(&mut archive, "quilt.mod.json") {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            let loader = value.get("quilt_loader");
-            let id = loader
-                .and_then(|item| item.get("id"))
-                .and_then(|item| item.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let version = loader
-                .and_then(|item| item.get("version"))
-                .and_then(|item| item.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let name = loader
-                .and_then(|item| item.get("metadata"))
-                .and_then(|item| item.get("name"))
-                .and_then(|item| item.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if !id.is_empty() {
-                return LocalMeta { id, name, version };
-            }
-        }
-    }
-
-    for name in ["META-INF/neoforge.mods.toml", "META-INF/mods.toml"] {
-        if let Some(text) = read_zip_text(&mut archive, name) {
-            let meta = parse_mods_toml(&text);
-            if !meta.id.is_empty() {
-                return meta;
-            }
-        }
-    }
-
-    LocalMeta::default()
 }
 
 fn hash_file(path: &Path) -> Result<String> {
@@ -1098,6 +1002,13 @@ modId="forge"
         assert_eq!(meta.id, "jei");
         assert_eq!(meta.name, "Just Enough Items");
         assert_eq!(meta.version, "15.2.0.27");
+
+        // ${file.jarVersion} 是 Forge 占位符，不能当版本号显示
+        let placeholder = parse_mods_toml(
+            "[[mods]]\nmodId=\"example\"\ndisplayName=\"Example\"\nversion=\"${file.jarVersion}\"\n",
+        );
+        assert_eq!(placeholder.id, "example");
+        assert_eq!(placeholder.version, "");
     }
 
     #[test]

@@ -34,6 +34,14 @@
 - 末尾固定附：`完整更新日志：https://github.com/dawo4/DOCL/blob/main/docs/changelog/<version>.md`
 - 不要把 `docs/changelog/<version>.md` 的 `## 新增` + `[标签]` 长条目原样贴成 Release 文案；详细日志留在仓库文档，Release 只放精简分组版。
 
+## 界面规范（必须遵守）
+
+- **沿用启动器现有美术语言与组件，禁止自造现代圆润风格**：不要用 999px 胶囊、8px 大圆角、圆润 switch、径向渐变/毛玻璃；动手前先查 `src/components`、`src/styles/theme.css`、`src/assets` 有没有现成资源。
+- **控件复用**：`WoodButton`（2px 圆角 + 浮雕 + 底部厚度）、`WoodToggle`（方槽 + 小按键滑块）、`WoodSlider`（2px 木质滑杆）、`WoodSelect`、`WoodInput`、`WoodModal`、`IconButton`、`AppIcon`。
+- **容器**：卡片/面板用 `.card` 或 `--edge-card` 2px 浮雕边框 + `border-radius: 2px`（最大 `--radius-lg` 4px），背景用 `--panel` / `--panel-2`。
+- **滚动条**：沿用 `theme.css` 的 8px 方槽 + 方形浮雕滑块，不要改成圆角胶囊。
+- **排版**：设置/控制项放侧边栏，主区留给预览或列表；不要堆在底部导致弹窗出现纵向滚动条与频繁上下滑，面板高度尽量控制在一屏内。
+
 ## 备注
 
 - jsDelivr 只代理仓库内文本文件，不代理 Release 附件；安装包下载仍走 GitHub 直链。

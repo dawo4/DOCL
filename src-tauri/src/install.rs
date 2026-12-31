@@ -1044,9 +1044,9 @@ mod tests {
         assert!(!super::version_matches_request(None, "1.20.1", "47.4.28"));
     }
 
-    /// 官方安装器只把补丁客户端写进 libraries，校验时要能补成版本 jar
+    /// Forge 1.17+ 的补丁客户端只留在 libraries，版本目录不应再复制一份当版本 jar
     #[test]
-    fn verify_copies_patched_client_from_libraries() {
+    fn verify_accepts_forge_manifest_without_patched_version_jar() {
         let mut cfg = crate::config::Config::default();
         let root = std::env::temp_dir().join(format!(
             "docl-patched-client-{}-{}",
@@ -1064,6 +1064,7 @@ mod tests {
             version_dir.join(format!("{id}.json")),
             serde_json::json!({
                 "id": id,
+                "inheritsFrom": "1.20.4",
                 "libraries": [
                     { "name": "net.minecraftforge:fmlloader:1.20.4-49.2.13" }
                 ]
@@ -1085,11 +1086,153 @@ mod tests {
         .unwrap();
 
         super::verify_loader_manifest(&cfg, id, "forge", "1.20.4").unwrap();
+        assert!(!version_dir.join(format!("{id}.jar")).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 自包含合并时，旧版本误复制的补丁 jar 要按原版 SHA1 换成原版客户端
+    #[test]
+    fn make_self_contained_replaces_wrong_version_jar() {
+        let mut cfg = crate::config::Config::default();
+        let root = std::env::temp_dir().join(format!(
+            "docl-replace-wrong-jar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let vanilla_id = "99.99.98";
+        let vanilla = root.join("versions").join(vanilla_id);
+        std::fs::create_dir_all(&vanilla).unwrap();
+        let vanilla_bytes = b"vanilla-client";
+        let sha1 = {
+            use sha1::{Digest, Sha1};
+            format!("{:x}", Sha1::digest(vanilla_bytes))
+        };
+        std::fs::write(
+            vanilla.join(format!("{vanilla_id}.json")),
+            serde_json::json!({
+                "id": vanilla_id,
+                "type": "release",
+                "mainClass": "net.minecraft.client.main.Main",
+                "downloads": { "client": { "url": "https://example.com/client.jar", "sha1": sha1, "size": vanilla_bytes.len() } },
+                "libraries": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(vanilla.join(format!("{vanilla_id}.jar")), vanilla_bytes).unwrap();
+
+        let loader_id = "99.99.98-forge-51.0.1";
+        let loader = root.join("versions").join(loader_id);
+        std::fs::create_dir_all(&loader).unwrap();
+        std::fs::write(
+            loader.join(format!("{loader_id}.json")),
+            serde_json::json!({
+                "id": loader_id,
+                "inheritsFrom": vanilla_id,
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "libraries": [{ "name": "net.minecraftforge:fmlloader:99.99.98-51.0.1" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(loader.join(format!("{loader_id}.jar")), b"patched-client").unwrap();
+
+        super::make_self_contained(&cfg, loader_id).unwrap();
         assert_eq!(
-            std::fs::read(version_dir.join(format!("{id}.jar"))).unwrap(),
-            b"patched-client"
+            std::fs::read(loader.join(format!("{loader_id}.jar"))).unwrap(),
+            vanilla_bytes
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Forge 1.16.5 及更早的版本 jar 本身就是补丁客户端，不能用原版客户端覆盖
+    #[test]
+    fn make_self_contained_keeps_legacy_forge_patched_jar() {
+        let mut cfg = crate::config::Config::default();
+        let root = std::env::temp_dir().join(format!(
+            "docl-legacy-forge-jar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let vanilla_id = "1.16.5";
+        let vanilla = root.join("versions").join(vanilla_id);
+        std::fs::create_dir_all(&vanilla).unwrap();
+        let vanilla_bytes = b"vanilla-client";
+        let sha1 = {
+            use sha1::{Digest, Sha1};
+            format!("{:x}", Sha1::digest(vanilla_bytes))
+        };
+        std::fs::write(
+            vanilla.join(format!("{vanilla_id}.json")),
+            serde_json::json!({
+                "id": vanilla_id,
+                "type": "release",
+                "mainClass": "net.minecraft.client.main.Main",
+                "downloads": { "client": { "url": "https://example.com/client.jar", "sha1": sha1, "size": vanilla_bytes.len() } },
+                "libraries": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(vanilla.join(format!("{vanilla_id}.jar")), vanilla_bytes).unwrap();
+
+        let loader_id = "1.16.5-forge-36.2.39";
+        let loader = root.join("versions").join(loader_id);
+        std::fs::create_dir_all(&loader).unwrap();
+        std::fs::write(
+            loader.join(format!("{loader_id}.json")),
+            serde_json::json!({
+                "id": loader_id,
+                "inheritsFrom": vanilla_id,
+                "mainClass": "net.minecraftforge.fml.common.launcher.FMLClientHandler",
+                "libraries": [{ "name": "net.minecraftforge:forge:1.16.5-36.2.39" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let patched = b"patched-client";
+        std::fs::write(loader.join(format!("{loader_id}.jar")), patched).unwrap();
+
+        // 继承形态下版本 jar 选补丁客户端，而不是链尾原版
+        let before = super::resolve_detail(&cfg, loader_id).unwrap();
+        assert_eq!(before.jar_id.as_deref(), Some(loader_id));
+
+        super::make_self_contained(&cfg, loader_id).unwrap();
+        assert_eq!(
+            std::fs::read(loader.join(format!("{loader_id}.jar"))).unwrap(),
+            patched
+        );
+        // 补丁 jar 不能保留原版下载信息，否则一键修复会拿原版覆盖
+        let merged = super::resolve_detail(&cfg, loader_id).unwrap();
+        assert!(merged.detail.downloads.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 1.17+ Forge / NeoForge 的版本 jar 是原版，旧版 Forge / Cleanroom 是补丁客户端
+    #[test]
+    fn splits_client_jar_by_loader_and_version() {
+        assert!(super::uses_patched_client_jar("1.16.5", "forge"));
+        assert!(!super::uses_split_client_loader("1.16.5", "forge"));
+        assert!(super::uses_split_client_loader("1.17", "forge"));
+        assert!(!super::uses_patched_client_jar("1.20.1", "forge"));
+        assert!(super::uses_split_client_loader("1.20.1", "neoforge"));
+        assert!(super::uses_split_client_loader("26.1.2", "forge"));
+        assert!(!super::uses_split_client_loader("1.20.1", "fabric"));
+        assert!(super::uses_patched_client_jar("1.12.2", "cleanroom"));
+        // 未知加载器（自定义客户端 jar）不能按原版 SHA1 覆盖
+        assert!(!super::expects_vanilla_client_jar("1.20.1", "unknown"));
+        assert!(!super::expects_vanilla_client_jar("1.20.1", ""));
+        assert!(!super::expects_vanilla_client_jar("1.16.5", "forge"));
+        assert!(super::expects_vanilla_client_jar("1.20.1", "forge"));
+        assert!(super::expects_vanilla_client_jar("1.20.1", "fabric"));
     }
 
     #[test]
@@ -1582,6 +1725,17 @@ mod tests {
             .any(|path| path.to_string_lossy().contains("asm-9.6.jar")));
     }
 
+    #[test]
+    fn mc_version_validation_accepts_release_and_snapshot() {
+        assert!(super::looks_like_mc_version("1.21.1"));
+        assert!(super::looks_like_mc_version("1.7.10"));
+        assert!(super::looks_like_mc_version("24w14a"));
+        assert!(super::looks_like_mc_version("1.20.1-pre1"));
+        assert!(!super::looks_like_mc_version(""));
+        assert!(!super::looks_like_mc_version("Integrate-Boogaloo"));
+        assert!(!super::looks_like_mc_version("legacy"));
+    }
+
     /// 有继承链时链根就是原版版本号
     #[test]
     fn chain_root_wins_over_assets() {
@@ -1682,7 +1836,7 @@ mod tests {
         std::fs::create_dir_all(vanilla.join("saves").join("world")).unwrap();
         std::fs::write(
             vanilla.join(format!("{vanilla_id}.json")),
-            br#"{"id":"99.99.99","type":"release","mainClass":"net.minecraft.client.main.Main","assets":"99.99.99","downloads":{"client":{"url":"https://example.com/client.jar","sha1":"","size":6}},"libraries":[{"name":"com.example:vanilla:1.0"}]}"#,
+            br#"{"id":"99.99.99","type":"release","mainClass":"net.minecraft.client.main.Main","assets":"99.99.99","releaseTime":"2024-06-13T08:24:03+00:00","time":"2024-06-13T08:24:03+00:00","downloads":{"client":{"url":"https://example.com/client.jar","sha1":"","size":6}},"libraries":[{"name":"com.example:vanilla:1.0"}]}"#,
         )
         .unwrap();
         std::fs::write(vanilla.join(format!("{vanilla_id}.jar")), b"client").unwrap();
@@ -1706,6 +1860,9 @@ mod tests {
         assert!(value.get("inheritsFrom").is_none());
         assert_eq!(value["mainClass"], "cpw.mods.bootstraplauncher.BootstrapLauncher");
         assert_eq!(value["clientVersion"], vanilla_id);
+        // 保留原始发布时间，PCL 等外部启动器靠它排序与识别老版本
+        assert_eq!(value["releaseTime"], "2024-06-13T08:24:03+00:00");
+        assert_eq!(value["time"], "2024-06-13T08:24:03+00:00");
         assert_eq!(value["_docl"]["game_version"], vanilla_id);
         assert_eq!(value["_docl"]["loader"], "forge");
         let libs = value["libraries"].as_array().unwrap();
@@ -1979,6 +2136,12 @@ fn merge_child(base: &mut VersionDetail, child: &VersionDetail) {
     if let Some(docl) = &child.docl {
         base.docl = Some(docl.clone());
     }
+    if child.release_time.is_some() {
+        base.release_time = child.release_time.clone();
+    }
+    if child.time.is_some() {
+        base.time = child.time.clone();
+    }
 
     for lib in &child.libraries {
         if let Some(pos) = base.libraries.iter().position(|l| l.name == lib.name) {
@@ -2016,7 +2179,7 @@ pub fn resolve_detail(cfg: &Config, version_id: &str) -> Result<MergedDetail> {
     let mut chain: Vec<VersionDetail> = Vec::new();
     let mut visited: Vec<String> = Vec::new();
     let mut current = Some(version_id.to_string());
-    let mut jar_id: Option<String> = None;
+    let mut jar_candidates: Vec<(String, bool)> = Vec::new();
 
     while let Some(id) = current {
         if visited.contains(&id) {
@@ -2024,25 +2187,18 @@ pub fn resolve_detail(cfg: &Config, version_id: &str) -> Result<MergedDetail> {
         }
         visited.push(id.clone());
         let detail = read_installed_detail(cfg, &id)?;
-        if jar_id.is_none() {
-            // 链上每一级先看自己的 jar（Forge 1.17+ 是处理器产出的补丁客户端），
-            // 再看清单是否自带客户端下载；落到原版 jar 会让模块系统同时
-            // 看到两份 Minecraft 类直接崩
-            let own_jar = cfg
-                .game_root()
-                .join("versions")
-                .join(&id)
-                .join(format!("{id}.jar"));
-            if own_jar.exists()
-                || detail
-                    .downloads
-                    .as_ref()
-                    .and_then(|d| d.client.as_ref())
-                    .is_some()
-            {
-                jar_id = Some(id.clone());
-            }
-        }
+        let own_jar = cfg
+            .game_root()
+            .join("versions")
+            .join(&id)
+            .join(format!("{id}.jar"));
+        let has_jar = own_jar.exists()
+            || detail
+                .downloads
+                .as_ref()
+                .and_then(|d| d.client.as_ref())
+                .is_some();
+        jar_candidates.push((id.clone(), has_jar));
         current = detail.inherits_from.clone();
         chain.push(detail);
     }
@@ -2056,12 +2212,71 @@ pub fn resolve_detail(cfg: &Config, version_id: &str) -> Result<MergedDetail> {
     }
     merged.id = version_id.to_string();
     merged.inherits_from = None;
-    let ids = chain.into_iter().map(|d| d.id).collect();
+    let ids: Vec<String> = chain.into_iter().map(|d| d.id).collect();
+    let (game_version, loader) = context_from(version_id, &merged, &ids);
+    // Forge 1.17+ / NeoForge 的补丁客户端只留在 libraries 由 FML 加载，
+    // 版本 jar 取继承链最底层的原版客户端，否则 minecraft 模块会导出命名包，
+    // 与 CustomSkinLoader / Fabric API 冲突；更早的 Forge 版本目录 jar
+    // 本身就是补丁后的客户端，必须优先链上第一份 jar，不能用原版覆盖。
+    let jar_id = if uses_split_client_loader(&game_version, &loader) {
+        jar_candidates
+            .iter()
+            .rev()
+            .find(|(_, has)| *has)
+            .map(|(id, _)| id.clone())
+    } else {
+        jar_candidates
+            .iter()
+            .find(|(_, has)| *has)
+            .map(|(id, _)| id.clone())
+    };
     Ok(MergedDetail {
         detail: merged,
         jar_id,
         chain: ids,
     })
+}
+
+/// 1.17 起 Forge 核心库改为 fmlloader 引导；26.x 起游戏版本改用年份号，按首个数字段兼容
+fn uses_split_client(game_version: &str) -> bool {
+    let parts: Vec<u32> = game_version
+        .split('.')
+        .take(2)
+        .filter_map(|value| value.parse::<u32>().ok())
+        .collect();
+    match parts.as_slice() {
+        [major, _] if *major >= 26 => true,
+        [_, minor] => *minor >= 17,
+        _ => false,
+    }
+}
+
+/// 版本 jar 是否应为原版客户端（补丁客户端留在 libraries 由 FML 加载）。
+/// NeoForge 全部如此；Forge 从 1.17 起如此，更早版本的版本 jar 是补丁后的客户端。
+pub(crate) fn uses_split_client_loader(game_version: &str, loader: &str) -> bool {
+    match loader {
+        "neoforge" => true,
+        "forge" => uses_split_client(game_version),
+        _ => false,
+    }
+}
+
+/// 版本 jar 是否是加载器打过补丁的客户端（旧版 Forge / Cleanroom），
+/// 这种 jar 不能用原版 SHA1 校验或覆盖。
+pub(crate) fn uses_patched_client_jar(game_version: &str, loader: &str) -> bool {
+    matches!(loader, "forge" | "cleanroom") && !uses_split_client_loader(game_version, loader)
+}
+
+/// 版本 jar 是否应与原版客户端一致（才能按原版 SHA1 校验 / 替换）。
+/// 补丁客户端型加载器和无法识别的自定义加载器都不能被原版 jar 覆盖。
+pub(crate) fn expects_vanilla_client_jar(game_version: &str, loader: &str) -> bool {
+    if uses_patched_client_jar(game_version, loader) {
+        return false;
+    }
+    matches!(
+        loader,
+        "vanilla" | "fabric" | "quilt" | "liteloader" | "forge" | "neoforge"
+    )
 }
 
 /// 解析 Maven 坐标（group:artifact:version[:classifier][@ext]），
@@ -2287,16 +2502,38 @@ fn make_self_contained_inner(
     }
     let version_dir = resolve_version_dir(cfg, version_id);
     std::fs::create_dir_all(&version_dir)?;
+    let (game_version, loader) = context_from(version_id, &merged.detail, &merged.chain);
 
-    // jar 必须在写清单前就位，否则自包含后会找不到游戏本体
+    // jar 必须在写清单前就位，否则自包含后会找不到游戏本体。
+    // 目标 jar 可能是旧版本错误复制进来的 Forge 补丁客户端，必须按原版 SHA1 校验后替换；
+    // 但旧版 Forge / Cleanroom 的版本 jar 本身就是补丁客户端，不能用原版 SHA1 覆盖
+    let patched_jar = uses_patched_client_jar(&game_version, &loader);
     if let Some(jar_id) = merged.jar_id.as_deref() {
         if jar_id != version_id {
-            let source = resolve_version_dir(cfg, jar_id).join(format!("{jar_id}.jar"));
             let target = version_dir.join(format!("{version_id}.jar"));
-            if !target.exists() {
-                std::fs::copy(&source, &target).with_context(|| {
-                    format!("合并原版 jar 失败：{}", source.display())
-                })?;
+            let expected_sha1 = if expects_vanilla_client_jar(&game_version, &loader) {
+                merged
+                    .detail
+                    .downloads
+                    .as_ref()
+                    .and_then(|downloads| downloads.client.as_ref())
+                    .map(|client| client.sha1.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let needs_copy = !target.exists()
+                || (!expected_sha1.is_empty() && !sha1_file_matches(&target, &expected_sha1));
+            if needs_copy {
+                if let Some(source) =
+                    resolve_client_jar_source(cfg, jar_id, &expected_sha1, &game_version)
+                {
+                    if source != target {
+                        std::fs::copy(&source, &target).with_context(|| {
+                            format!("合并原版 jar 失败：{}", source.display())
+                        })?;
+                    }
+                }
             }
         }
     }
@@ -2306,10 +2543,9 @@ fn make_self_contained_inner(
         copy_missing_tree(&natives_dir(cfg, parent), &natives_dir(cfg, version_id))?;
     }
 
-    let (game_version, loader) = context_from(version_id, &merged.detail, &merged.chain);
     // jar 来自加载器自己（Forge 补丁）时不能保留原版下载信息，
     // 否则一键修复会拿原版 jar 覆盖补丁 jar
-    let jar_is_own = merged.jar_id.as_deref() == Some(version_id);
+    let jar_is_own = merged.jar_id.as_deref() == Some(version_id) || patched_jar;
     let mut detail = merged.detail;
     detail.id = version_id.to_string();
     detail.inherits_from = None;
@@ -2973,6 +3209,23 @@ fn looks_like_game_version(value: &str) -> bool {
     value.contains('.') && value.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
+/// 是否像 Minecraft 版本号（含快照 / 预发布），用于补写 clientVersion 前的兜底校验。
+pub(crate) fn looks_like_mc_version(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if looks_like_game_version(value) {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    value.chars().any(|c| c.is_ascii_digit())
+        && (lower.contains('w')
+            || lower.contains("pre")
+            || lower.contains("rc")
+            || lower.contains("snapshot"))
+}
+
 /// Forge 的 `fmlloader:1.20.1-47.4.6`、`forge:1.12.2-14.23.5` 自带原版版本号。
 fn game_version_from_libraries(detail: &VersionDetail) -> Option<String> {
     for lib in &detail.libraries {
@@ -3209,37 +3462,55 @@ pub async fn loader_versions(
     bail!("不支持的加载器：{loader}")
 }
 
-/// 官方安装器把补丁客户端放进 `libraries/net/minecraftforge/forge/<游戏版本-加载器版本>/`，
-/// 版本目录里只写清单，不复制 jar；原生安装会自己复制，官方回退时需要补这一步。
-fn patched_client_jar(cfg: &Config, id: &str, game_version: &str) -> Option<PathBuf> {
-    let root = cfg
-        .game_root()
-        .join("libraries")
-        .join("net")
-        .join("minecraftforge")
-        .join("forge");
-    if let Some(version) = loader_version_from_id(id, "forge", game_version) {
-        let coord = format!("{game_version}-{version}");
-        let jar = root.join(&coord).join(format!("forge-{coord}-client.jar"));
-        if jar.is_file() {
-            return Some(jar);
+/// 同步校验文件 SHA1，用于判断版本 jar 是否仍为原版客户端（空期望值返回 false）。
+pub(crate) fn sha1_file_matches(path: &Path, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    use sha1::{Digest, Sha1};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return false,
         }
     }
-    // 目录名兜底：安装器给版本 id 加后缀时，仍按游戏版本前缀找客户端 jar
-    let prefix = format!("{game_version}-");
-    for entry in std::fs::read_dir(&root).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(entry.path()) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let file_name = file.file_name().to_string_lossy().to_string();
-            if file_name.ends_with("-client.jar") {
-                return Some(file.path());
-            }
+    format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+}
+
+/// 选出版本目录应使用的原版客户端 jar 来源。
+/// 优先 `preferred_id` 的 jar；若它其实是旧版 DOCL 误复制的 Forge 补丁客户端，
+/// 则回退到 `versions/<game_version>/<game_version>.jar`，避免继续传播错误 jar。
+pub(crate) fn resolve_client_jar_source(
+    cfg: &Config,
+    preferred_id: &str,
+    expected_sha1: &str,
+    game_version: &str,
+) -> Option<PathBuf> {
+    let root = cfg.game_root();
+    let preferred = root
+        .join("versions")
+        .join(preferred_id)
+        .join(format!("{preferred_id}.jar"));
+    if preferred.is_file()
+        && (expected_sha1.is_empty() || sha1_file_matches(&preferred, expected_sha1))
+    {
+        return Some(preferred);
+    }
+    if !game_version.is_empty() {
+        let vanilla = root
+            .join("versions")
+            .join(game_version)
+            .join(format!("{game_version}.jar"));
+        if vanilla.is_file()
+            && (expected_sha1.is_empty() || sha1_file_matches(&vanilla, expected_sha1))
+        {
+            return Some(vanilla);
         }
     }
     None
@@ -3272,19 +3543,10 @@ pub(crate) fn verify_loader_manifest(
         .unwrap_or_default();
 
     let mut missing = Vec::new();
-    // 1.17 起核心库改为 fmlloader 引导 + 处理器产出的补丁客户端当版本 jar，
-    // 清单里不再有 forge universal 与 net.minecraft:client 条目
+    // 1.17 起核心库改为 fmlloader 引导；补丁客户端留在 libraries 由 FML 加载，
+    // 版本 jar 继续用原版客户端（或继承原版 jar），清单里不再有 forge universal 条目
     // 26.x 起游戏版本改用年份号，判断逻辑按首个数字段兼容
-    let parts: Vec<u32> = game_version
-        .split('.')
-        .take(2)
-        .filter_map(|value| value.parse::<u32>().ok())
-        .collect();
-    let split_client = match parts.as_slice() {
-        [major, _] if *major >= 26 => true,
-        [_, minor] => *minor >= 17,
-        _ => false,
-    };
+    let split_client = uses_split_client(game_version);
 
     if loader == "neoforge" {
         if !names.iter().any(|name| {
@@ -3305,29 +3567,9 @@ pub(crate) fn verify_loader_manifest(
     {
         missing.push("Forge 核心库");
     }
-    // 加载器本体由 FML 在生产模式下按 libraryDirectory 自行定位，
-    // 版本清单里本来就不会列出（官方安装器同样不列），这里不做检查
-    if split_client && loader != "neoforge" {
-        let jar = cfg
-            .game_root()
-            .join("versions")
-            .join(id)
-            .join(format!("{id}.jar"));
-        // 官方安装器只把补丁客户端写进 libraries，不会复制成版本 jar；
-        // 原生安装失败回退官方安装器时，这里补一次，否则会被误判成半成品
-        if !jar.exists() {
-            if let Some(source) = patched_client_jar(cfg, id, game_version) {
-                if let Some(parent) = jar.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&source, &jar)
-                    .with_context(|| format!("复制补丁客户端失败：{}", source.display()))?;
-            }
-        }
-        if !jar.exists() {
-            missing.push("补丁版客户端");
-        }
-    }
+    // 加载器本体与补丁客户端由 FML 在生产模式下按 libraryDirectory 自行定位，
+    // 版本清单里本来就不会列出（官方安装器同样不列），版本目录也不需要有 jar：
+    // 继承原版时用原版 jar，自包含合并时再从原版复制。
     if missing.is_empty() {
         return Ok(());
     }
@@ -5405,12 +5647,31 @@ fn adopt_loader_profile(cfg: &Config, from_id: &str, to_id: &str) -> Result<()> 
         .ok_or_else(|| anyhow!("新加载器清单格式不正确"))?;
     object.insert("id".into(), serde_json::Value::String(to_id.to_string()));
 
-    // 先换补丁 jar：正在运行的游戏会锁住它，失败时原清单还没动，实例仍可启动
+    // 先处理版本 jar：正在运行的游戏会锁住它，失败时原清单还没动，实例仍可启动
     let from_jar = from_dir.join(format!("{from_id}.jar"));
     let to_jar = to_dir.join(format!("{to_id}.jar"));
     if from_jar.exists() {
         std::fs::copy(&from_jar, &to_jar).context("复制加载器补丁客户端失败")?;
-    } else {
+    } else if let Some(inherits) = value.get("inheritsFrom").and_then(|item| item.as_str()) {
+        // Forge / NeoForge 1.17+ 的新清单不再带补丁版版本 jar；
+        // 实例目录若残留旧的补丁 jar，要换回原版客户端 jar
+        let vanilla_jar = versions.join(inherits).join(format!("{inherits}.jar"));
+        let expected_sha1 = read_installed_detail(cfg, inherits)
+            .ok()
+            .and_then(|detail| detail.downloads)
+            .and_then(|downloads| downloads.client)
+            .map(|client| client.sha1)
+            .unwrap_or_default();
+        let needs_copy = !to_jar.exists()
+            || expected_sha1.is_empty()
+            || !sha1_file_matches(&to_jar, &expected_sha1);
+        if needs_copy && vanilla_jar.exists() {
+            std::fs::copy(&vanilla_jar, &to_jar).context("复制原版客户端 jar 失败")?;
+        } else if !vanilla_jar.exists() && to_jar.exists() && !expected_sha1.is_empty() {
+            // 原版 jar 暂时缺失时也不能继续留旧补丁 jar，启动器会在启动时补回原版
+            let _ = std::fs::remove_file(&to_jar);
+        }
+    } else if to_jar.exists() {
         // 旧加载器的补丁 jar 不能留，否则启动会加载到旧客户端类
         let _ = std::fs::remove_file(&to_jar);
     }

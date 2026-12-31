@@ -291,6 +291,16 @@ pub struct CfCategoryView {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ExternalLink {
+    /// 平台标识：DIRECT / QUARK / BAIDU_PAN / PAN123 / LAN_ZOU / XUN_LEI / GITHUB / CF / MR / OTHER
+    pub platform: String,
+    pub url: String,
+    pub info: String,
+    /// URL / URL_QR_CODE / QR_CODE
+    pub display: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CfFileView {
     pub id: String,
@@ -300,6 +310,8 @@ pub struct CfFileView {
     pub size: u64,
     pub download_url: Option<String>,
     pub game_versions: Vec<String>,
+    /// 适配的加载器（Modrinth 版本自带；CurseForge 接口不提供时为空）
+    pub loaders: Vec<String>,
     pub release_type: i32,
     /// 该文件本身是服务端整合包
     pub is_server_pack: bool,
@@ -307,6 +319,18 @@ pub struct CfFileView {
     pub server_pack_file_id: Option<String>,
     /// 必需前置的项目 ID，供界面显示「N 项前置」
     pub dependencies: Vec<String>,
+    /// 版本只提供网盘等外部链接（例如 BBSMC 的 disk_only 整合包）
+    pub disk_only: bool,
+    /// 网盘平台标识（quark / baidu / pan123 / lanzou / xunlei）
+    pub disk_platform: Option<String>,
+    /// 网盘跳转地址
+    pub disk_url: Option<String>,
+    /// 外部链接展示方式（BBSMC 的 disk_urls[].display，例如 qrcode）
+    pub disk_display: Option<String>,
+    /// 站内文件需要点击下载时再向后端申请临时地址（XyeBBS）
+    pub needs_link: bool,
+    /// 版本附带的外部下载链接（XyeBBS links）
+    pub links: Vec<ExternalLink>,
 }
 
 fn loader_id(loader: &str) -> Option<&'static str> {
@@ -623,38 +647,64 @@ pub async fn files(
         }
     }
     let response: CfFilesResponse = get_json_api(client, &relative_path(url.as_str()), true).await?;
-    let mut files: Vec<CfFileView> = response
-        .data
-        .into_iter()
-        .map(|file| CfFileView {
-            id: file.id.to_string(),
-            name: if file.display_name.is_empty() {
-                file.file_name.clone()
-            } else {
-                file.display_name
-            },
-            file_name: file.file_name,
-            file_date: file.file_date,
-            size: file.file_length,
-            download_url: file.download_url,
-            game_versions: file.game_versions,
-            release_type: file.release_type,
-            is_server_pack: file.is_server_pack,
-            server_pack_file_id: file
-                .server_pack_file_id
-                .filter(|value| *value > 0)
-                .map(|value| value.to_string()),
-            dependencies: file
-                .dependencies
-                .into_iter()
-                .filter(|dep| dep.relation_type == 3 && dep.mod_id > 0)
-                .map(|dep| dep.mod_id.to_string())
-                .collect(),
-        })
-        .collect();
+    let mut files: Vec<CfFileView> = response.data.into_iter().map(cf_file_view).collect();
     files.sort_by(|a, b| b.file_date.cmp(&a.file_date));
     files.truncate(25);
     Ok(files)
+}
+
+/// 把 CurseForge 文件响应整理成前端展示模型。
+fn cf_file_view(file: CfFile) -> CfFileView {
+    CfFileView {
+        id: file.id.to_string(),
+        name: if file.display_name.is_empty() {
+            file.file_name.clone()
+        } else {
+            file.display_name
+        },
+        file_name: file.file_name,
+        file_date: file.file_date,
+        size: file.file_length,
+        download_url: file.download_url,
+        game_versions: file.game_versions,
+        loaders: Vec::new(),
+        release_type: file.release_type,
+        is_server_pack: file.is_server_pack,
+        server_pack_file_id: file
+            .server_pack_file_id
+            .filter(|value| *value > 0)
+            .map(|value| value.to_string()),
+        dependencies: file
+            .dependencies
+            .into_iter()
+            .filter(|dep| dep.relation_type == 3 && dep.mod_id > 0)
+            .map(|dep| dep.mod_id.to_string())
+            .collect(),
+        disk_only: false,
+        disk_platform: None,
+        disk_url: None,
+        disk_display: None,
+        needs_link: false,
+        links: Vec::new(),
+    }
+}
+
+/// 单个文件的元数据（外链解析展示版本信息用）；接口失败返回 None，不阻塞下载。
+pub async fn file_view(
+    client: &reqwest::Client,
+    mod_id: i64,
+    file_id: i64,
+    prefer_mirror: bool,
+) -> Option<CfFileView> {
+    #[derive(Deserialize)]
+    struct CfFileResponse {
+        data: CfFile,
+    }
+    let path = format!("/mods/{mod_id}/files/{file_id}");
+    get_json_api::<CfFileResponse>(client, &path, prefer_mirror)
+        .await
+        .ok()
+        .map(|response| cf_file_view(response.data))
 }
 
 #[derive(Debug, Clone, Serialize)]

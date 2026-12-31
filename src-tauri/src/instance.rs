@@ -849,8 +849,58 @@ pub fn set_icon_image(cfg: &Config, version_id: &str, source: &str) -> Result<St
     set_icon_bytes(cfg, version_id, &bytes)
 }
 
-/// 从实例目录里找整合包 / Prism 自带的图标并设为自定义图标。
-/// 只认几个约定文件名，避免把 mods 里的随机图片当成实例图标。
+/// PCL 实例的 `PCL/Setup.ini` 会记录自定义图标路径（如 `Logo:PCL\Logo.png`）。
+/// 只接受实例目录内的相对路径，防止通过 `..` 或绝对路径读取目录外文件。
+fn pcl_custom_logo(dir: &Path) -> Option<PathBuf> {
+    let setup = dir.join("PCL").join("Setup.ini");
+    let text = std::fs::read_to_string(&setup).ok()?;
+    let mut custom = false;
+    let mut logo: Option<String> = None;
+    for line in text.lines() {
+        let Some((key, value)) = line
+            .split_once(':')
+            .or_else(|| line.split_once('='))
+        else {
+            continue;
+        };
+        let key = key.trim().trim_start_matches('\u{feff}');
+        let value = value.trim().trim_matches('"');
+        if key.eq_ignore_ascii_case("LogoCustom") {
+            custom = value.eq_ignore_ascii_case("true") || value == "1";
+        } else if key.eq_ignore_ascii_case("Logo") {
+            logo = Some(value.to_string());
+        }
+    }
+    if !custom {
+        return None;
+    }
+    let raw = logo?;
+    let normalized = raw.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+    {
+        return None;
+    }
+    let mut path = dir.to_path_buf();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        // Windows 会忽略路径组件末尾的空格与点（".. " 等价于 ".."），
+        // 必须先剥掉再判断，避免绕过实例目录限制读到外部文件
+        let trimmed = part.trim_end_matches([' ', '.']);
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        path.push(part);
+    }
+    path.is_file().then_some(path)
+}
+
+/// 从实例目录里找整合包 / Prism / PCL 自带的图标并设为自定义图标。
+/// 优先 PCL 明确配置的自定义图标（`PCL/Setup.ini` 的 `LogoCustom` + `Logo`），
+/// 其次是常规整合包图标文件名，避免把 mods 里的随机图片当成实例图标。
 pub fn apply_local_icon(cfg: &Config, version_id: &str, dir: &Path) -> bool {
     const NAMES: [&str; 7] = [
         "icon.png",
@@ -861,21 +911,25 @@ pub fn apply_local_icon(cfg: &Config, version_id: &str, dir: &Path) -> bool {
         "modpack.png",
         "instance-icon.png",
     ];
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if !NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
+    if let Some(path) = pcl_custom_logo(dir) {
         if set_icon_image(cfg, version_id, &path.to_string_lossy()).is_ok() {
             return true;
         }
+    }
+    for name in NAMES {
+        let path = dir.join(name);
+        if path.is_file()
+            && set_icon_image(cfg, version_id, &path.to_string_lossy()).is_ok()
+        {
+            return true;
+        }
+    }
+    // 没有 Setup.ini 时也兼容 PCL 默认的 PCL/Logo.png
+    let pcl_logo = dir.join("PCL").join("Logo.png");
+    if pcl_logo.is_file()
+        && set_icon_image(cfg, version_id, &pcl_logo.to_string_lossy()).is_ok()
+    {
+        return true;
     }
     false
 }
@@ -2452,6 +2506,78 @@ mod tests {
         assert_eq!(&buffer[0..4], &[255, 0, 0, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 整合包同时带根目录 icon.png 和 PCL/Logo.png 时，优先使用 PCL 配置的图标
+    #[test]
+    fn prefers_pcl_custom_logo_over_root_icon() {
+        use base64::Engine;
+
+        let cfg = test_config("pcl-logo");
+        let dir = Path::new(&cfg.game_dir).join("versions").join("pcl-logo");
+        std::fs::create_dir_all(dir.join("PCL")).unwrap();
+        let root_icon = b"\x89PNG\r\n\x1a\nroot-icon";
+        let pcl_icon = b"\x89PNG\r\n\x1a\npcl-logo";
+        std::fs::write(dir.join("icon.png"), root_icon).unwrap();
+        std::fs::write(dir.join("PCL").join("Logo.png"), pcl_icon).unwrap();
+        std::fs::write(
+            dir.join("PCL").join("Setup.ini"),
+            "LogoCustom:True\r\nLogo:PCL\\Logo.png\r\n",
+        )
+        .unwrap();
+
+        assert!(super::apply_local_icon(&cfg, "pcl-logo", &dir));
+        let image = super::icon_image(&cfg, "pcl-logo").unwrap();
+        let payload = image.split_once(',').map(|(_, rest)| rest).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(bytes, pcl_icon);
+
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
+    }
+
+    /// PCL 配置里的 Logo 路径不能越出实例目录，非法路径时回退到普通 icon.png
+    #[test]
+    fn rejects_pcl_logo_path_outside_instance() {
+        use base64::Engine;
+
+        let cfg = test_config("pcl-logo-escape");
+        let root = Path::new(&cfg.game_dir);
+        let dir = root.join("versions").join("pcl-logo-escape");
+        std::fs::create_dir_all(dir.join("PCL")).unwrap();
+        std::fs::write(root.join("outside.png"), b"\x89PNG\r\n\x1a\noutside").unwrap();
+        let root_icon = b"\x89PNG\r\n\x1a\nroot-icon";
+        std::fs::write(dir.join("icon.png"), root_icon).unwrap();
+        std::fs::write(
+            dir.join("PCL").join("Setup.ini"),
+            "LogoCustom:True\r\nLogo:..\\..\\outside.png\r\n",
+        )
+        .unwrap();
+
+        assert!(super::apply_local_icon(&cfg, "pcl-logo-escape", &dir));
+        let image = super::icon_image(&cfg, "pcl-logo-escape").unwrap();
+        let payload = image.split_once(',').map(|(_, rest)| rest).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(bytes, root_icon);
+
+        // Windows 会把 ".. " 当成 ".."：末尾空格 / 点不能绕过限制
+        std::fs::write(
+            dir.join("PCL").join("Setup.ini"),
+            "LogoCustom:True\r\nLogo:.. \\..\\outside.png\r\n",
+        )
+        .unwrap();
+        assert!(super::apply_local_icon(&cfg, "pcl-logo-escape", &dir));
+        let image = super::icon_image(&cfg, "pcl-logo-escape").unwrap();
+        let payload = image.split_once(',').map(|(_, rest)| rest).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        assert_eq!(bytes, root_icon);
+
+        let _ = std::fs::remove_dir_all(&cfg.game_dir);
     }
 
     /// 图标格式按文件头判断，整合包里叫 icon.png 但内容不是 PNG 时不能直接信扩展名

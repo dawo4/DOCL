@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { listen } from "@tauri-apps/api/event";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   api,
@@ -19,7 +18,6 @@ import {
   type LauncherImportPreview,
   type SourceProbe,
   type UpdateInfo,
-  type UpdateProgress,
 } from "../api";
 import defaultProfileCard from "../assets/profile-card.jpg";
 import defaultProfileHero from "../assets/profile-hero.jpg";
@@ -41,6 +39,7 @@ import goldBlock from "../assets/icons/tiers/gold.png";
 import ironBlock from "../assets/icons/tiers/iron.png";
 import { SPONSORS as FALLBACK_SPONSORS, type Sponsor } from "../data/sponsors";
 import AppIcon from "../components/AppIcon.vue";
+import type { IconName } from "../icons";
 import BrandLogo from "../components/BrandLogo.vue";
 import ColorField from "../components/ColorField.vue";
 import IconButton from "../components/IconButton.vue";
@@ -53,8 +52,12 @@ import WoodSlider from "../components/WoodSlider.vue";
 import WoodToggle from "../components/WoodToggle.vue";
 import {
   applyTheme,
+  beginUpdateCheck,
+  cancelJob,
+  downloadLauncherUpdate,
   fetchSponsors,
   installJava,
+  installLauncherUpdate,
   loadBackground,
   notify,
   openFeedback,
@@ -106,7 +109,7 @@ const form = reactive<Config>({
   speed_limit: 0,
   link_download_dir: "",
   link_smart_detect: false,
-  link_segments: 4,
+  link_segments: 8,
   link_max_size_mb: 0,
   link_domain_blacklist: "",
   bt_enabled: false,
@@ -126,6 +129,10 @@ const form = reactive<Config>({
   background_blur: 18,
   glass_opacity: 78,
   glass_blur: 14,
+  home_glass_blur: null,
+  home_glass_opacity: null,
+  widgets_glass_blur: null,
+  widgets_glass_opacity: null,
   background_dim: 0,
   profile_hero_image: null,
   profile_card_image: null,
@@ -143,6 +150,10 @@ const form = reactive<Config>({
   shadow_strength: 50,
   high_contrast: false,
   window_vibrancy: false,
+  xyebbs_api_key: "",
+  xyebbs_api_secret: "",
+  sakurafrp_token: "",
+  sakurafrp_tunnel_id: null,
   mcmod_names: true,
   translate_detail: true,
   translate_api_base: "",
@@ -182,6 +193,10 @@ const autoSaveKeys: (keyof Config)[] = [
   "background_blur",
   "glass_blur",
   "glass_opacity",
+  "home_glass_blur",
+  "home_glass_opacity",
+  "widgets_glass_blur",
+  "widgets_glass_opacity",
   "background_dim",
   "profile_hero_image",
   "profile_card_image",
@@ -232,6 +247,9 @@ const autoSaveKeys: (keyof Config)[] = [
   "bt_download_dir",
   "version_isolation",
   "window_vibrancy",
+  "xyebbs_api_key",
+  "xyebbs_api_secret",
+  "sakurafrp_token",
   "mcmod_names",
   "translate_detail",
   "translate_api_base",
@@ -389,7 +407,7 @@ type SettingsTab =
   | "about";
 const settingsTab = ref<SettingsTab>("game");
 
-const settingsTabs: { value: SettingsTab; label: string; icon: string }[] = [
+const settingsTabs: { value: SettingsTab; label: string; icon: IconName }[] = [
   { value: "game", label: "游戏与启动", icon: "cube" },
   { value: "java", label: "Java 运行时", icon: "database" },
   { value: "appearance", label: "外观", icon: "image" },
@@ -1341,12 +1359,25 @@ watch(
 );
 
 watch(
-  () => [form.background_blur, form.glass_blur, form.glass_opacity],
+  () => [
+    form.background_blur,
+    form.glass_blur,
+    form.glass_opacity,
+    form.home_glass_blur,
+    form.home_glass_opacity,
+    form.widgets_glass_blur,
+    form.widgets_glass_opacity,
+  ],
   () => {
     if (!store.config) return;
     store.config.background_blur = form.background_blur;
     store.config.glass_blur = form.glass_blur;
     store.config.glass_opacity = form.glass_opacity;
+    // 启动台 / 组件栏独立玻璃参数即时预览
+    store.config.home_glass_blur = form.home_glass_blur;
+    store.config.home_glass_opacity = form.home_glass_opacity;
+    store.config.widgets_glass_blur = form.widgets_glass_blur;
+    store.config.widgets_glass_opacity = form.widgets_glass_opacity;
   }
 );
 
@@ -1364,6 +1395,9 @@ watch(
     form.animations,
     form.animations_follow_system,
     form.window_vibrancy,
+    form.xyebbs_api_key,
+    form.xyebbs_api_secret,
+    form.sakurafrp_token,
   ],
   () => {
     if (!store.config) return;
@@ -1380,6 +1414,9 @@ watch(
     store.config.animations = form.animations;
     store.config.animations_follow_system = form.animations_follow_system;
     store.config.window_vibrancy = form.window_vibrancy;
+    store.config.xyebbs_api_key = form.xyebbs_api_key;
+    store.config.xyebbs_api_secret = form.xyebbs_api_secret;
+    store.config.sakurafrp_token = form.sakurafrp_token;
   }
 );
 
@@ -1558,8 +1595,59 @@ function setWindowVibrancy(value: boolean) {
   form.window_vibrancy = value;
 }
 
+/* ---------- 启动台 / 组件栏独立玻璃参数 ---------- */
+
+const homeGlassBlur = computed({
+  get: () => form.home_glass_blur ?? form.glass_blur,
+  set: (value: number) => {
+    form.home_glass_blur = value;
+  },
+});
+const homeGlassOpacity = computed({
+  get: () => form.home_glass_opacity ?? form.glass_opacity,
+  set: (value: number) => {
+    form.home_glass_opacity = value;
+  },
+});
+const homeGlassCustomized = computed(
+  () =>
+    form.home_glass_blur !== null ||
+    form.home_glass_opacity !== null
+);
+
+const widgetsGlassBlur = computed({
+  get: () => form.widgets_glass_blur ?? form.glass_blur,
+  set: (value: number) => {
+    form.widgets_glass_blur = value;
+  },
+});
+const widgetsGlassOpacity = computed({
+  get: () => form.widgets_glass_opacity ?? form.glass_opacity,
+  set: (value: number) => {
+    form.widgets_glass_opacity = value;
+  },
+});
+const widgetsGlassCustomized = computed(
+  () =>
+    form.widgets_glass_blur !== null ||
+    form.widgets_glass_opacity !== null
+);
+
+function resetGlassScope(scope: "home" | "widgets") {
+  if (scope === "home") {
+    form.home_glass_blur = null;
+    form.home_glass_opacity = null;
+    return;
+  }
+  form.widgets_glass_blur = null;
+  form.widgets_glass_opacity = null;
+}
+
 /// 一键外观预设：性能优先 / 通透美观
 function applyLookPreset(kind: "performance" | "beauty") {
+  // 预设同时清掉启动台 / 组件栏的单独覆盖，回到跟随全局
+  resetGlassScope("home");
+  resetGlassScope("widgets");
   if (kind === "performance") {
     form.background_blur = 0;
     form.glass_blur = 0;
@@ -1621,6 +1709,34 @@ const bgPreviewStyle = computed(() => {
   return style;
 });
 
+/* ---------- SakuraFrp 访问密钥验证 ---------- */
+const sakuraTestBusy = ref(false);
+const sakuraTestMsg = ref("");
+const sakuraTestOk = ref(false);
+
+async function testSakuraToken() {
+  const token = form.sakurafrp_token.trim();
+  if (!token) {
+    sakuraTestOk.value = false;
+    sakuraTestMsg.value = "请先填写访问密钥";
+    return;
+  }
+  sakuraTestBusy.value = true;
+  sakuraTestMsg.value = "";
+  try {
+    const account = await api.sakurafrpTestToken(token);
+    form.sakurafrp_token = token;
+    await saveConfig({ sakurafrp_token: token }, false);
+    sakuraTestOk.value = true;
+    sakuraTestMsg.value = `密钥有效：${account.name}（剩余流量 ${formatBytes(account.traffic_left)}）`;
+  } catch (err) {
+    sakuraTestOk.value = false;
+    sakuraTestMsg.value = String(err);
+  } finally {
+    sakuraTestBusy.value = false;
+  }
+}
+
 const sourceOptions = [
   { value: "auto", label: "自动（推荐）" },
   { value: "official", label: "官方优先" },
@@ -1655,8 +1771,10 @@ const probeBusy = ref(false);
 const probeGroups = computed(() => {
   const groups = [
     { key: "mojang", label: "游戏文件与加载器" },
+    { key: "runtime", label: "Java 运行时（Mojang / Temurin / Zulu / Corretto）" },
     { key: "mirror", label: "内置镜像源（Maven / Cleanroom / GitHub 加速）" },
     { key: "mod", label: "Mod 接口（CurseForge / Modrinth）" },
+    { key: "community", label: "国内资源社区（BBSMC / XyeBBS）" },
   ];
   return groups
     .map((group) => ({
@@ -1802,8 +1920,26 @@ const updateInfo = ref<UpdateInfo | null>(null);
 const updateBusy = ref(false);
 const updateError = ref("");
 const updatePath = ref("");
-const updateProgress = ref<UpdateProgress | null>(null);
-let stopUpdateProgress: (() => void) | null = null;
+
+/// 当前版本的启动器更新任务（统一下载队列里，支持进度、暂停与取消）
+const updateJob = computed(() => {
+  const latest = updateInfo.value?.latest ?? startupUpdate.value?.info.latest ?? "";
+  return (
+    [...store.jobs]
+      .reverse()
+      .find(
+        (job) =>
+          job.key?.startsWith("launcher-update:") &&
+          (!latest || job.key.startsWith(`launcher-update:${latest}:`))
+      ) ?? null
+  );
+});
+
+const updateProgress = computed(() => {
+  const progress = updateJob.value?.progress;
+  if (!progress) return null;
+  return { downloaded: progress.bytes_done, total: progress.bytes_total };
+});
 
 const updatePercent = computed(() => {
   const progress = updateProgress.value;
@@ -1816,6 +1952,14 @@ const updateProgressText = computed(() => {
   if (!progress) return "";
   if (progress.total) return `${updatePercent.value}%`;
   return `${(progress.downloaded / 1048576).toFixed(1)} MB`;
+});
+
+const updateDownloading = computed(() => {
+  const job = updateJob.value;
+  return (
+    !!job &&
+    (job.status === "queued" || job.status === "running" || job.status === "paused")
+  );
 });
 
 /// 便携版优先取压缩包地址；没配便携包时回退到安装包
@@ -1842,16 +1986,29 @@ async function initUpdateSection() {
     updateInfo.value = startupUpdate.value.info;
     updatePath.value = startupUpdate.value.path ?? "";
   }
-  stopUpdateProgress = await listen<UpdateProgress>("update-progress", (event) => {
-    updateProgress.value = event.payload;
-  });
 }
 
+/// 主界面提示条下载完成或手动检查后同步到设置页
+watch(startupUpdate, (value) => {
+  if (!value) return;
+  updateInfo.value = value.info;
+  updatePath.value = value.path ?? "";
+});
+
+/// 从启动失败提示、联机页或主界面更新提示条跳过来时，定位到对应分类
+watch(
+  () => store.settingsFocus,
+  (focus) => {
+    if (!focus) return;
+    if (focus === "java" || focus === "performance" || focus === "update") {
+      settingsTab.value = focus;
+    }
+    store.settingsFocus = null;
+  },
+  { immediate: true }
+);
+
 onMounted(() => {
-  // 从启动失败提示或联机页跳过来时，直接定位到对应分类
-  const focus = store.settingsFocus;
-  if (focus === "java" || focus === "performance") settingsTab.value = focus;
-  if (focus) store.settingsFocus = null;
   void initUpdateSection();
   void refreshMemory();
   void loadJavaOptions();
@@ -1862,20 +2019,37 @@ onBeforeUnmount(() => {
   autoSaver.cancelPending();
   if (memoryTimer) window.clearInterval(memoryTimer);
   if (autoSaver.hasPending()) void runAutoSave();
-  stopUpdateProgress?.();
 });
 
 async function checkUpdate() {
   if (updateBusy.value) return;
-  startupUpdate.value = null;
+  const previous = startupUpdate.value;
   updateBusy.value = true;
   updateError.value = "";
-  updateInfo.value = null;
-  updatePath.value = "";
-  updateProgress.value = null;
   try {
-    updateInfo.value = await api.updateCheck(form.update_url);
+    const info = await api.updateCheck(form.update_url);
+    updateInfo.value = info;
+    if (info.available) {
+      const entry = beginUpdateCheck(info, portable.value);
+      // 同一个更新包之前已经下好时保留路径，不用重新点一次下载
+      if (
+        previous &&
+        previous.info.latest === info.latest &&
+        previous.targetUrl === entry.targetUrl &&
+        previous.path
+      ) {
+        startupUpdate.value = { ...entry, path: previous.path };
+        updatePath.value = previous.path;
+      } else {
+        updatePath.value = entry.path ?? "";
+      }
+    } else {
+      startupUpdate.value = null;
+      updatePath.value = "";
+    }
   } catch (err) {
+    // 检查失败时保留上一次结果（包括已下载好的更新包），只显示错误
+    startupUpdate.value = previous;
     updateError.value = String(err);
   } finally {
     updateBusy.value = false;
@@ -1883,22 +2057,25 @@ async function checkUpdate() {
 }
 
 async function downloadUpdate() {
-  if (!updateInfo.value || updateBusy.value) return;
+  if (!updateInfo.value || updateBusy.value || updateDownloading.value) return;
+  if (!startupUpdate.value && updateInfo.value.available) {
+    beginUpdateCheck(updateInfo.value, portable.value);
+  }
   updateBusy.value = true;
   updateError.value = "";
-  updatePath.value = "";
-  updateProgress.value = { downloaded: 0, total: 0 };
   try {
-    updatePath.value = await api.updateDownload(
-      updateTargetUrl.value,
-      updateInfo.value.latest
-    );
+    const path = await downloadLauncherUpdate();
+    if (path) updatePath.value = path;
   } catch (err) {
     updateError.value = String(err);
-    updateProgress.value = null;
   } finally {
     updateBusy.value = false;
   }
+}
+
+async function cancelUpdate() {
+  const job = updateJob.value;
+  if (job) await cancelJob(job.id);
 }
 
 /// 便携版原地更新：解压、替换自身并重启，数据在程序目录内不受影响
@@ -1906,26 +2083,26 @@ const applyingUpdate = ref(false);
 
 async function applyPortableUpdate() {
   if (!updatePath.value || applyingUpdate.value) return;
-  const ok = await confirm(
-    "将关闭启动器、替换程序文件后自动重启。\n配置、账号与游戏数据都在程序目录内，不受影响。",
-    { title: "安装便携更新", kind: "info" }
-  );
-  if (!ok) return;
   applyingUpdate.value = true;
   try {
-    await api.portableUpdateInstall(updatePath.value);
+    await installLauncherUpdate();
   } catch (err) {
     notify(`便携更新失败：${String(err)}`, "err");
+  } finally {
+    // 用户在确认弹窗点取消时不会退出，需要恢复按钮
     applyingUpdate.value = false;
   }
 }
 
 async function installUpdate() {
-  if (!updatePath.value) return;
+  if (!updatePath.value || applyingUpdate.value) return;
+  applyingUpdate.value = true;
   try {
-    await api.updateInstall(updatePath.value);
+    await installLauncherUpdate();
   } catch (err) {
     updateError.value = String(err);
+  } finally {
+    applyingUpdate.value = false;
   }
 }
 
@@ -2353,7 +2530,7 @@ async function removeJava(path: string, source: string) {
             </span>
             <div class="dir-current__actions">
               <button class="dir-link" @click="openFolder(form.game_dir)">
-                <AppIcon name="folder" :size="14" />
+                <AppIcon name="folder-open" :size="14" />
                 在文件资源管理器中显示
               </button>
               <WoodButton variant="soft" size="sm" @click="chooseDir">更改目录</WoodButton>
@@ -2384,7 +2561,7 @@ async function removeJava(path: string, source: string) {
                 <span v-if="dir.path === activeDir" class="tag tag--grass">当前</span>
               </button>
               <IconButton
-                icon="folder"
+                icon="folder-open"
                 label="打开目录"
                 :size="28"
                 @click="openFolder(dir.path)"
@@ -2693,7 +2870,7 @@ async function removeJava(path: string, source: string) {
               :disabled="runtimeBusy"
               @click="installRuntime"
             >
-              <AppIcon name="download" :size="14" />
+              <AppIcon name="install" :size="14" />
               {{ runtimeBusy ? "安装中…" : "下载并安装" }}
             </WoodButton>
           </div>
@@ -3072,6 +3249,76 @@ async function removeJava(path: string, source: string) {
         </div>
         <div class="setting__control setting__control--wide">
           <WoodSlider v-model="form.glass_opacity" :min="12" :max="95" :step="1" />
+        </div>
+      </div>
+
+      <div class="glass-scope">
+        <div class="glass-scope__head">
+          <div>
+            <strong>启动台玻璃</strong>
+            <span>单独控制启动台主卡片的模糊与不透明度</span>
+          </div>
+          <WoodButton
+            v-if="homeGlassCustomized"
+            variant="ghost"
+            size="sm"
+            @click="resetGlassScope('home')"
+          >
+            跟随全局
+          </WoodButton>
+        </div>
+        <div class="setting">
+          <div class="setting__label">
+            <strong>玻璃模糊</strong>
+            <span>{{ homeGlassBlur }} px，启动台卡片的雾化程度（0 为关闭磨砂）</span>
+          </div>
+          <div class="setting__control setting__control--wide">
+            <WoodSlider v-model="homeGlassBlur" :min="0" :max="24" :step="1" />
+          </div>
+        </div>
+        <div class="setting setting--last">
+          <div class="setting__label">
+            <strong>玻璃不透明度</strong>
+            <span>{{ homeGlassOpacity }}%，越低越透出背景</span>
+          </div>
+          <div class="setting__control setting__control--wide">
+            <WoodSlider v-model="homeGlassOpacity" :min="12" :max="95" :step="1" />
+          </div>
+        </div>
+      </div>
+
+      <div class="glass-scope">
+        <div class="glass-scope__head">
+          <div>
+            <strong>组件栏玻璃</strong>
+            <span>单独控制右侧组件栏卡片的模糊与不透明度</span>
+          </div>
+          <WoodButton
+            v-if="widgetsGlassCustomized"
+            variant="ghost"
+            size="sm"
+            @click="resetGlassScope('widgets')"
+          >
+            跟随全局
+          </WoodButton>
+        </div>
+        <div class="setting">
+          <div class="setting__label">
+            <strong>玻璃模糊</strong>
+            <span>{{ widgetsGlassBlur }} px，组件栏卡片的雾化程度（0 为关闭磨砂）</span>
+          </div>
+          <div class="setting__control setting__control--wide">
+            <WoodSlider v-model="widgetsGlassBlur" :min="0" :max="24" :step="1" />
+          </div>
+        </div>
+        <div class="setting setting--last">
+          <div class="setting__label">
+            <strong>玻璃不透明度</strong>
+            <span>{{ widgetsGlassOpacity }}%，越低越透出背景</span>
+          </div>
+          <div class="setting__control setting__control--wide">
+            <WoodSlider v-model="widgetsGlassOpacity" :min="12" :max="95" :step="1" />
+          </div>
         </div>
       </div>
 
@@ -3472,15 +3719,6 @@ async function removeJava(path: string, source: string) {
         </div>
         <div class="setting__control">
           <WoodSelect v-model="form.source_curseforge" :options="sourceOptions" />
-        </div>
-      </div>
-      <div class="setting">
-        <div class="setting__label">
-          <strong>模组中文名</strong>
-          <span>从 MC 百科补全中文名，结果缓存 30 天；关闭后只显示源站名称</span>
-        </div>
-        <div class="setting__control">
-          <WoodToggle v-model="form.mcmod_names" />
         </div>
       </div>
       <div class="setting">
@@ -3945,7 +4183,7 @@ async function removeJava(path: string, source: string) {
         <span class="mono">room</span>（陶瓦邀请码），可选 name、motd、players、max_players、version、loader、mods、updated（Unix 秒）。
       </p>
 
-      <div class="setting setting--stack setting--last">
+      <div class="setting setting--stack">
         <div class="setting__label">
           <strong>EasyTier 公共节点</strong>
           <span>
@@ -3958,6 +4196,40 @@ async function removeJava(path: string, source: string) {
             mono
             placeholder="https://etnode.example.org/node1, https://etnode.example.org/node2"
           />
+        </div>
+      </div>
+
+      <div class="setting setting--stack setting--last">
+        <div class="setting__label">
+          <strong>SakuraFrp 访问密钥</strong>
+          <span>
+            用于联机页「樱花联机」。在 SakuraFrp 管理面板「账号信息」复制访问密钥，只保存在本机并加密
+          </span>
+        </div>
+        <div class="setting__control setting__control--wide">
+          <div class="sakura-cred-row">
+            <WoodInput
+              v-model="form.sakurafrp_token"
+              type="password"
+              mono
+              placeholder="粘贴访问密钥"
+            />
+            <WoodButton
+              variant="soft"
+              size="sm"
+              :disabled="sakuraTestBusy || !form.sakurafrp_token.trim()"
+              @click="testSakuraToken"
+            >
+              {{ sakuraTestBusy ? "验证中…" : "验证密钥" }}
+            </WoodButton>
+          </div>
+          <p
+            v-if="sakuraTestMsg"
+            class="muted small sakura-cred-msg"
+            :class="{ 'sakura-cred-msg--err': !sakuraTestOk }"
+          >
+            {{ sakuraTestMsg }}
+          </p>
         </div>
       </div>
     </section>
@@ -4015,17 +4287,17 @@ async function removeJava(path: string, source: string) {
 
       <p class="muted small update-hint">
         清单格式：
-        <span class="mono">{ "version": "0.2.0", "url": "https://…/DOCL_0.2.0-setup.exe", "portable_url": "https://…/DOCL_0.2.0_portable.zip", "notes": "更新说明" }</span>。
+        <span class="mono">{ "version": "0.2.0", "url": "https://…/DOCL_0.2.0-setup.exe", "portable_url": "https://…/DOCL_0.2.0_portable.zip", "sha256": "…", "portable_sha256": "…", "notes": "更新说明" }</span>（两个哈希字段可选，填写后会校验更新包）。
         <template v-if="portable">
           便携版下载后点「更新并重启」，自动完成替换，全程不弹安装向导。
         </template>
         <template v-else>
-          发现新版本后下载的是完整安装包，点击安装时启动器会自动退出。
+          发现新版本后下载的是完整安装包，点击「更新并重启」会自动关闭启动器、以被动模式完成安装并自动重启，无需点安装向导。
         </template>
       </p>
 
       <div v-if="updateError" class="update-error">
-        <AppIcon name="alert" :size="14" />
+        <AppIcon name="error" :size="14" />
         {{ updateError }}
         <WoodButton variant="ghost" size="sm" @click="checkUpdate">重试</WoodButton>
         <WoodButton
@@ -4053,7 +4325,15 @@ async function removeJava(path: string, source: string) {
             <span class="muted small mono">{{ updateProgressText }}</span>
           </div>
           <WoodButton
-            v-if="!updatePath"
+            v-if="updateDownloading"
+            variant="ghost"
+            size="sm"
+            @click="cancelUpdate"
+          >
+            取消下载
+          </WoodButton>
+          <WoodButton
+            v-else-if="!updatePath"
             variant="primary"
             size="sm"
             :disabled="updateBusy"
@@ -4072,9 +4352,15 @@ async function removeJava(path: string, source: string) {
             <AppIcon name="refresh" :size="14" />
             {{ applyingUpdate ? "正在更新…" : "更新并重启" }}
           </WoodButton>
-          <WoodButton v-else variant="primary" size="sm" @click="installUpdate">
-            <AppIcon name="check" :size="14" />
-            安装并退出
+          <WoodButton
+            v-else
+            variant="primary"
+            size="sm"
+            :disabled="applyingUpdate"
+            @click="installUpdate"
+          >
+            <AppIcon name="refresh" :size="14" />
+            {{ applyingUpdate ? "正在更新…" : "更新并重启" }}
           </WoodButton>
         </div>
       </div>
@@ -4120,7 +4406,7 @@ async function removeJava(path: string, source: string) {
               项目主页
             </WoodButton>
             <WoodButton variant="soft" size="sm" @click="openFeedback({ kind: 'bug-other' })">
-              <AppIcon name="alert" :size="14" />
+              <AppIcon name="help" :size="14" />
               提交反馈
             </WoodButton>
           </div>
@@ -5270,6 +5556,40 @@ async function removeJava(path: string, source: string) {
 .setting--last {
   border-bottom: none;
   padding-bottom: 2px;
+}
+
+/* 启动台 / 组件栏独立玻璃参数：2px 直角凹槽分组，沿用木质浮雕风格 */
+.glass-scope {
+  margin: 4px 0 8px;
+  padding: 10px 12px 2px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+}
+
+.glass-scope + .glass-scope {
+  margin-top: 10px;
+}
+
+.glass-scope__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+}
+
+.glass-scope__head strong {
+  display: block;
+  font-size: var(--text-base);
+  color: var(--walnut-deep);
+  letter-spacing: 0.01em;
+}
+
+.glass-scope__head span {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--muted);
 }
 
 /* 目录这类内容较长的设置改为上下布局，避免左右互相挤压 */
@@ -7391,5 +7711,28 @@ async function removeJava(path: string, source: string) {
     width: 100%;
     justify-content: flex-end;
   }
+}
+
+.sakura-cred-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sakura-cred-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.sakura-cred-row :deep(.btn) {
+  flex: none;
+}
+
+.sakura-cred-msg {
+  margin: 8px 0 0;
+}
+
+.sakura-cred-msg--err {
+  color: var(--danger);
 }
 </style>

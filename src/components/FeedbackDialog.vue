@@ -175,7 +175,7 @@ function searchExisting() {
             :disabled="exporting"
             @click="exportDiagnostic"
           >
-            <AppIcon name="download" :size="14" />
+            <AppIcon name="export" :size="14" />
             {{ exporting ? "导出中…" : "导出诊断包" }}
           </WoodButton>
         </div>
@@ -240,7 +240,7 @@ function searchExisting() {
             :disabled="exporting"
             @click="exportDiagnostic"
           >
-            <AppIcon name="download" :size="14" />
+            <AppIcon name="export" :size="14" />
             {{ exporting ? "导出中…" : "导出诊断包" }}
           </WoodButton>
         </div>

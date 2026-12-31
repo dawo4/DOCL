@@ -44,8 +44,9 @@ fn blocked_v4(ip: Ipv4Addr) -> bool {
         || o[0] == 0
         // 100.64.0.0/10 运营商级 NAT
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
-        // 198.18.0.0/15 基准测试网段
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // 注意：198.18.0.0/15 虽然属于基准测试保留网段，但 Clash / mihomo 等
+        // TUN fake-IP 默认也使用它；该网段不可路由到本机或局域网，放行才能让
+        // 开启 fake-IP 的用户正常加载详情页图片（否则所有代理图片都会被判为内网）
         // 192.0.0.0/24 协议保留
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         // 192.88.99.0/24 6to4 中继任播
@@ -552,6 +553,14 @@ mod tests {
         assert_eq!(legacy_ipv4("2130706433"), Some(Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(legacy_ipv4("8.8.8.8"), Some(Ipv4Addr::new(8, 8, 8, 8)));
         assert_eq!(legacy_ipv4("evil.example.com"), None);
+    }
+
+    #[test]
+    fn allows_tun_fake_ip_range() {
+        // Clash TUN fake-IP 常见地址，不能当成内网地址拦截
+        assert!(validate_image_url("https://198.18.0.112/a.png").is_ok());
+        let addrs: Vec<SocketAddr> = vec!["198.18.0.112:443".parse().unwrap()];
+        assert!(ensure_public_addrs(&addrs).is_ok());
     }
 
     #[test]

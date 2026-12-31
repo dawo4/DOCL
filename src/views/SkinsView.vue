@@ -531,7 +531,7 @@ watch(
             <span class="loading-rows__row" />
           </div>
           <div v-else-if="error" class="state state--error">
-            <span class="state__icon"><AppIcon name="alert" :size="18" /></span>
+            <span class="state__icon"><AppIcon name="error" :size="18" /></span>
             <div class="state__text">
               <p class="state__title">皮肤库读取失败</p>
               <p class="state__hint">{{ error }}</p>
@@ -626,7 +626,7 @@ watch(
         正在读取披风…
       </div>
       <div v-else-if="capesError" class="state state--error state--inline">
-        <span class="state__icon"><AppIcon name="alert" :size="18" /></span>
+        <span class="state__icon"><AppIcon name="error" :size="18" /></span>
         <div class="state__text">
           <p class="state__title">披风读取失败</p>
           <p class="state__hint">{{ capesError }}</p>

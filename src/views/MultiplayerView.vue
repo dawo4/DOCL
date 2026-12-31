@@ -26,6 +26,7 @@ import WoodInput from "../components/WoodInput.vue";
 import WoodModal from "../components/WoodModal.vue";
 import WoodSelect from "../components/WoodSelect.vue";
 import WoodToggle from "../components/WoodToggle.vue";
+import SakuraPanel from "../components/SakuraPanel.vue";
 import {
   forgetServer,
   launchServer,
@@ -691,6 +692,16 @@ async function refreshLan(armError = false) {
     scanning.value = false;
     now.value = Math.floor(Date.now() / 1000);
   }
+}
+
+function shareLanWithSakura(room: { port: number }) {
+  if (!room.port) {
+    notify("这个局域网世界没有可用的端口", "err");
+    return;
+  }
+  store.pendingSakuraPort = room.port;
+  tab.value = "sakura";
+  notify(`已带入局域网端口 ${room.port}，确认节点后点击开始联机`);
 }
 
 function openLanTab() {
@@ -1863,6 +1874,14 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="mp-nav"
+            :class="{ 'mp-nav--active': tab === 'sakura' }"
+            @click="tab = 'sakura'"
+          >
+            <AppIcon name="globe" :size="16" />
+            <span>樱花联机</span>
+          </button>
+          <button
+            class="mp-nav"
             :class="{ 'mp-nav--active': tab === 'direct' }"
             @click="tab = 'direct'"
           >
@@ -2017,7 +2036,7 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="muted small mp-hint">
-        在游戏里对局域网开放后，同一网络下的世界会自动出现在这里；穿透联机后续接入。
+        在游戏里对局域网开放后，同一网络下的世界会自动出现在这里；跨网络联机可用「樱花联机」或「陶瓦房间」。
       </p>
 
       <div v-if="lan.error && lanErrorArmed" class="mp-alert">
@@ -2067,6 +2086,12 @@ onBeforeUnmount(() => {
             label="复制地址"
             :size="28"
             @click="copyAddress(room.address)"
+          />
+          <IconButton
+            icon="globe"
+            label="用樱花联机分享"
+            :size="28"
+            @click="shareLanWithSakura(room)"
           />
           <WoodButton
             variant="primary"
@@ -2289,6 +2314,8 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <SakuraPanel v-else-if="tab === 'sakura'" @join="(address) => join(address)" />
+
     <section v-else-if="tab === 'direct'" class="card card-pad mp-panel reveal">
       <div class="mp-panel__head">
         <div>
@@ -2427,7 +2454,7 @@ onBeforeUnmount(() => {
             <span v-if="serverStatus.attached" class="tag">启动器已接管</span>
           </div>
           <div class="mp-bar__right">
-            <IconButton icon="folder" label="打开服务端目录" :size="32" @click="openServerDir" />
+            <IconButton icon="folder-open" label="打开服务端目录" :size="32" @click="openServerDir" />
             <WoodButton variant="danger" size="sm" @click="stopServer">
               <AppIcon name="stop" :size="12" />
               停止
@@ -2577,7 +2604,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="serverStatus.attached" class="mp-attached">
-          <AppIcon name="alert" :size="14" />
+          <AppIcon name="info" :size="14" />
           这个服务端是上次退出启动器前启动的。控制台输出和命令输入无法恢复，但端口、地址和停止操作仍然有效。
         </div>
 

@@ -192,11 +192,10 @@ async function start() {
     }
     let target = mcVersion.value;
     if (loader.value !== "vanilla") {
-      // 本次向导现建的原版只是加载器的底座：合并成自包含版本并把它清掉，
+      // 原版只是加载器的底座：合并成自包含版本并把它清掉，
       // 否则版本库里会多出一个永远用不到的原版条目。
-      // 原版是用户早就装好的就保留，不能把人家已有的实例「转换」掉；
-      // Cleanroom 这类本身就是自包含清单的加载器也无法合并。
-      const mergeBase = createdBase && loader.value !== "cleanroom";
+      // Cleanroom 这类本身就是自包含清单的加载器无法合并。
+      const mergeBase = loader.value !== "cleanroom";
       const installed = await installLoader(
         mcVersion.value,
         loader.value,
@@ -318,7 +317,7 @@ function close() {
       <div class="wizard__actions">
         <WoodButton variant="ghost" size="sm" :disabled="busy" @click="close">取消</WoodButton>
         <WoodButton variant="primary" size="sm" :disabled="!canInstall" @click="start">
-          <AppIcon name="download" :size="13" />
+          <AppIcon name="install" :size="13" />
           {{ busy ? "正在安装…" : "开始安装" }}
         </WoodButton>
       </div>

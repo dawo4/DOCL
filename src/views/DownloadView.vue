@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, type Favorite, type LoaderOption, type LoaderVersion } from "../api";
 import AppIcon from "../components/AppIcon.vue";
+import type { IconName } from "../icons";
 import DownloadTasks from "../components/DownloadTasks.vue";
 import LinkDownloadDialog from "../components/LinkDownloadDialog.vue";
 import IconButton from "../components/IconButton.vue";
@@ -35,16 +36,18 @@ type Category =
   | "worlds"
   | "resourcepacks"
   | "shaders"
+  | "languages"
   | "favorites";
 
-const categories: { value: Category; label: string; icon: string }[] = [
+const categories: { value: Category; label: string; icon: IconName }[] = [
   { value: "vanilla", label: "原版游戏", icon: "cube" },
   { value: "mods", label: "Mod", icon: "grid" },
   { value: "modpacks", label: "整合包", icon: "package" },
   { value: "datapacks", label: "数据包", icon: "database" },
   { value: "worlds", label: "地图", icon: "map" },
-  { value: "resourcepacks", label: "资源包", icon: "image" },
-  { value: "shaders", label: "光影包", icon: "sun" },
+  { value: "resourcepacks", label: "资源包", icon: "resourcepack" },
+  { value: "shaders", label: "光影包", icon: "shader" },
+  { value: "languages", label: "汉化", icon: "globe" },
 ];
 
 const category = ref<Category>("vanilla");
@@ -230,7 +233,8 @@ function launchVanilla() {
 }
 
 function installLoaderFor(loader: string, loaderVersion?: string) {
-  if (detailId.value) installLoader(detailId.value, loader, loaderVersion);
+  // 下载页安装加载器后直接合并掉原版底座，版本库里只留下加载器条目
+  if (detailId.value) installLoader(detailId.value, loader, loaderVersion, true);
 }
 
 async function toggleLoader(loader: string) {
@@ -392,7 +396,7 @@ function launchLoader(id: string | null) {
                 sheen
                 @click="installVanilla"
               >
-                <AppIcon name="download" :size="15" />
+                <AppIcon name="install" :size="15" />
                 安装原版
               </WoodButton>
               <WoodButton
@@ -478,7 +482,7 @@ function launchLoader(id: string | null) {
                     v-else-if="versionError"
                     class="state state--error state--inline"
                   >
-                    <span class="state__icon"><AppIcon name="alert" :size="16" /></span>
+                    <span class="state__icon"><AppIcon name="error" :size="16" /></span>
                     <div class="state__text">
                       <p class="state__title">版本列表读取失败</p>
                       <p class="state__hint">{{ versionError }}</p>
@@ -509,7 +513,7 @@ function launchLoader(id: string | null) {
                       <span v-if="version.recommended" class="tag tag--grass">推荐</span>
                       <span class="loader-version__install">
                         <IconButton
-                          icon="download"
+                          icon="install"
                           :label="`安装 ${item.label} ${version.version}`"
                           variant="soft"
                           :size="28"

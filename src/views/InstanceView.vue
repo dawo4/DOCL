@@ -25,6 +25,7 @@ import {
   type RepairPreview,
   type RepairBackup,
   type ProjectionModStatus,
+  type BlockTexture,
   type SchematicEntry,
   type SchematicInfo,
   type SchematicMaterials,
@@ -39,6 +40,7 @@ import {
   type WorldSummary,
 } from "../api";
 import AppIcon from "../components/AppIcon.vue";
+import type { IconName } from "../icons";
 /// CodeMirror 相关包只在打开配置文件页时按需下载，不进入首屏
 const ConfigCodeEditor = defineAsyncComponent(
   () => import("../components/ConfigCodeEditor.vue")
@@ -46,6 +48,8 @@ const ConfigCodeEditor = defineAsyncComponent(
 import IconButton from "../components/IconButton.vue";
 import InstanceGlyph from "../components/InstanceGlyph.vue";
 import LoaderIcon from "../components/LoaderIcon.vue";
+import SchematicViewer from "../components/SchematicViewer.vue";
+import { blockTextureMap, loadBlockTextures } from "../blockTextures";
 import WoodButton from "../components/WoodButton.vue";
 import WoodInput from "../components/WoodInput.vue";
 import WoodModal from "../components/WoodModal.vue";
@@ -98,16 +102,16 @@ type Tab =
   | "screenshots"
   | "config";
 
-const tabs: { key: Tab; label: string; icon: string }[] = [
+const tabs: { key: Tab; label: string; icon: IconName }[] = [
   { key: "overview", label: "概览", icon: "cube" },
   { key: "components", label: "自动安装", icon: "package" },
   { key: "launch", label: "启动设置", icon: "settings" },
   { key: "mods", label: "Mod", icon: "grid" },
-  { key: "resourcepacks", label: "资源包", icon: "image" },
-  { key: "shaderpacks", label: "光影", icon: "sun" },
+  { key: "resourcepacks", label: "资源包", icon: "resourcepack" },
+  { key: "shaderpacks", label: "光影", icon: "shader" },
   { key: "datapacks", label: "数据包", icon: "package" },
   { key: "schematics", label: "投影", icon: "layers" },
-  { key: "saves", label: "存档", icon: "database" },
+  { key: "saves", label: "存档", icon: "world" },
   { key: "screenshots", label: "截图", icon: "folder" },
   { key: "gameopts", label: "游戏设置", icon: "sliders" },
   { key: "config", label: "配置文件", icon: "list" },
@@ -180,17 +184,20 @@ const viewerTarget = ref<(SchematicInfo & { file: string }) | null>(null);
 const sceneData = ref<SchematicScene | null>(null);
 const sceneBusy = ref(false);
 const sceneError = ref("");
-/// 绕 Y 轴的旋转角度（度），可拖动或用按钮微调
-const sceneYaw = ref(0);
-const sceneZoom = ref(1);
-const sceneCanvas = ref<HTMLCanvasElement | null>(null);
-let sceneDrag: { x: number; yaw: number } | null = null;
-/// 当前实际画出来的方块数（可能因抽稀少于后端返回的 visible）
+/// 当前实际显示出来的方块数（受逐层预览过滤）
 const sceneShown = ref(0);
+const sceneTextures = ref<Record<string, BlockTexture>>({});
 const materialsData = ref<SchematicMaterials | null>(null);
 const materialsBusy = ref(false);
 const materialsError = ref("");
+const materialsTextures = ref<Record<string, BlockTexture>>({});
 const materialQuery = ref("");
+/// 详情页的材料概览（前几项带游戏内图标）
+const detailMaterials = ref<SchematicMaterials | null>(null);
+const detailMaterialsBusy = ref(false);
+const detailMaterialsError = ref("");
+const detailMaterialsTextures = ref<Record<string, BlockTexture>>({});
+let detailMaterialsToken = 0;
 const seedOpen = ref(false);
 const seedBusy = ref(false);
 const seedInfo = ref<WorldSeed | null>(null);
@@ -683,22 +690,40 @@ const selectedWorld = computed(() =>
   worlds.value.find((world) => world.folder === datapackWorld.value)
 );
 const noWorlds = computed(() => tab.value === "datapacks" && !worlds.value.length);
+const projectionLoader = computed(() => info.value?.loader ?? "");
+const projectionForgePort = computed(() =>
+  ["forge", "neoforge"].includes(projectionLoader.value)
+);
+const projectionInstallSupported = computed(() =>
+  ["fabric", "quilt", "forge", "neoforge"].includes(projectionLoader.value)
+);
+const projectionModNames = computed(() => {
+  const forge =
+    projectionMods.value?.forgematica ||
+    (projectionForgePort.value && !projectionMods.value?.litematica);
+  return forge
+    ? { litematica: "Forgematica", malilib: "MaFgLib" }
+    : { litematica: "Litematica", malilib: "MaLiLib" };
+});
 const projectionStatus = computed(() => {
   if (projectionLoading.value) return "正在检测已安装的投影 Mod…";
   if (!projectionMods.value) return "";
+  const names = projectionModNames.value;
   const label = (name: string, version: string | null) =>
     version && version !== "已安装" ? `${name} ${version}` : name;
   const found: string[] = [];
   if (projectionMods.value.litematica) {
-    found.push(label("Litematica", projectionMods.value.litematica));
+    found.push(label(names.litematica, projectionMods.value.litematica));
   }
   if (projectionMods.value.malilib) {
-    found.push(label("MaLiLib", projectionMods.value.malilib));
+    found.push(label(names.malilib, projectionMods.value.malilib));
   }
   if (projectionMods.value.worldedit) {
     found.push(label("WorldEdit", projectionMods.value.worldedit));
   }
-  return found.length ? `已检测到 ${found.join(" / ")}` : "未检测到 Litematica / MaLiLib / WorldEdit";
+  return found.length
+    ? `已检测到 ${found.join(" / ")}`
+    : `未检测到 ${names.litematica} / ${names.malilib} / WorldEdit`;
 });
 const schematicSortOptions = [
   { value: "name", label: "名称" },
@@ -861,22 +886,14 @@ onMounted(async () => {
   await loadOptionsPresets();
   void nextTick(armMoreObserver);
   window.addEventListener("keydown", onConfigFind);
-  window.addEventListener("resize", onViewerResize);
 });
 
 onBeforeUnmount(() => {
   moreObserver?.disconnect();
   window.removeEventListener("keydown", onConfigFind);
-  window.removeEventListener("resize", onViewerResize);
-  if (sceneFrame) window.cancelAnimationFrame(sceneFrame);
   if (metaTimer) window.clearTimeout(metaTimer);
   if (previewTimer) clearTimeout(previewTimer);
 });
-
-/// 窗口尺寸变化时 3D 画布要按新尺寸重画，否则会被拉伸变形
-function onViewerResize() {
-  if (viewerOpen.value && viewerTab.value === "scene") scheduleSceneDraw();
-}
 
 /// 配置文件页按 Ctrl/Cmd + F 直接打开内容搜索，避免落到浏览器默认查找
 function onConfigFind(event: KeyboardEvent) {
@@ -951,6 +968,10 @@ function schematicInfoOf(file: InstanceFile) {
   return schematicInfo.value[file.name];
 }
 
+function schematicFileOf(name: string) {
+  return files.value.find((item) => !item.is_dir && item.name === name);
+}
+
 const schematicCrumbs = computed(() => {
   const crumbs = [{ label: "投影", path: "" }];
   let acc = "";
@@ -979,18 +1000,23 @@ function openSchematicEntry(file: InstanceFile) {
   if (info) {
     schematicDetail.value = { ...info, file: file.name };
     void loadSchematicDetailPreview(file);
+    void loadDetailMaterials();
   }
 }
 
 /// 详情里的预览图优先用列表已经读到的，没有内嵌预览就不发请求
 async function loadSchematicDetailPreview(file: InstanceFile) {
+  const target = schematicDetail.value;
   schematicDetailPreview.value = schematicPreviewOf(file);
   const versionId = store.instanceId;
   if (schematicDetailPreview.value || !versionId) return;
   if (!schematicInfo.value[file.name]?.has_preview) return;
   try {
     const url = await api.schematicsPreview(versionId, schematicPath.value, file.name);
-    if (url && store.instanceId === versionId) schematicDetailPreview.value = url;
+    // 快速切换投影文件时旧请求晚返回，不能把上一个文件的预览图写到当前详情
+    if (url && store.instanceId === versionId && schematicDetail.value === target) {
+      schematicDetailPreview.value = url;
+    }
   } catch {
     // 预览读取失败只影响详情配图
   }
@@ -1176,50 +1202,17 @@ const filteredMaterials = computed(() => {
   const items = materialsData.value?.items ?? [];
   const keyword = materialQuery.value.trim().toLowerCase();
   if (!keyword) return items;
-  return items.filter((item) => item.name.toLowerCase().includes(keyword));
+  return items.filter(
+    (item) =>
+      item.name.toLowerCase().includes(keyword) ||
+      (item.display_name ?? "").toLowerCase().includes(keyword)
+  );
 });
-
-/// 本次渲染的方块数：超过这个量级就等距抽稀，否则 Canvas 填充会明显卡顿
-const SCENE_RENDER_LIMIT = 45_000;
-/// 拖动时用更粗的采样，松手后再按完整精度重画
-let sceneDragging = false;
-let sceneFrame = 0;
-
-/// 解码后的方块坐标只在场景加载时算一次。
-/// 以前每帧都 map 一遍 4.5 万个对象，拖动时会被分配与 GC 拖住。
-let sceneCoords: {
-  x: Float32Array;
-  y: Float32Array;
-  z: Float32Array;
-  palette: Uint16Array;
-} | null = null;
-let sceneCoordsFor: SchematicScene | null = null;
-
-function sceneCoordinateCache(data: SchematicScene) {
-  if (sceneCoords && sceneCoordsFor === data) return sceneCoords;
-  const count = data.blocks.length;
-  const x = new Float32Array(count);
-  const y = new Float32Array(count);
-  const z = new Float32Array(count);
-  const palette = new Uint16Array(count);
-  for (let index = 0; index < count; index += 1) {
-    const packed = data.blocks[index];
-    x[index] = (packed % 4096) - data.width / 2;
-    y[index] = (Math.floor(packed / 4096) % 4096) - data.height / 2;
-    z[index] = (Math.floor(packed / 16777216) % 4096) - data.length / 2;
-    palette[index] = Math.floor(packed / 68719476736) % 65536;
-  }
-  sceneCoords = { x, y, z, palette };
-  sceneCoordsFor = data;
-  return sceneCoords;
-}
 
 function openViewer(mode: "scene" | "materials") {
   if (!schematicDetail.value) return;
   viewerTarget.value = schematicDetail.value;
   viewerOpen.value = true;
-  sceneYaw.value = 0;
-  sceneZoom.value = 1;
   switchViewerTab(mode);
 }
 
@@ -1229,10 +1222,10 @@ function closeViewer() {
   sceneData.value = null;
   sceneError.value = "";
   sceneShown.value = 0;
-  sceneCoords = null;
-  sceneCoordsFor = null;
+  sceneTextures.value = {};
   materialsData.value = null;
   materialsError.value = "";
+  materialsTextures.value = {};
   materialQuery.value = "";
 }
 
@@ -1248,91 +1241,72 @@ function switchViewerTab(next: "scene" | "materials") {
 
 async function loadScene() {
   const target = viewerTarget.value;
-  if (!store.instanceId || !target || sceneBusy.value) return;
+  const versionId = store.instanceId;
+  if (!versionId || !target || sceneBusy.value) return;
   sceneBusy.value = true;
   sceneError.value = "";
   sceneData.value = null;
+  sceneTextures.value = {};
   try {
-    sceneData.value = await api.schematicsScene(store.instanceId, schematicPath.value, target.file);
+    const data = await api.schematicsScene(versionId, schematicPath.value, target.file);
+    const names = [...new Set((data.palette_names ?? []).filter(Boolean))];
+    await loadBlockTextures(versionId, names);
+    if (store.instanceId !== versionId || viewerTarget.value !== target) return;
+    sceneTextures.value = blockTextureMap(versionId, names);
+    sceneData.value = data;
   } catch (err) {
-    sceneError.value = String(err);
+    if (store.instanceId === versionId && viewerTarget.value === target) {
+      sceneError.value = String(err);
+    }
   } finally {
     sceneBusy.value = false;
-  }
-  // 数据到位后先把忙碌态关掉，canvas 才会挂载出来
-  if (sceneData.value) {
-    await nextTick();
-    drawScene();
+    // 加载过程中切换了投影目标：旧请求结果已丢弃，自动为新目标补一次加载
+    if (
+      viewerOpen.value &&
+      viewerTab.value === "scene" &&
+      viewerTarget.value &&
+      viewerTarget.value !== target &&
+      !sceneData.value &&
+      !sceneError.value
+    ) {
+      void loadScene();
+    }
   }
 }
 
 async function loadMaterials() {
   const target = viewerTarget.value;
-  if (!store.instanceId || !target || materialsBusy.value) return;
+  const versionId = store.instanceId;
+  if (!versionId || !target || materialsBusy.value) return;
   materialsBusy.value = true;
   materialsError.value = "";
   materialsData.value = null;
+  materialsTextures.value = {};
   try {
-    materialsData.value = await api.schematicsMaterials(
-      store.instanceId,
-      schematicPath.value,
-      target.file
-    );
+    const data = await api.schematicsMaterials(versionId, schematicPath.value, target.file);
+    const names = data.items.map((item) => item.name);
+    await loadBlockTextures(versionId, names);
+    if (store.instanceId !== versionId || viewerTarget.value !== target) return;
+    materialsTextures.value = blockTextureMap(versionId, names);
+    materialsData.value = data;
   } catch (err) {
-    materialsError.value = String(err);
+    if (store.instanceId === versionId && viewerTarget.value === target) {
+      materialsError.value = String(err);
+    }
   } finally {
     materialsBusy.value = false;
+    // 加载过程中切换了投影目标：旧请求结果已丢弃，自动为新目标补一次加载
+    if (
+      viewerOpen.value &&
+      viewerTab.value === "materials" &&
+      viewerTarget.value &&
+      viewerTarget.value !== target &&
+      !materialsData.value &&
+      !materialsError.value
+    ) {
+      void loadMaterials();
+    }
   }
-}
-
-function scheduleSceneDraw() {
-  if (sceneFrame) return;
-  sceneFrame = window.requestAnimationFrame(() => {
-    sceneFrame = 0;
-    drawScene();
-  });
-}
-
-function rotateScene(delta: number) {
-  sceneYaw.value += delta;
-}
-
-function zoomScene(event: WheelEvent) {
-  event.preventDefault();
-  const factor = event.deltaY > 0 ? 0.9 : 1.1;
-  sceneZoom.value = Math.min(3, Math.max(0.4, sceneZoom.value * factor));
-}
-
-function resetScene() {
-  sceneYaw.value = 0;
-  sceneZoom.value = 1;
-}
-
-/* ---------- 3D 画布拖动 ---------- */
-
-function onScenePointerDown(event: PointerEvent) {
-  const canvas = event.currentTarget as HTMLCanvasElement;
-  canvas.setPointerCapture(event.pointerId);
-  sceneDragging = true;
-  sceneDrag = { x: event.clientX, yaw: sceneYaw.value };
-}
-
-function onScenePointerMove(event: PointerEvent) {
-  if (!sceneDrag) return;
-  // 1px 约 0.6°，拖过 600px 正好转一圈
-  sceneYaw.value = sceneDrag.yaw + (event.clientX - sceneDrag.x) * 0.6;
-}
-
-function onScenePointerUp(event: PointerEvent) {
-  if (!sceneDrag) return;
-  sceneDrag = null;
-  sceneDragging = false;
-  const canvas = event.currentTarget as HTMLCanvasElement;
-  if (canvas.hasPointerCapture(event.pointerId)) {
-    canvas.releasePointerCapture(event.pointerId);
-  }
-  // 松手后按完整精度重画一次，拖动过程中只画抽稀结果
-  scheduleSceneDraw();
 }
 
 function retryScene() {
@@ -1345,173 +1319,33 @@ function retryMaterials() {
   void loadMaterials();
 }
 
-watch([sceneYaw, sceneZoom], scheduleSceneDraw);
-
-/// 材料页切回 3D 时 canvas 会重新挂载，等 DOM 更新完再按当前视角重画
-watch(
-  viewerTab,
-  () => {
-    if (viewerTab.value === "scene" && sceneData.value) scheduleSceneDraw();
-  },
-  { flush: "post" }
-);
-
-/// 顶面最亮、左侧最暗、右侧居中，和游戏里等距视角的观感一致
-function shadeColor(hex: string, factor: number) {
-  const value = hex.replace("#", "");
-  const r = parseInt(value.slice(0, 2), 16) || 0;
-  const g = parseInt(value.slice(2, 4), 16) || 0;
-  const b = parseInt(value.slice(4, 6), 16) || 0;
-  const mix = (channel: number) => Math.round(Math.min(255, channel * factor));
-  return `rgb(${mix(r)}, ${mix(g)}, ${mix(b)})`;
-}
-
-/// Canvas 2D 等距投影：模型可绕 Y 轴任意角度旋转，按深度从远到近画立方体三面。
-function drawScene() {
-  const canvas = sceneCanvas.value;
-  const data = sceneData.value;
-  if (!canvas || !data) return;
-  const host = canvas.parentElement;
-  const cssW = Math.max(host?.clientWidth ?? 720, 320);
-  const cssH = Math.max(host?.clientHeight ?? 420, 260);
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(cssW * dpr));
-  canvas.height = Math.max(1, Math.floor(cssH * dpr));
-  canvas.style.width = `${cssW}px`;
-  canvas.style.height = `${cssH}px`;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
-
-  const yaw = (sceneYaw.value * Math.PI) / 180;
-  const cos = Math.cos(yaw);
-  const sin = Math.sin(yaw);
-  // 绕模型中心旋转，转完不会跑出视野
-  const cx = data.width / 2;
-  const cy = data.height / 2;
-  const cz = data.length / 2;
-  const a = cos - sin;
-  const b = cos + sin;
-
-  type Item = { u: number; v: number; depth: number; p: number };
-  const cache = sceneCoordinateCache(data);
-  const total = cache.x.length;
-  // 拖动中只画四分之一，松手后再补一次完整精度
-  const limit = sceneDragging ? Math.floor(SCENE_RENDER_LIMIT / 4) : SCENE_RENDER_LIMIT;
-  // 用 floor 而不是 ceil：45_001 个方块时 ceil 会让步长跳到 2，直接少画一半
-  const stride = total > limit ? Math.max(1, Math.floor(total / limit)) : 1;
-  const items: Item[] = [];
-  for (let index = 0; index < total; index += stride) {
-    const bx = cache.x[index];
-    const by = cache.y[index];
-    const bz = cache.z[index];
-    items.push({
-      u: bx * a - bz * b,
-      v: (bx * b + bz * a) / 2 - by,
-      depth: bx * b + bz * a + by,
-      p: cache.palette[index],
-    });
-  }
-  sceneShown.value = items.length;
-  if (!items.length) return;
-  items.sort((left, right) => left.depth - right.depth);
-
-  // 投影对坐标是线性的，整个模型的范围只需算包围盒 8 个顶点
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minV = Infinity;
-  let maxV = -Infinity;
-  for (const dx of [-cx, data.width - cx]) {
-    for (const dy of [-cy, data.height - cy]) {
-      for (const dz of [-cz, data.length - cz]) {
-        const u = dx * a - dz * b;
-        const v = (dx * b + dz * a) / 2 - dy;
-        if (u < minU) minU = u;
-        if (u > maxU) maxU = u;
-        if (v < minV) minV = v;
-        if (v > maxV) maxV = v;
-      }
+/// 详情页的材料概览：只取前 8 项并加载对应图标，不阻塞详情其余内容
+async function loadDetailMaterials() {
+  const target = schematicDetail.value;
+  const versionId = store.instanceId;
+  const token = ++detailMaterialsToken;
+  detailMaterials.value = null;
+  detailMaterialsError.value = "";
+  detailMaterialsTextures.value = {};
+  if (!versionId || !target) return;
+  detailMaterialsBusy.value = true;
+  try {
+    const data = await api.schematicsMaterials(versionId, schematicPath.value, target.file);
+    const names = data.items.slice(0, 8).map((item) => item.name);
+    await loadBlockTextures(versionId, data.items.map((item) => item.name));
+    if (
+      token !== detailMaterialsToken ||
+      store.instanceId !== versionId ||
+      schematicDetail.value !== target
+    ) {
+      return;
     }
-  }
-
-  const spanX = Math.max(maxU - minU, 1);
-  const spanY = Math.max(maxV - minV, 1);
-  const scale =
-    Math.min(cssW / spanX, cssH / spanY) * 0.88 * sceneZoom.value;
-  const offsetX = cssW / 2 - ((minU + maxU) / 2) * scale;
-  const offsetY = cssH / 2 - ((minV + maxV) / 2) * scale;
-
-  const topColors = data.palette.map((color) => shadeColor(color, 1));
-  const sideXColors = data.palette.map((color) => shadeColor(color, 0.78));
-  const sideZColors = data.palette.map((color) => shadeColor(color, 0.56));
-  // 相机方向决定哪两个侧面朝向观察者：+x / -x 与 +z / -z
-  const frontX = cos + sin >= 0;
-  const frontZ = cos - sin >= 0;
-  const lift = scale;
-
-  for (const item of items) {
-    const u = item.u;
-    const v = item.v;
-    const u10 = u + a;
-    const v10 = v + b / 2;
-    const u01 = u - b;
-    const v01 = v + a / 2;
-    const u11 = u + a - b;
-    const v11 = v + (a + b) / 2;
-    const x00 = u * scale + offsetX;
-    const y00 = v * scale + offsetY;
-    const x10 = u10 * scale + offsetX;
-    const y10 = v10 * scale + offsetY;
-    const x01 = u01 * scale + offsetX;
-    const y01 = v01 * scale + offsetY;
-    const x11 = u11 * scale + offsetX;
-    const y11 = v11 * scale + offsetY;
-
-    // 侧面：先画朝向相机的一侧
-    if (frontX) {
-      ctx.beginPath();
-      ctx.moveTo(x10, y10);
-      ctx.lineTo(x10, y10 - lift);
-      ctx.lineTo(x11, y11 - lift);
-      ctx.lineTo(x11, y11);
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(x00, y00);
-      ctx.lineTo(x00, y00 - lift);
-      ctx.lineTo(x01, y01 - lift);
-      ctx.lineTo(x01, y01);
-    }
-    ctx.closePath();
-    ctx.fillStyle = sideXColors[item.p] ?? "#80868b";
-    ctx.fill();
-
-    if (frontZ) {
-      ctx.beginPath();
-      ctx.moveTo(x01, y01);
-      ctx.lineTo(x01, y01 - lift);
-      ctx.lineTo(x11, y11 - lift);
-      ctx.lineTo(x11, y11);
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(x00, y00);
-      ctx.lineTo(x00, y00 - lift);
-      ctx.lineTo(x10, y10 - lift);
-      ctx.lineTo(x10, y10);
-    }
-    ctx.closePath();
-    ctx.fillStyle = sideZColors[item.p] ?? "#5f6368";
-    ctx.fill();
-
-    // 顶面
-    ctx.beginPath();
-    ctx.moveTo(x00, y00 - lift);
-    ctx.lineTo(x10, y10 - lift);
-    ctx.lineTo(x11, y11 - lift);
-    ctx.lineTo(x01, y01 - lift);
-    ctx.closePath();
-    ctx.fillStyle = topColors[item.p] ?? "#9aa0a6";
-    ctx.fill();
+    detailMaterialsTextures.value = blockTextureMap(versionId, names);
+    detailMaterials.value = data;
+  } catch (err) {
+    if (token === detailMaterialsToken) detailMaterialsError.value = String(err);
+  } finally {
+    if (token === detailMaterialsToken) detailMaterialsBusy.value = false;
   }
 }
 
@@ -3392,7 +3226,7 @@ function launchOrStop() {
           @click="toggleFavorite"
         />
         <IconButton
-          icon="folder"
+          icon="folder-open"
           label="打开版本目录"
           variant="soft"
           :size="34"
@@ -3582,15 +3416,15 @@ function launchOrStop() {
                 Mod 文件夹
               </WoodButton>
               <WoodButton variant="soft" @click="goTab('saves')">
-                <AppIcon name="database" :size="15" />
+                <AppIcon name="world" :size="15" />
                 存档文件夹
               </WoodButton>
               <WoodButton variant="soft" @click="goTab('screenshots')">
-                <AppIcon name="folder" :size="15" />
+                <AppIcon name="screenshot" :size="15" />
                 截图文件夹
               </WoodButton>
               <WoodButton variant="soft" :disabled="exportBusy || packUpdateBusy" @click="openExport">
-                <AppIcon name="download" :size="15" />
+                <AppIcon name="export" :size="15" />
                 导出整合包
               </WoodButton>
               <WoodButton variant="soft" :disabled="packUpdateBusy" @click="openPackUpdate">
@@ -3598,7 +3432,7 @@ function launchOrStop() {
                 {{ packUpdateBusy ? "读取中…" : "更新整合包" }}
               </WoodButton>
               <WoodButton variant="soft" @click="openCrashDialog(info.id)">
-                <AppIcon name="alert" :size="15" />
+                <AppIcon name="warning" :size="15" />
                 崩溃分析
               </WoodButton>
             </div>
@@ -3940,7 +3774,7 @@ function launchOrStop() {
                   :disabled="optionsBusy"
                   @click="saveOptionsPreset"
                 >
-                  <AppIcon name="download" :size="14" />
+                  <AppIcon name="save" :size="14" />
                   保存当前设置
                 </WoodButton>
               </div>
@@ -4019,7 +3853,7 @@ function launchOrStop() {
                   正在读取…
                 </div>
                 <div v-else-if="configError" class="state state--error state--inline">
-                  <span class="state__icon"><AppIcon name="alert" :size="16" /></span>
+                  <span class="state__icon"><AppIcon name="error" :size="16" /></span>
                   <div class="state__text">
                     <p class="state__title">读取失败</p>
                     <p class="state__hint">{{ configError }}</p>
@@ -4204,7 +4038,7 @@ function launchOrStop() {
                 汉化资源包
               </WoodButton>
               <WoodButton variant="ghost" size="sm" @click="openContentFolder">
-                <AppIcon name="folder" :size="14" />
+                <AppIcon name="folder-open" :size="14" />
                 打开文件夹
               </WoodButton>
               <WoodButton
@@ -4241,7 +4075,19 @@ function launchOrStop() {
               <strong>投影助手</strong>
               <span class="muted small">
                 投影文件放进 schematics 文件夹后，在游戏内用 Litematica 或 WorldEdit
-                载入并放置。Litematica 需要 MaLiLib，可直接一键安装。
+                载入并放置。
+                <template v-if="info?.loader === 'vanilla'">
+                  当前是原版实例，先在「自动安装」里装 Fabric / Forge / NeoForge，再一键装投影 Mod。
+                </template>
+                <template v-else-if="!projectionInstallSupported">
+                  当前加载器暂不支持一键安装投影 Mod，请手动安装 Litematica / Forgematica。
+                </template>
+                <template v-else-if="projectionForgePort">
+                  Forge / NeoForge 实例会一键安装非官方移植 Forgematica + MaFgLib，兼容 Litematica 投影。
+                </template>
+                <template v-else>
+                  Litematica 需要 MaLiLib，可直接一键安装。
+                </template>
               </span>
               <span
                 v-if="projectionStatus"
@@ -4249,13 +4095,10 @@ function launchOrStop() {
                 :class="{ 'proj-tip__status--on': projectionMods?.litematica || projectionMods?.worldedit }"
               >
                 <AppIcon
-                  :name="projectionMods?.litematica || projectionMods?.worldedit ? 'check' : 'alert'"
+                  :name="projectionMods?.litematica || projectionMods?.worldedit ? 'check' : 'warning'"
                   :size="12"
                 />
                 {{ projectionStatus }}
-              </span>
-              <span v-if="info?.loader === 'vanilla'" class="muted small">
-                当前是原版实例，先在「自动安装」里装 Fabric / Forge / NeoForge，再一键装投影 Mod。
               </span>
             </div>
             <div class="row">
@@ -4266,12 +4109,18 @@ function launchOrStop() {
                 :disabled="
                   projectionInstalling ||
                   projectionLoading ||
-                  info?.loader === 'vanilla'
+                  !projectionInstallSupported
                 "
                 @click="installProjectionMods"
               >
-                <AppIcon name="download" :size="13" />
-                {{ projectionInstalling ? "安装中…" : "一键安装 Litematica + MaLiLib" }}
+                <AppIcon name="install" :size="13" />
+                {{
+                  projectionInstalling
+                    ? "安装中…"
+                    : projectionForgePort
+                      ? "一键安装 Forgematica + MaFgLib"
+                      : "一键安装 Litematica + MaLiLib"
+                }}
               </WoodButton>
               <WoodButton v-else variant="soft" size="sm" @click="checkProjectionUpdates">
                 <AppIcon name="refresh" :size="13" />
@@ -4376,7 +4225,7 @@ function launchOrStop() {
                   刷新备份
                 </WoodButton>
                 <WoodButton variant="ghost" size="sm" @click="openBackupsFolder">
-                  <AppIcon name="folder" :size="13" />
+                  <AppIcon name="folder-open" :size="13" />
                   备份目录
                 </WoodButton>
               </div>
@@ -4439,7 +4288,7 @@ function launchOrStop() {
                   :disabled="installingDeps"
                   @click="installMissingDeps"
                 >
-                  <AppIcon name="download" :size="13" />
+                  <AppIcon name="install" :size="13" />
                   {{ installingDeps ? "补装中…" : `补装 ${modCheck.missing.length} 个前置` }}
                 </WoodButton>
                 <IconButton
@@ -4611,7 +4460,7 @@ function launchOrStop() {
             v-else-if="tab === 'mods' && updateError"
             class="update-state update-state--err"
           >
-            <AppIcon name="alert" :size="14" />
+            <AppIcon name="error" :size="14" />
             {{ updateError }}
             <WoodButton variant="ghost" size="sm" @click="checkModUpdates">
               重试
@@ -4670,7 +4519,7 @@ function launchOrStop() {
                   :disabled="!!updatingKey || !selectedModUpdates.length"
                   @click="applySelectedModUpdates"
                 >
-                  <AppIcon name="download" :size="13" />
+                  <AppIcon name="update" :size="13" />
                   {{
                     updatingKey
                       ? "更新中…"
@@ -4974,7 +4823,7 @@ function launchOrStop() {
               />
               <IconButton
                 v-if="tab === 'saves' && file.is_dir"
-                icon="download"
+                icon="export"
                 :label="backupBusy === file.name ? '正在备份…' : '备份此存档'"
                 variant="ghost"
                 :size="30"
@@ -5018,7 +4867,7 @@ function launchOrStop() {
     <WoodModal
       v-if="schematicDetail"
       title="投影详情"
-      :width="560"
+      :width="620"
       @close="schematicDetail = null"
     >
       <div class="schem-detail">
@@ -5071,10 +4920,70 @@ function launchOrStop() {
             <span class="muted small">修改</span>
             <strong>{{ formatSchematicTime(schematicDetail.time_modified) }}</strong>
           </div>
+          <div v-if="schematicFileOf(schematicDetail.file)">
+            <span class="muted small">文件大小</span>
+            <strong>{{ formatBytes(schematicFileOf(schematicDetail.file)!.size) }}</strong>
+          </div>
+          <div v-if="schematicFileOf(schematicDetail.file)">
+            <span class="muted small">文件修改</span>
+            <strong>
+              {{
+                formatDate(
+                  new Date(schematicFileOf(schematicDetail.file)!.modified * 1000).toISOString()
+                )
+              }}
+            </strong>
+          </div>
         </div>
         <p v-else class="muted small">
           这个格式只读取到文件信息，点下面的「3D 预览」或「材料清单」会解析方块数据。
         </p>
+        <div class="schem-detail__materials">
+          <div class="schem-detail__section-head">
+            <strong>材料概览</strong>
+            <span v-if="detailMaterials" class="muted small">
+              {{ detailMaterials.items.length }} 种 ·
+              {{ detailMaterials.total.toLocaleString() }} 个方块
+            </span>
+          </div>
+          <p v-if="detailMaterialsBusy" class="muted small">正在统计材料…</p>
+          <p v-else-if="detailMaterialsError" class="muted small">{{ detailMaterialsError }}</p>
+          <div v-else-if="detailMaterials" class="schem-detail__material-list">
+            <div
+              v-for="item in detailMaterials.items.slice(0, 8)"
+              :key="item.name"
+              class="schem-material-chip"
+            >
+              <span class="material-icon">
+                <img
+                  v-if="detailMaterialsTextures[item.name]?.icon"
+                  :src="detailMaterialsTextures[item.name]!.icon!"
+                  alt=""
+                />
+                <span
+                  v-else
+                  class="material-icon__fallback"
+                  :style="{ background: item.color }"
+                >
+                  {{ item.name.slice(0, 1).toUpperCase() }}
+                </span>
+              </span>
+              <span class="schem-material-chip__names" :title="item.name">
+                <strong>{{ item.display_name || item.name }}</strong>
+                <span v-if="item.display_name" class="mono muted small">{{ item.name }}</span>
+              </span>
+              <span class="muted small">× {{ item.count.toLocaleString() }}</span>
+            </div>
+            <WoodButton
+              v-if="detailMaterials.items.length > 8"
+              variant="ghost"
+              size="sm"
+              @click="openViewer('materials')"
+            >
+              查看全部材料
+            </WoodButton>
+          </div>
+        </div>
         <div v-if="schematicDetail.regions.length" class="schem-regions">
           <strong>区域（{{ schematicDetail.regions.length }}）</strong>
           <div v-for="region in schematicDetail.regions" :key="region.name" class="schem-region">
@@ -5147,31 +5056,11 @@ function launchOrStop() {
             重试
           </WoodButton>
           <template v-else-if="sceneData">
-            <div class="scene-host">
-              <canvas
-                ref="sceneCanvas"
-                class="scene-canvas"
-                @wheel="zoomScene"
-                @pointerdown="onScenePointerDown"
-                @pointermove="onScenePointerMove"
-                @pointerup="onScenePointerUp"
-                @pointercancel="onScenePointerUp"
-              />
-            </div>
-            <div class="scene-tools">
-              <WoodButton variant="ghost" size="sm" @click="rotateScene(-15)">
-                <AppIcon name="undo" :size="13" />
-                左转
-              </WoodButton>
-              <WoodButton variant="ghost" size="sm" @click="rotateScene(15)">
-                右转
-                <AppIcon name="redo" :size="13" />
-              </WoodButton>
-              <WoodButton variant="ghost" size="sm" @click="resetScene">重置视角</WoodButton>
-              <span class="muted small">
-                拖动旋转 · 滚轮缩放 · {{ Math.round(sceneZoom * 100) }}%
-              </span>
-            </div>
+            <SchematicViewer
+              :data="sceneData"
+              :textures="sceneTextures"
+              @shown="sceneShown = $event"
+            />
           </template>
         </template>
 
@@ -5188,12 +5077,30 @@ function launchOrStop() {
             <WoodInput v-model="materialQuery" placeholder="搜索方块名称…" />
             <div class="material-table">
               <div class="material-row material-row--head">
+                <span>图标</span>
                 <span>方块</span>
                 <span>数量</span>
               </div>
               <div v-for="item in filteredMaterials.slice(0, 400)" :key="item.name" class="material-row">
-                <span class="mono" :title="item.name">{{ item.name }}</span>
-                <span class="mono">{{ item.count.toLocaleString() }}</span>
+                <span class="material-icon">
+                  <img
+                    v-if="materialsTextures[item.name]?.icon"
+                    :src="materialsTextures[item.name]!.icon!"
+                    alt=""
+                  />
+                  <span
+                    v-else
+                    class="material-icon__fallback"
+                    :style="{ background: item.color }"
+                  >
+                    {{ item.name.slice(0, 1).toUpperCase() }}
+                  </span>
+                </span>
+                <span class="material-name" :title="item.name">
+                  <strong>{{ item.display_name || item.name }}</strong>
+                  <span v-if="item.display_name" class="mono muted small">{{ item.name }}</span>
+                </span>
+                <span class="mono material-count">{{ item.count.toLocaleString() }}</span>
               </div>
             </div>
             <p v-if="filteredMaterials.length > 400" class="muted small">
@@ -5212,7 +5119,7 @@ function launchOrStop() {
           :disabled="!materialsData"
           @click="exportMaterials"
         >
-          <AppIcon name="download" :size="13" />
+          <AppIcon name="export" :size="13" />
           导出 CSV
         </WoodButton>
       </template>
@@ -5402,7 +5309,7 @@ function launchOrStop() {
           size="sm"
           @click="openBrokenFolder"
         >
-          <AppIcon name="folder" :size="13" />
+          <AppIcon name="folder-open" :size="13" />
           打开所在目录
         </WoodButton>
       </template>
@@ -5529,7 +5436,7 @@ function launchOrStop() {
         </ul>
         <template v-if="repairProblems.length">
           <p class="repair-err-title">
-            <AppIcon name="alert" :size="13" />
+            <AppIcon name="warning" :size="13" />
             仍需手动处理
           </p>
           <ul class="check-list">
@@ -5563,11 +5470,11 @@ function launchOrStop() {
         </WoodButton>
         <WoodButton variant="ghost" size="sm" @click="repairOpen = false">关闭</WoodButton>
         <WoodButton variant="ghost" size="sm" @click="feedbackRepair">
-          <AppIcon name="alert" :size="13" />
+          <AppIcon name="help" :size="13" />
           反馈
         </WoodButton>
         <WoodButton variant="soft" size="sm" @click="openVersionFolder">
-          <AppIcon name="folder" :size="13" />
+          <AppIcon name="folder-open" :size="13" />
           打开版本目录
         </WoodButton>
       </template>
@@ -5594,7 +5501,7 @@ function launchOrStop() {
         </p>
         <p v-if="loaderUpdateLoading" class="muted small">正在获取可用版本…</p>
         <div v-else-if="loaderUpdateError" class="state state--error state--inline">
-          <span class="state__icon"><AppIcon name="alert" :size="16" /></span>
+          <span class="state__icon"><AppIcon name="error" :size="16" /></span>
           <div class="state__text">
             <p class="state__title">版本列表读取失败</p>
             <p class="state__hint">{{ loaderUpdateError }}</p>
@@ -5776,7 +5683,7 @@ function launchOrStop() {
           :key="warning"
           class="repair-err-title"
         >
-          <AppIcon name="alert" :size="13" />
+          <AppIcon name="warning" :size="13" />
           {{ warning }}
         </p>
 
@@ -5972,7 +5879,7 @@ function launchOrStop() {
                   :disabled="!!store.installingId || !exportForm.groups.length || !exportForm.target"
                   @click="startExport"
                 >
-                  <AppIcon name="download" :size="15" />
+                  <AppIcon name="export" :size="15" />
                   开始导出
                 </WoodButton>
               </div>
@@ -6762,7 +6669,7 @@ function launchOrStop() {
   max-height: 320px;
   object-fit: contain;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 2px;
   background: var(--panel-2);
 }
 
@@ -6806,7 +6713,7 @@ function launchOrStop() {
   height: 30px;
   padding: 0 12px;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 2px;
   color: var(--ink-soft);
   background: var(--panel);
   font-size: var(--text-sm);
@@ -6824,49 +6731,141 @@ function launchOrStop() {
   font-weight: 700;
 }
 
-.scene-host {
-  height: 440px;
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  background: linear-gradient(160deg, rgba(var(--accent-rgb), 0.06), rgba(0, 0, 0, 0.03));
-  overflow: hidden;
-}
-
-.scene-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  cursor: grab;
-  touch-action: none;
-}
-
-.scene-canvas:active {
-  cursor: grabbing;
-}
-
-.scene-tools {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
 .material-table {
   display: flex;
   flex-direction: column;
   max-height: 420px;
   overflow-y: auto;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 2px;
+  background: var(--panel);
 }
 
 .material-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 110px;
+  grid-template-columns: 30px minmax(0, 1fr) 96px;
+  align-items: center;
   gap: 10px;
-  padding: 6px 10px;
+  padding: 7px 12px;
   border-bottom: 1px dashed var(--line);
   font-size: var(--text-sm);
+  transition: background var(--dur-1) ease;
+}
+
+.material-row:not(.material-row--head):hover {
+  background: var(--panel-2);
+}
+
+.material-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.material-name strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.material-name .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.material-count {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.material-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  overflow: hidden;
+  border-radius: 2px;
+}
+
+.material-icon img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+
+.material-icon__fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 2px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.25);
+}
+
+.schem-detail__materials {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.schem-detail__section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schem-detail__material-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.schem-material-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px 3px 4px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--panel-2);
+  font-size: var(--text-sm);
+  max-width: 100%;
+}
+
+.schem-material-chip__names {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+
+.schem-material-chip__names strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+  font-weight: 600;
+}
+
+.schem-material-chip__names .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+  font-size: 10px;
 }
 
 .material-row:last-child {
@@ -6895,7 +6894,7 @@ function launchOrStop() {
 .schem-dup__group {
   padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 2px;
   background: var(--panel);
 }
 
@@ -6926,7 +6925,7 @@ function launchOrStop() {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 2px;
   overflow: hidden;
   background: var(--panel-2);
   /* 屏外卡片跳过绘制，几百个投影也不至于拖慢滚动 */

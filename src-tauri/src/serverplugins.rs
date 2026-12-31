@@ -137,22 +137,7 @@ fn yaml_value(text: &str, key: &str) -> String {
     String::new()
 }
 
-fn toml_value(text: &str, key: &str) -> String {
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix(key) else {
-            continue;
-        };
-        let Some(value) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches(['"', '\'']);
-        if !value.is_empty() {
-            return value.to_string();
-        }
-    }
-    String::new()
-}
+
 
 /// 元数据文件不该很大：读上限 64KB，避免异常 jar 把整份文件读进内存。
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -202,12 +187,10 @@ fn read_meta(path: &Path) -> (String, String) {
             }
         }
     }
-    if let Ok(entry) = zip.by_name("META-INF/mods.toml") {
-        if let Some(text) = read_meta_text(entry) {
-            let name = toml_value(&text, "displayName");
-            if !name.is_empty() {
-                return (name, toml_value(&text, "version"));
-            }
+    if let Some(meta) = crate::moddeps::jar_meta(path) {
+        let name = meta.name.unwrap_or_default();
+        if !name.is_empty() {
+            return (name, meta.version.unwrap_or_default());
         }
     }
     (String::new(), String::new())

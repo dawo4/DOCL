@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { openInstance, store } from "../store";
 import AppIcon from "./AppIcon.vue";
+import type { IconName } from "../icons";
 import WoodModal from "./WoodModal.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -10,7 +11,7 @@ interface Item {
   key: string;
   label: string;
   hint: string;
-  icon: string;
+  icon: IconName;
   run: () => void;
 }
 

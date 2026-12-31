@@ -1059,7 +1059,8 @@ const RULES: &[Rule] = &[
         patterns: &[
             "failed to locate library",
             "unsatisfiedlinkerror",
-            "java.library.path",
+            // 不能只匹配 java.library.path：启动命令摘要里本来就带 -Djava.library.path=...
+            "in java.library.path",
         ],
         advice: &[
             "在版本设置里点「一键修复」，重新校验并下载 libraries。",
@@ -2047,24 +2048,6 @@ struct ModFile {
     packages: Vec<String>,
 }
 
-fn toml_value(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(value) = trimmed.strip_prefix(key) else {
-            continue;
-        };
-        let value = value.trim_start();
-        let Some(value) = value.strip_prefix('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
 fn scan_mods(cfg: &Config, version_id: &str) -> Vec<ModFile> {
     let dir = instance::game_dir(cfg, version_id).join("mods");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -2087,39 +2070,15 @@ fn scan_mods(cfg: &Config, version_id: &str) -> Vec<ModFile> {
         let Ok(mut zip) = zip::ZipArchive::new(file) else {
             continue;
         };
-        let mut mod_id = String::new();
-        let mut display_name = String::new();
-        if let Ok(mut entry) = zip.by_name("fabric.mod.json") {
-            let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                    mod_id = json
-                        .get("id")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    display_name = json
-                        .get("name")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                }
-            }
-        }
-        if mod_id.is_empty() {
-            for candidate in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
-                if let Ok(mut entry) = zip.by_name(candidate) {
-                    let mut text = String::new();
-                    if entry.read_to_string(&mut text).is_ok() {
-                        mod_id = toml_value(&text, "modId").unwrap_or_default();
-                        display_name = toml_value(&text, "displayName").unwrap_or_default();
-                        if !mod_id.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let meta = crate::moddeps::jar_meta(&path);
+        let mod_id = meta
+            .as_ref()
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+        let display_name = meta
+            .as_ref()
+            .and_then(|item| item.name.clone())
+            .unwrap_or_default();
         // 收集 jar 里的包前缀，用于和堆栈包名比对
         let mut packages: Vec<String> = Vec::new();
         for index in 0..zip.len().min(600) {
@@ -3150,17 +3109,32 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
         .iter()
         .any(|name| normalize_token(name).contains("customskinloader"));
     if csl_conflict {
+        let connector_conflict = modules
+            .iter()
+            .any(|name| normalize_token(name).contains("fabricrendererapi"))
+            || combined.to_lowercase().contains("sinytra.connector")
+            || combined.to_lowercase().contains("connector-");
         if let Some(item) = matches
             .iter_mut()
             .find(|item| item.id == "module-package-conflict")
         {
-            item.summary =
-                "CustomSkinLoader 的 ForgeV1 / Legacy 版本与 1.17 及以上版本的模块系统冲突。".into();
-            item.advice.insert(
-                0,
-                "删除 mods 里 CustomSkinLoader 的 ForgeV1 / Legacy jar，以及实例目录下的 CustomSkinLoader 文件夹；1.18.2 请改用 ForgeV2 / ForgeActive 版本，或直接不装（DOCL 已内置第三方皮肤同步）。"
-                    .into(),
-            );
+            if connector_conflict {
+                item.summary =
+                    "CustomSkinLoader 与 Sinytra Connector / Fabric API 同时加载时，把原版渲染包导出给 Fabric 模块，触发模块解析冲突。".into();
+                item.advice.insert(
+                    0,
+                    "删除 mods 里的 CustomSkinLoader jar（以及实例目录下的 CustomSkinLoader 文件夹）后重试；DOCL 已内置第三方皮肤同步，不装 CustomSkinLoader 也能显示皮肤。若仍需要它，请换用与 Connector 兼容的新版本。"
+                        .into(),
+                );
+            } else {
+                item.summary =
+                    "CustomSkinLoader 的 ForgeV1 / Legacy 版本与 1.17 及以上版本的模块系统冲突。".into();
+                item.advice.insert(
+                    0,
+                    "删除 mods 里 CustomSkinLoader 的 ForgeV1 / Legacy jar，以及实例目录下的 CustomSkinLoader 文件夹；1.18.2 请改用 ForgeV2 / ForgeActive 版本，或直接不装（DOCL 已内置第三方皮肤同步）。"
+                        .into(),
+                );
+            }
         }
     }
 
@@ -3177,7 +3151,13 @@ pub fn analyze(cfg: &Config, version_id: &str, exit_code: Option<i32>) -> Result
     } else if source_kind == "hs-err" {
         "检测到 Java 虚拟机崩溃日志".into()
     } else if source_kind == "launcher-log" {
-        "启动阶段失败：Java 进程没有正常启动".into()
+        if matches.iter().any(|item| {
+            item.id == "module-package-conflict" || item.id == "module-resolution"
+        }) {
+            "启动阶段失败：Mod 模块解析冲突".into()
+        } else {
+            "启动阶段失败：游戏进程未能完成启动".into()
+        }
     } else if matches.is_empty() {
         "日志里没有发现明显错误".into()
     } else {
@@ -3883,6 +3863,14 @@ com.mojang.authlib.exceptions.AuthenticationException: Failed to authenticate";
         let matches = matches_in(text);
         assert_eq!(matches[0].id, "module-package-conflict");
         assert_eq!(matches[0].priority, 90);
+    }
+
+    #[test]
+    fn launcher_command_library_path_does_not_fake_unsatisfied_link() {
+        let text = "最终启动命令摘要：java.exe -Xmx8192M -Djava.library.path=D:\\instances\\1.20.1\\natives -cp ...\n[stderr] Exception in thread \"main\" java.lang.module.ResolutionException: Modules minecraft and customskinloader export package net.minecraft.client.renderer to module fabric_renderer_api_v1\n[main/INFO] [Sinytra Connector]: Connector starting";
+        let matches = matches_in(text);
+        assert_eq!(matches[0].id, "module-package-conflict");
+        assert!(matches.iter().all(|item| item.id != "unsatisfied-link"));
     }
 
     #[test]

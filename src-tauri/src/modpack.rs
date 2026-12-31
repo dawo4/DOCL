@@ -648,6 +648,11 @@ fn relocate_misplaced_archives(root: &std::path::Path) -> Vec<(String, String)> 
             let Some(target) = stray_zip_target(&path) else {
                 continue;
             };
+            // 已经在正确目录里就不要再搬：否则目标路径与源文件是同一个文件，
+            // unique_file_path 会把它自己改名成「xxx (2).zip」
+            if target == dir_name {
+                continue;
+            }
             let Some(file_name) =
                 path.file_name().map(|value| value.to_string_lossy().to_string())
             else {
@@ -1010,7 +1015,7 @@ pub async fn update_apply(
         warnings.push("新版整合包有文件没能解析，本次不会删除任何旧文件".into());
         None
     };
-    let plan = plan_update(&root, &source.files, plan_old.as_ref(), install_optional);
+    let mut plan = plan_update(&root, &source.files, plan_old.as_ref(), install_optional);
 
     // 先备份所有会被覆盖或删除的文件，再动手
     let mut backup = PackBackup::new(&root, version_id);
@@ -1076,6 +1081,14 @@ pub async fn update_apply(
         let dest = root.join(rel);
         if std::fs::remove_file(&dest).is_ok() {
             removed += 1;
+        }
+    }
+
+    // 下载 / 覆盖后的兜底分类会挪动错位压缩包，清单路径要同步跟着改，
+    // 否则下次更新会以为旧路径缺失而重复下载
+    for (old_rel, new_rel) in relocate_misplaced_archives(&root) {
+        if plan.paths.remove(&old_rel) {
+            plan.paths.insert(new_rel);
         }
     }
 
@@ -2105,9 +2118,49 @@ fn finalize_self_contained(
     if let Some(meta) = meta {
         merged.detail.docl = Some(meta.clone());
     }
+    // PCL 等外部启动器靠 clientVersion 识别自包含清单的 MC 版本号；
+    // 缺了这个字段，自定义包名/NeoForge 包在 PCL 里会显示无法识别
+    if merged
+        .detail
+        .client_version
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        let candidate = meta
+            .map(|item| item.game_version.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                crate::install::context_from(instance_id, &merged.detail, &merged.chain).0
+            });
+        if crate::install::looks_like_mc_version(&candidate) {
+            merged.detail.client_version = Some(candidate);
+        }
+    }
+    let (context_version, loader) =
+        crate::install::context_from(instance_id, &merged.detail, &merged.chain);
+    let game_version = meta
+        .map(|item| item.game_version.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(context_version);
+    // 旧版 Forge / Cleanroom 的版本 jar 本身就是补丁客户端，不能用原版 SHA1 校验或覆盖
+    let patched_jar = crate::install::uses_patched_client_jar(&game_version, &loader);
+    let expected_sha1 = if crate::install::expects_vanilla_client_jar(&game_version, &loader) {
+        merged
+            .detail
+            .downloads
+            .as_ref()
+            .and_then(|downloads| downloads.client.as_ref())
+            .map(|client| client.sha1.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     // jar 来自加载器自己（Forge 补丁）时清掉原版下载信息，
-    // 否则一键修复会拿原版 jar 覆盖补丁 jar。与 make_self_contained 保持一致
-    if merged.jar_id.as_deref() == Some(instance_id) {
+    // 否则一键修复会拿原版 jar 覆盖补丁 jar；但旧版错误复制的补丁 jar
+    // 若带原版 SHA1 则不能清，保留下载信息让启动/修复能换回原版
+    if patched_jar || (merged.jar_id.as_deref() == Some(instance_id) && expected_sha1.is_empty()) {
         merged.detail.downloads = None;
     }
     let dir = cfg.game_root().join("versions").join(instance_id);
@@ -2116,15 +2169,20 @@ fn finalize_self_contained(
         &serde_json::to_vec_pretty(&merged.detail)?,
     )?;
     if let Some(jar_id) = &merged.jar_id {
-        if jar_id != instance_id {
-            let src = cfg
-                .game_root()
-                .join("versions")
-                .join(jar_id)
-                .join(format!("{jar_id}.jar"));
-            let dst = dir.join(format!("{instance_id}.jar"));
-            if src.exists() && !dst.exists() {
-                std::fs::copy(&src, &dst)?;
+        let dst = dir.join(format!("{instance_id}.jar"));
+        let needs_copy = !dst.exists()
+            || (!expected_sha1.is_empty()
+                && !crate::install::sha1_file_matches(&dst, &expected_sha1));
+        if needs_copy {
+            if let Some(src) = crate::install::resolve_client_jar_source(
+                cfg,
+                jar_id,
+                &expected_sha1,
+                &game_version,
+            ) {
+                if src != dst {
+                    std::fs::copy(&src, &dst)?;
+                }
             }
         }
     }
@@ -3966,6 +4024,13 @@ pub async fn import(
                 .await??;
             }
 
+            // 覆盖文件解压后也可能带来错位的资源包 / 数据包，先归类并同步清单路径
+            for (old_rel, new_rel) in relocate_misplaced_archives(&root) {
+                if let Some(slot) = pack_paths.iter().position(|item| item == &old_rel) {
+                    pack_paths[slot] = new_rel;
+                }
+            }
+
             // 记录清单，导入后也能用新版整合包继续更新；失败只提示，不影响已导入的文件
             if let Err(error) = write_pack_record(
                 &root,
@@ -4675,6 +4740,11 @@ mod tests {
             &root.join("resourcepacks").join("map-pack.zip"),
             &[("level.dat", "level")],
         );
+        // 正常的资源包已经在正确目录，不能被自己改名成「xxx (2).zip」
+        write_zip(
+            &root.join("resourcepacks").join("texture-pack.zip"),
+            &[("pack.mcmeta", "meta"), ("assets/a.png", "png")],
+        );
         // saves 里已有同名 zip：搬移要加序号，不能覆盖
         std::fs::write(root.join("saves").join("adventure.zip"), b"old").unwrap();
 
@@ -4693,6 +4763,17 @@ mod tests {
             "带 META-INF 的 zip 可能是老式 coremod，不能搬"
         );
         assert!(!root.join("resourcepacks").join("map-pack.zip").exists());
+        assert!(
+            root.join("resourcepacks").join("texture-pack.zip").exists(),
+            "正常资源包应原地保留"
+        );
+        assert!(
+            !root
+                .join("resourcepacks")
+                .join("texture-pack (2).zip")
+                .exists(),
+            "正常资源包不能被自己改名成 (2)"
+        );
         assert!(root.join("saves").join("adventure.zip").exists());
         assert!(root.join("saves").join("adventure (2).zip").exists());
         assert!(root.join("saves").join("map-pack.zip").exists());
@@ -5008,6 +5089,72 @@ mod tests {
         assert_eq!(pack.paths.len(), 2);
         assert!(pack.paths.contains("mods/a.jar"));
         assert!(pack.paths.contains("mods/b.jar"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 自包含整合包清单必须写入 clientVersion 并保留发布时间，否则 PCL 等外部启动器
+    /// 对自定义包名 / NeoForge 包会显示无法识别版本号
+    #[test]
+    fn self_contained_pack_writes_client_version_and_release_time() {
+        let root = temp_dir("pcl-compat");
+        let mut cfg = crate::config::Config::default();
+        cfg.game_dir = root.to_string_lossy().to_string();
+        let vanilla_id = "1.21.1";
+        let vanilla_dir = root.join("versions").join(vanilla_id);
+        std::fs::create_dir_all(&vanilla_dir).unwrap();
+        std::fs::write(
+            vanilla_dir.join(format!("{vanilla_id}.json")),
+            serde_json::json!({
+                "id": vanilla_id,
+                "type": "release",
+                "mainClass": "net.minecraft.client.main.Main",
+                "releaseTime": "2024-08-08T12:24:45+00:00",
+                "time": "2024-08-08T12:24:45+00:00",
+                "downloads": {
+                    "client": {
+                        "url": "https://piston-data.mojang.com/mc/game/1.21.1/client.jar",
+                        "sha1": "",
+                        "size": 1
+                    }
+                },
+                "libraries": [{ "name": "com.example:vanilla:1.0" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(vanilla_dir.join(format!("{vanilla_id}.jar")), b"x").unwrap();
+
+        let pack_id = "Integrate-Boogaloo";
+        let pack_dir = root.join("versions").join(pack_id);
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(
+            pack_dir.join(format!("{pack_id}.json")),
+            serde_json::json!({
+                "id": pack_id,
+                "inheritsFrom": vanilla_id,
+                "type": "release",
+                "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+                "libraries": [{ "name": "net.neoforged:neoforge:21.1.100" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let meta = crate::models::DoclMeta {
+            game_version: vanilla_id.into(),
+            loader: "neoforge".into(),
+            source: None,
+        };
+        super::finalize_self_contained(&cfg, pack_id, false, &[], Some(&meta)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(pack_dir.join(format!("{pack_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(value.get("inheritsFrom").is_none());
+        assert_eq!(value["clientVersion"], vanilla_id);
+        assert_eq!(value["releaseTime"], "2024-08-08T12:24:45+00:00");
+        assert_eq!(value["_docl"]["game_version"], vanilla_id);
+        assert_eq!(value["_docl"]["loader"], "neoforge");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

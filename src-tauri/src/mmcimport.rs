@@ -630,11 +630,34 @@ async fn compose_instance(
         .jar_id
         .clone()
         .unwrap_or_else(|| preview.game_version.clone());
+    let (context_version, loader) =
+        install::context_from(parent, &merged.detail, &merged.chain);
+    // 旧版 Forge / Cleanroom 的版本 jar 本身就是补丁客户端，不能用原版 SHA1 校验或覆盖
+    let expected_sha1 = if install::expects_vanilla_client_jar(&context_version, &loader) {
+        merged
+            .detail
+            .downloads
+            .as_ref()
+            .and_then(|downloads| downloads.client.as_ref())
+            .map(|client| client.sha1.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let jar_source = install::resolve_client_jar_source(
+        cfg,
+        &jar_id,
+        &expected_sha1,
+        &preview.game_version,
+    );
     let mut detail = merged.detail;
     detail.id = instance_id.to_string();
     detail.inherits_from = None;
-    // 自包含清单不能保留原版下载信息，否则一键修复会覆盖复制过来的客户端
-    detail.downloads = None;
+    // 自包含清单不能保留原版下载信息，否则一键修复会覆盖复制过来的客户端；
+    // 但如果没找到正确的原版 jar（旧版父实例可能只有误复制的补丁 jar），保留下载信息以便修复
+    if jar_source.is_some() || expected_sha1.is_empty() {
+        detail.downloads = None;
+    }
     detail.docl = Some(DoclMeta {
         game_version: preview.game_version.clone(),
         loader: preview.loader.clone(),
@@ -775,13 +798,19 @@ async fn compose_instance(
         std::fs::write(&dest, bytes)?;
     }
 
-    // 客户端 jar 从加载器链复制过来，实例不再依赖父版本
-    let from = install::resolve_version_dir(cfg, &jar_id).join(format!("{jar_id}.jar"));
+    // 客户端 jar 从加载器链复制过来，实例不再依赖父版本；
+    // 旧版 DOCL 父实例里的补丁 jar 不能继续传播，按原版 SHA1 选正确来源
     let version_dir = install::resolve_version_dir(cfg, instance_id);
     std::fs::create_dir_all(&version_dir)?;
     let to = version_dir.join(format!("{instance_id}.jar"));
-    if from.is_file() && !to.exists() {
-        std::fs::copy(&from, &to)?;
+    let needs_copy = !to.exists()
+        || (!expected_sha1.is_empty() && !install::sha1_file_matches(&to, &expected_sha1));
+    if needs_copy {
+        if let Some(from) = jar_source {
+            if from != to {
+                std::fs::copy(&from, &to)?;
+            }
+        }
     }
 
     crate::config::write_atomic(

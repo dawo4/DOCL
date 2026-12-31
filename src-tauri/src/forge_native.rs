@@ -430,14 +430,10 @@ async fn install_inner(
     }
     let _ = std::fs::remove_dir_all(&temp);
 
-    // Forge 1.17+ 的游戏本体是处理器产出的补丁版客户端，复制为版本 jar
-    if let Some(patched) = data.get("PATCHED") {
-        let source = PathBuf::from(patched);
-        if source.exists() {
-            std::fs::copy(&source, version_dir.join(format!("{}.jar", profile.version)))
-                .with_context(|| format!("复制补丁客户端失败：{}", source.display()))?;
-        }
-    }
+    // Forge / NeoForge 1.17+ 的补丁客户端只留在 libraries 里由 FML 加载，
+    // 版本 jar 必须继续使用原版客户端（官方安装器与 PCL 都如此）。
+    // 把补丁客户端复制成版本 jar 会让 minecraft 模块直接导出命名包，
+    // 与 CustomSkinLoader / Fabric API 等 Mod 的模块导出冲突。
 
     // 5) 与官方安装器同级的完整性兜底
     install::verify_loader_manifest(cfg, &profile.version, loader, game_version)?;

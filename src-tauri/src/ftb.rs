@@ -700,6 +700,11 @@ pub async fn files(
                 continue;
             }
         }
+        let loaders = if version_loader.is_empty() {
+            Vec::new()
+        } else {
+            vec![version_loader.clone()]
+        };
         let mut game_versions = Vec::new();
         if !mc.is_empty() {
             game_versions.push(mc);
@@ -717,10 +722,17 @@ pub async fn files(
                 size: 0,
                 download_url: Some(format!("ftb://{}/{}", id, version.id)),
                 game_versions,
+                loaders,
                 release_type: release_number(&version.kind),
                 is_server_pack: false,
                 server_pack_file_id: None,
                 dependencies: Vec::new(),
+                disk_only: false,
+                disk_platform: None,
+                disk_url: None,
+                disk_display: None,
+                needs_link: false,
+                links: Vec::new(),
             },
         ));
     }

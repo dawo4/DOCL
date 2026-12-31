@@ -1,7 +1,7 @@
 {
   "name": "docl",
   "private": true,
-  "version": "1.8.2",
+  "version": "1.8.3",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
@@ -25,6 +25,7 @@
     "@tauri-apps/plugin-opener": "^2",
     "dompurify": "^3.5.1",
     "markdown-it": "^15.1.1",
+    "qrcode": "^1.5.4",
     "reka-ui": "^2.11.0",
     "three": "^0.186.1",
     "vue": "^3.5"
@@ -32,6 +33,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "@types/markdown-it": "^14.2.0",
+    "@types/qrcode": "^1.5.6",
     "@types/three": "^0.186.0",
     "@vitejs/plugin-vue": "^6",
     "typescript": "^5",

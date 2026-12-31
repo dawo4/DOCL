@@ -1,5 +1,7 @@
 mod auth;
 mod authlib;
+mod bbsmc;
+mod blocktextures;
 mod appupdate;
 mod cleanup;
 mod commands;
@@ -46,6 +48,7 @@ mod probes;
 mod profile;
 mod projectdetail;
 mod repair;
+mod sakurafrp;
 mod saves;
 mod schematics;
 mod server;
@@ -61,6 +64,7 @@ mod translate;
 mod update;
 mod vibrancy;
 mod world_edit;
+mod xyebbs;
 mod ziputil;
 
 use std::collections::HashMap;
@@ -122,6 +126,8 @@ pub fn run() {
     sources::apply(&cfg);
     // 全局并发额度：所有并行任务共享，避免多任务叠加打爆源站
     download::set_concurrency_limit(cfg.concurrency as usize);
+    // 单文件分段连接数（与设置里的「最大分块连接」一致）
+    download::set_segment_limit(cfg.link_segments as usize);
     // WebView2 启动参数：写入窗口配置，在建窗前生效。
     // 指定后 wry 不再追加默认参数，所以这里要带上它原来的两项
     let browser_args = if cfg.low_memory {
@@ -283,6 +289,7 @@ pub fn run() {
             commands::schematics_materials,
             commands::schematics_export_materials,
             commands::schematics_scene,
+            commands::schematics_textures,
             commands::schematics_duplicates,
             commands::instance_projection_status,
             commands::instance_install_projection_mods,
@@ -346,6 +353,13 @@ pub fn run() {
             commands::cf_files,
             commands::modrinth_search,
             commands::modrinth_files,
+            commands::bbsmc_search,
+            commands::bbsmc_files,
+            commands::bbsmc_categories,
+            commands::xyebbs_search,
+            commands::xyebbs_files,
+            commands::xyebbs_file_link,
+            commands::xyebbs_test_credential,
             commands::ftb_search,
             commands::ftb_files,
             commands::ftb_inspect,
@@ -445,6 +459,17 @@ pub fn run() {
             commands::terracotta_join,
             commands::terracotta_reset,
             commands::terracotta_shutdown,
+            commands::sakurafrp_test_token,
+            commands::sakurafrp_account,
+            commands::sakurafrp_nodes,
+            commands::sakurafrp_tunnels,
+            commands::sakurafrp_start,
+            commands::sakurafrp_status,
+            commands::sakurafrp_stop,
+            commands::sakurafrp_delete_tunnel,
+            commands::sakurafrp_delete_tunnels,
+            commands::sakurafrp_bind_tunnel,
+            commands::sakurafrp_edit_tunnel,
             commands::remember_server,
             commands::forget_server,
             commands::server_ping,
@@ -467,6 +492,7 @@ pub fn run() {
     app.run(|_app, event| {
         if let tauri::RunEvent::Exit = event {
             terracotta::shutdown_blocking();
+            sakurafrp::shutdown_blocking();
         }
     });
 }

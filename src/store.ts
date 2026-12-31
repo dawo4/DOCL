@@ -1,4 +1,5 @@
 import { computed, reactive, ref } from "vue";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   api,
   onGameExit,
@@ -28,6 +29,7 @@ import {
   type VersionSummary,
 } from "./api";
 import { formatBytes } from "./utils";
+import { isUpdateJobKey, resolveUpdateTarget, updateJobKey } from "./update";
 
 export type Page =
   | "home"
@@ -39,7 +41,14 @@ export type Page =
   | "instance"
   | "settings";
 
-export type MultiplayerTab = "hall" | "lan" | "room" | "direct" | "recent" | "server";
+export type MultiplayerTab =
+  | "hall"
+  | "lan"
+  | "room"
+  | "sakura"
+  | "direct"
+  | "recent"
+  | "server";
 
 export type JobStatus =
   | "queued"
@@ -96,6 +105,8 @@ export const store = reactive({
   page: "home" as Page,
   /// 从启动台组件跳转到联机页时指定默认页签，联机页挂载后清空
   pendingMultiplayerTab: "" as "" | MultiplayerTab,
+  /// 从局域网发现「用樱花分享」带入的本地端口，樱花联机面板挂载后清空
+  pendingSakuraPort: null as number | null,
   /// 系统是否开启「减少动态效果」，由 App.vue 监听媒体查询同步
   reduceMotion: false,
   instanceId: null as string | null,
@@ -206,8 +217,100 @@ export const selectedAccount = computed<AccountView | null>(() => {
   return store.accounts.find((a) => a.id === id) ?? store.accounts[0] ?? null;
 });
 
-/// 启动时自动检查到的更新，供设置页直接显示安装入口
-export const startupUpdate = ref<{ info: UpdateInfo; path: string | null } | null>(null);
+export interface StartupUpdate {
+  info: UpdateInfo;
+  /// 已下载好的更新包路径；null 表示还没下载
+  path: string | null;
+  /// 按当前版本形态选出的更新包地址（安装版用安装包，便携版优先便携包）
+  targetUrl: string;
+  /// 目标包是否为便携压缩包（决定原地替换还是跑安装器）
+  portable: boolean;
+  /// 对应更新包的 SHA256，空字符串表示清单未提供
+  sha256: string;
+}
+
+/// 启动时检查到 / 设置页手动检查到的可用更新，主界面提示条与设置页共用
+export const startupUpdate = ref<StartupUpdate | null>(null);
+
+/// 按版本形态登记一次可用更新，返回同一条记录供调用方继续使用
+export function beginUpdateCheck(info: UpdateInfo, portable: boolean): StartupUpdate {
+  const target = resolveUpdateTarget(info, portable);
+  const entry: StartupUpdate = {
+    info,
+    path: null,
+    targetUrl: target.url,
+    portable: target.portable,
+    sha256: target.sha256,
+  };
+  startupUpdate.value = entry;
+  return entry;
+}
+
+/// 当前最近一次启动器更新下载任务（用于主界面提示条与设置页展示进度）
+export function updateJob() {
+  const latest = startupUpdate.value?.info.latest ?? "";
+  return (
+    [...store.jobs]
+      .reverse()
+      .find(
+        (job) =>
+          isUpdateJobKey(job.key) &&
+          (!latest || !!job.key?.startsWith(`launcher-update:${latest}:`))
+      ) ?? null
+  );
+}
+
+/// 把启动器更新包放进统一下载队列：支持进度、暂停/取消与失败重试。
+/// 不自动弹出下载面板，由主界面提示条和设置页内联展示进度。
+export async function downloadLauncherUpdate(): Promise<string | null> {
+  const current = startupUpdate.value;
+  if (!current) return null;
+  if (current.path) return current.path;
+  const { info, targetUrl, sha256 } = current;
+  const path = await enqueueJob<string>({
+    title: `启动器更新 v${info.latest}`,
+    stage: "update",
+    message: `准备下载启动器更新 v${info.latest}…`,
+    doneMessage: `启动器更新 v${info.latest} 已下载`,
+    errorPrefix: "启动器更新下载失败",
+    key: updateJobKey(info.latest, targetUrl),
+    openPanel: false,
+    run: async (jobId) => {
+      const downloaded = await api.updateDownload(
+        targetUrl,
+        info.latest,
+        sha256 || null,
+        jobId
+      );
+      // 无论首次下载还是从下载面板重试，成功后都把路径回填到共享状态
+      if (downloaded && startupUpdate.value?.info.latest === info.latest) {
+        startupUpdate.value = { ...startupUpdate.value, path: downloaded };
+      }
+      return downloaded;
+    },
+  });
+  return path ?? null;
+}
+
+/// 确认后安装已下载的启动器更新：便携版原地替换，安装版以被动模式自动安装并重启
+export async function installLauncherUpdate(): Promise<void> {
+  const current = startupUpdate.value;
+  if (!current?.path) {
+    throw new Error("更新包尚未下载完成");
+  }
+  const ok = await confirm(
+    current.portable
+      ? "将关闭启动器、替换程序文件后自动重启。\n配置、账号与游戏数据都在程序目录内，不受影响。"
+      : "将关闭启动器，以被动模式完成安装并自动重启。\n配置、账号与游戏数据不受影响。",
+    { title: "安装启动器更新", kind: "info" }
+  );
+  if (!ok) return;
+  if (current.portable) {
+    await api.portableUpdateInstall(current.path, current.sha256 || null);
+  } else {
+    await api.updateInstall(current.path, current.sha256 || null);
+  }
+}
 
 let toastTimer: number | undefined;
 
@@ -712,6 +815,8 @@ interface JobSpec {
   errorPrefix?: string;
   /// 去重键：同键的任务还在队列/运行时不重复入队
   key?: string;
+  /// 是否在入队时自动打开下载面板（默认 true；启动器更新等内联进度任务可关掉）
+  openPanel?: boolean;
   run: (jobId: string, job: DownloadJob) => Promise<unknown>;
 }
 
@@ -735,6 +840,9 @@ function primeSnapshot(stage: string, message: string, job: string): ProgressSna
     overall: 0,
     active: true,
     paused: false,
+    segments: [],
+    disk_free: 0,
+    speed_limit: 0,
   };
 }
 
@@ -748,9 +856,10 @@ function pausedJobs() {
 }
 
 function syncInstalling() {
-  // 链接下载 / BT 下载不占用「正在安装」状态，否则会把版本/整合包的安装按钮一起禁用
+  // 链接下载 / BT 下载 / 启动器更新不占用「正在安装」状态，
+  // 否则会把版本/整合包的安装按钮一起禁用
   const active = [...runningJobs(), ...pausedJobs()].find(
-    (job) => job.stage !== "link" && job.stage !== "bt"
+    (job) => job.stage !== "link" && job.stage !== "bt" && job.stage !== "update"
   );
   store.installingId = active?.title ?? null;
 }
@@ -842,7 +951,9 @@ export function enqueueJob<T>(
   store.jobs.push(job);
   jobSpecs.set(id, spec as JobSpec);
   jobCancelFlags.set(id, false);
-  if (store.downloadPanel === "hidden") store.downloadPanel = "open";
+  if (spec.openPanel !== false && store.downloadPanel === "hidden") {
+    store.downloadPanel = "open";
+  }
   return new Promise<T | undefined>((resolve) => {
     jobResolvers.set(id, resolve as (value: unknown) => void);
     scheduleJobs();
